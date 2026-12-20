@@ -1,0 +1,114 @@
+# 腾讯云演示环境运维
+
+[文档中心](README.md) · [服务器规格与演示入口](../README.md#腾讯云服务器) · [验收清单](verification.md)
+
+本文供已经获得运维授权的发布人使用。`ops/` 工具预置在演示服务器上，随环境单独维护。自行部署请使用[自托管指南](self-hosting.md)，不要把仓库的默认 Compose 配置直接套用到共享实例。
+
+## 环境布局
+
+项目位于 `/opt/ontology-sqw`。`git/` 是只读拉取代码的工作副本，`staging/` 存放按提交导出的候选文件，`source/` 对应应用源码，`deploy/` 存放运行配置和工具。`releases/` 保存应用版本，`backups/` 保存数据备份。不要将这些目录整体推送到 GitHub。
+
+| 服务 | 容器内 TCP 端口 | 访问范围 |
+| --- | --- | --- |
+| `frontend` | 18080 | 仅映射到主机 `127.0.0.1:18080`，浏览器通过授权转发访问 |
+| `backend`、`ai-service` | 8081、8000 | Compose 网络内的业务与模型接口 |
+| `mysql`、`redis`、`pgvector` | 3306、6379、5432 | 业务数据库、缓存、向量数据库 |
+| `fuseki`、`tika` | 3030、9998 | RDF 图谱和文档解析 |
+| `minio` | 9000、9001 | 对象存储与控制台，仅限内部网络 |
+
+`minio-init` 是一次性任务。9 个常驻服务应为 `healthy`。访客不需要访问后端、模型、数据库或对象存储端口。
+
+## 发布一个已审核的版本
+
+### 1. 确认候选提交
+
+在 [demo 分支](https://github.com/lbrain163/ontology-sqw/tree/demo)检查代码、数据迁移、配置变更和测试结果。记录审核过的完整 40 位小写提交号。在演示服务器的 Bash 中执行下列命令。暂存步骤只预览差异。
+
+```bash
+cd /opt/ontology-sqw/deploy
+./ops/check
+read -r -p '输入已审核的完整提交号 ' sha
+./ops/stage-commit demo "$sha" .
+```
+
+脚本从 GitHub 读取 `demo` 最新提交，核对 SHA 并比较 `frontend/`、`backend/`、`ai-service/`、`docker/`。分支已前进时，先复核新提交。仅修改 README 或文档时，无需构建或重启服务。
+
+### 2. 构建与切换
+
+确认预览结果，在同一个终端执行。切换期间可能出现短暂中断，先确认没有待恢复的工作流或进行中的演示。
+
+```bash
+./ops/publish-demo "$sha"
+```
+
+- **拉取与备份** · 工作副本只允许快进更新。脚本保存当前版本，导出 MySQL 和 PostgreSQL 数据。
+- **编译与预检** · 服务器执行 Vite 构建、Maven 打包和 AI 镜像构建。检查镜像版本、前端页面标记及非特权用户能否加载 AI 模块。打包阶段跳过 Maven 测试，合并前需单独验证。
+- **上线** · 更新 `ai-service`、`backend`、`frontend`，保留原有数据服务。脚本检查健康状态和提交号，成功后写入 `releases.tsv`。切换期间若发生可捕获的错误，脚本会尝试还原原应用镜像、配置与源码。仍需人工复核数据库和实际运行版本。
+
+> [!IMPORTANT]
+> 共享实例有既存的 Flyway 历史。服务器仅在临时构建目录中使用已校验的历史 V2 迁移文件。公开仓库保留脱敏版 V2。新变更应追加迁移，禁止修改已登记的历史版本或清空演示库。服务器构建产物和数据库备份不公开分发。
+
+### 3. 核对运行版本
+
+```bash
+cd /opt/ontology-sqw/deploy
+./ops/check
+curl -fsS http://127.0.0.1:18080/login | grep git-revision
+for service in frontend backend ai-service
+do
+  cid=$(sudo docker compose ps -q "$service")
+  printf '%s ' "$service"
+  sudo docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid"
+done
+```
+
+四处提交号应与本次发布目标一致。按[验收清单](verification.md)检查只读登录和图谱。页面显示的版本只代表运行中的应用，后续纯文档提交可能使分支领先于应用。
+
+## 日常操作
+
+下列命令从 `/opt/ontology-sqw/deploy` 运行。操作前确认服务范围，操作后运行 `./ops/check`。
+
+| 操作 | 命令 |
+| --- | --- |
+| 查看全部容器 | `sudo docker compose ps -a` |
+| 查看近期后端日志 | `sudo docker compose logs --tail=100 backend` |
+| 单独重启 AI 进程 | `sudo docker compose restart --no-deps ai-service` |
+| 检查 Nginx 并重载 | `sudo docker compose exec -T frontend nginx -t && sudo docker compose exec -T frontend nginx -s reload` |
+| 手动保存应用快照 | `./ops/save-release` |
+| 手动导出两个数据库 | `./ops/backup-db` |
+
+### 修改运行配置
+
+先私下备份部署目录中的 `.env`，用受控编辑器修改。对话使用 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，向量服务使用 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`。服务进程健康不代表推理成功，改动后用脱敏样本分别验证。
+
+```bash
+sudo docker compose config -q
+sudo docker compose --dry-run up -d --no-deps ai-service backend
+```
+
+核对预览后，用新环境变量重新创建受影响的容器。
+
+```bash
+sudo docker compose up -d --no-deps --wait --wait-timeout 180 ai-service backend
+./ops/check
+```
+
+- 仅重启进程不会重新加载容器环境变量。修改已初始化数据库的凭据时需协调数据库和调用方同步更新。
+- 主机端口与容器配额由服务器配置生成工具管理。变更时同时核对反向代理、健康检查、转发说明和验收脚本。
+- 服务日志、完整配置展开结果和容器环境可能包含敏感信息。排障时只分享必要的脱敏片段。
+
+## 备份与回退
+
+数据库备份完成后确认 `COMPLETE`、校验清单和两份导出文件。两库按顺序导出，要求跨库一致时应暂停写入。MinIO、Fuseki、Redis 及私有部署配置需要单独备份。
+
+1. **构建失败** · 若现有应用健康，先查构建日志和提交内容，无需切换运行版本。
+2. **应用回归** · 保留当前现场，选择已知可用的发布归档，按下方命令预检。确认版本与当前配置、数据库结构兼容后再切换。
+3. **迁移或数据异常** · 暂停写入，在隔离环境验证恢复方案。仅回退镜像无法恢复数据。
+
+```bash
+cd /opt/ontology-sqw/deploy
+read -r -p '输入已核对的旧版归档号 ' release
+./ops/rollback-images "$release"
+```
+
+预检只验证归档和镜像。决定回退时，在同一终端执行 `./ops/rollback-images "$release" --apply`，然后重新验收并记录实际版本。该命令只切换三个应用镜像，源码、运行配置、数据库和发布记录需另行核对。
