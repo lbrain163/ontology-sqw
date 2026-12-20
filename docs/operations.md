@@ -4,6 +4,8 @@
 
 本文供已经获得运维授权的发布人使用。`ops/` 工具预置在演示服务器上，随环境单独维护。自行部署请使用[自托管指南](self-hosting.md)，不要把仓库的默认 Compose 配置直接套用到共享实例。
 
+使用已获得 Docker 权限的运维账号登录。先运行 `id -nG` 和 `docker ps` 确认当前会话可以直接访问 Docker。刚加入 `docker` 组时，请重新登录 SSH 后再检查。下文的脚本和 Docker 命令均以当前登录用户执行。
+
 ## 环境布局
 
 项目位于 `/opt/ontology-sqw`。`git/` 是只读拉取代码的工作副本，`staging/` 存放按提交导出的候选文件，`source/` 对应应用源码，`deploy/` 存放运行配置和工具。`releases/` 保存应用版本，`backups/` 保存数据备份。不要将这些目录整体推送到 GitHub。
@@ -56,9 +58,9 @@ cd /opt/ontology-sqw/deploy
 curl -fsS http://127.0.0.1:18080/login | grep git-revision
 for service in frontend backend ai-service
 do
-  cid=$(sudo docker compose ps -q "$service")
+  cid=$(docker compose ps -q "$service")
   printf '%s ' "$service"
-  sudo docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid"
+  docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid"
 done
 ```
 
@@ -70,10 +72,10 @@ done
 
 | 操作 | 命令 |
 | --- | --- |
-| 查看全部容器 | `sudo docker compose ps -a` |
-| 查看近期后端日志 | `sudo docker compose logs --tail=100 backend` |
-| 单独重启 AI 进程 | `sudo docker compose restart --no-deps ai-service` |
-| 检查 Nginx 并重载 | `sudo docker compose exec -T frontend nginx -t && sudo docker compose exec -T frontend nginx -s reload` |
+| 查看全部容器 | `docker compose ps -a` |
+| 查看近期后端日志 | `docker compose logs --tail=100 backend` |
+| 单独重启 AI 进程 | `docker compose restart --no-deps ai-service` |
+| 检查 Nginx 并重载 | `docker compose exec -T frontend nginx -t && docker compose exec -T frontend nginx -s reload` |
 | 手动保存应用快照 | `./ops/save-release` |
 | 手动导出两个数据库 | `./ops/backup-db` |
 
@@ -82,14 +84,14 @@ done
 先私下备份部署目录中的 `.env`，用受控编辑器修改。对话使用 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，向量服务使用 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`。服务进程健康不代表推理成功，改动后用脱敏样本分别验证。
 
 ```bash
-sudo docker compose config -q
-sudo docker compose --dry-run up -d --no-deps ai-service backend
+docker compose config -q
+docker compose --dry-run up -d --no-deps ai-service backend
 ```
 
 核对预览后，用新环境变量重新创建受影响的容器。
 
 ```bash
-sudo docker compose up -d --no-deps --wait --wait-timeout 180 ai-service backend
+docker compose up -d --no-deps --wait --wait-timeout 180 ai-service backend
 ./ops/check
 ```
 
