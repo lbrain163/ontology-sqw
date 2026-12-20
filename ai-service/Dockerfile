@@ -13,6 +13,9 @@ RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt \
     || pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+# Git archives extracted with a private umask can contain root-only subfolders.
+# Give the unprivileged service user read/traverse access to application code.
+RUN chmod -R a+rX /app/app
 
 EXPOSE 8000
 
