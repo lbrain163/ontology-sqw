@@ -8,6 +8,7 @@ RUN npm config set registry ${NPM_REGISTRY} \
     || npm ci --no-audit --no-fund --registry=https://registry.npmjs.org
 
 COPY . .
+ARG SQW_REVISION
 RUN npm run build
 
 FROM nginx:1.27-alpine
