@@ -1,0 +1,97 @@
+server:
+  port: 8081
+  compression:
+    enabled: true
+    mime-types: application/json,text/plain,text/html,text/css,application/javascript
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+
+spring:
+  application:
+    name: ontology-backend
+  datasource:
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:ontology}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false&allowMultiQueries=true
+    username: ${DB_USER:ontology}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 4
+      connection-timeout: 8000
+      idle-timeout: 300000
+      max-lifetime: 1200000
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    locations: classpath:db/migration
+    encoding: UTF-8
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 8
+          max-idle: 4
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 60MB
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss.SSS
+    time-zone: Asia/Shanghai
+    default-property-inclusion: always
+
+logging:
+  level:
+    root: INFO
+    com.ontology.platform: INFO
+    org.flywaydb: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%X{traceId:-}] [%thread] %logger{36} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%X{traceId:-}] [%thread] %logger{36} - %msg%n"
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: never
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+app:
+  jwt-secret: ${JWT_SECRET}
+  jwt-expire-hours: 24
+  fuseki-url: ${FUSEKI_URL:http://localhost:3030}
+  fuseki-dataset: ${FUSEKI_DATASET:ontology}
+  fuseki-admin-password: ${FUSEKI_ADMIN_PASSWORD}
+  ai-service-url: ${AI_SERVICE_URL:http://localhost:8000}
+  tika-url: ${TIKA_URL:http://localhost:9998}
+  minio:
+    endpoint: ${MINIO_ENDPOINT:http://localhost:9000}
+    access-key: ${MINIO_ACCESS_KEY}
+    secret-key: ${MINIO_SECRET_KEY}
+    bucket-docs: ${MINIO_BUCKET_DOCS:ontology-docs}
+    bucket-extract: ${MINIO_BUCKET_EXTRACT:ontology-extract}
+  pgvector:
+    host: ${PGVECTOR_HOST:localhost}
+    port: ${PGVECTOR_PORT:5432}
+    db: ${PGVECTOR_DB:ontology_vector}
+    user: ${PGVECTOR_USER:ontology}
+    password: ${PGVECTOR_PASSWORD}
+  llm-model: ${LLM_MODEL:deepseek-chat}
+  embedding-model: ${EMBEDDING_MODEL:text-embedding-3-small}
+  embedding-dim: ${EMBEDDING_DIM:1536}
+  chunk-size: 600
+  chunk-overlap: 60

@@ -1,0 +1,339 @@
+name: ontology-poc
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: ontology-mysql
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run docker/init-env.py or set MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ontology}
+      MYSQL_USER: ${MYSQL_USER:-ontology}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run docker/init-env.py or set MYSQL_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+      - --max_connections=300
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./init/mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysqladmin ping -h 127.0.0.1 -u root --silent']
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    mem_limit: 900m
+    networks: [ontology-net]
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: ontology-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    networks: [ontology-net]
+
+  pgvector:
+    image: pgvector/pgvector:pg16
+    container_name: ontology-pgvector
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: ${PGVECTOR_DB:-ontology_vector}
+      POSTGRES_USER: ${PGVECTOR_USER:-ontology}
+      POSTGRES_PASSWORD: ${PGVECTOR_PASSWORD:?Run docker/init-env.py or set PGVECTOR_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./init/pgvector:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGVECTOR_USER:-ontology} -d ${PGVECTOR_DB:-ontology_vector}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+    networks: [ontology-net]
+
+  fuseki:
+    image: stain/jena-fuseki:5.0.0
+    container_name: ontology-fuseki
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ADMIN_PASSWORD: ${FUSEKI_ADMIN_PASSWORD:?Run docker/init-env.py or set FUSEKI_ADMIN_PASSWORD}
+      FUSEKI_DATASET_1: ${FUSEKI_DATASET:-ontology}
+      JVM_ARGS: "-Xmx768m"
+    ports:
+      - "127.0.0.1:3030:3030"
+    volumes:
+      - fuseki-data:/fuseki
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3030/$$/ping >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+    mem_limit: 1024m
+    networks: [ontology-net]
+
+  minio:
+    image: minio/minio:latest
+    container_name: ontology-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Run docker/init-env.py or set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Run docker/init-env.py or set MINIO_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    mem_limit: 512m
+    networks: [ontology-net]
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: ontology-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Run docker/init-env.py or set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Run docker/init-env.py or set MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_DOCS: ${MINIO_BUCKET_DOCS:-ontology-docs}
+      MINIO_BUCKET_EXTRACT: ${MINIO_BUCKET_EXTRACT:-ontology-extract}
+    volumes:
+      - ./init/minio/init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+    restart: "no"
+    networks: [ontology-net]
+
+  tika:
+    image: apache/tika:2.9.2.0
+    container_name: ontology-tika
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:9998:9998"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9998/version >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    mem_limit: 768m
+    networks: [ontology-net]
+
+  ai-service:
+    build:
+      context: ../ai-service
+      dockerfile: Dockerfile
+    container_name: ontology-ai
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.3}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2048}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1536}
+      PGVECTOR_HOST: pgvector
+      PGVECTOR_PORT: 5432
+      PGVECTOR_DB: ${PGVECTOR_DB:-ontology_vector}
+      PGVECTOR_USER: ${PGVECTOR_USER:-ontology}
+      PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD:?Run docker/init-env.py or set PGVECTOR_PASSWORD}
+      FUSEKI_URL: http://fuseki:3030
+      FUSEKI_DATASET: ${FUSEKI_DATASET:-ontology}
+      FUSEKI_ADMIN_PASSWORD: ${FUSEKI_ADMIN_PASSWORD:?Run docker/init-env.py or set FUSEKI_ADMIN_PASSWORD}
+      BACKEND_URL: http://backend:8081
+    ports:
+      - "127.0.0.1:${AI_SERVICE_PORT:-8000}:8000"
+    depends_on:
+      pgvector:
+        condition: service_healthy
+      fuseki:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    mem_limit: 768m
+    networks: [ontology-net]
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: ontology-backend
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SPRING_PROFILES_ACTIVE: docker
+      # MySQL 初始化探针表会使数据库非空，基线 0 保证仍执行 V1。
+      SPRING_FLYWAY_BASELINE_VERSION: "0"
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE:-ontology}
+      DB_USER: ${MYSQL_USER:-ontology}
+      DB_PASSWORD: ${MYSQL_PASSWORD:?Run docker/init-env.py or set MYSQL_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      FUSEKI_URL: http://fuseki:3030
+      FUSEKI_DATASET: ${FUSEKI_DATASET:-ontology}
+      FUSEKI_ADMIN_PASSWORD: ${FUSEKI_ADMIN_PASSWORD:?Run docker/init-env.py or set FUSEKI_ADMIN_PASSWORD}
+      PGVECTOR_HOST: pgvector
+      PGVECTOR_PORT: 5432
+      PGVECTOR_DB: ${PGVECTOR_DB:-ontology_vector}
+      PGVECTOR_USER: ${PGVECTOR_USER:-ontology}
+      PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD:?Run docker/init-env.py or set PGVECTOR_PASSWORD}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?Run docker/init-env.py or set MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Run docker/init-env.py or set MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_DOCS: ${MINIO_BUCKET_DOCS:-ontology-docs}
+      MINIO_BUCKET_EXTRACT: ${MINIO_BUCKET_EXTRACT:-ontology-extract}
+      TIKA_URL: http://tika:9998
+      AI_SERVICE_URL: http://ai-service:8000
+      JWT_SECRET: ${JWT_SECRET:?Run docker/init-env.py or set JWT_SECRET}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1536}
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8081}:8081"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      pgvector:
+        condition: service_healthy
+      fuseki:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      tika:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/api/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 15
+      start_period: 40s
+    mem_limit: 1024m
+    networks: [ontology-net]
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: ontology-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    mem_limit: 128m
+    networks: [ontology-net]
+
+  # ============ 二期扩展（profiles 按需启用） ============
+  emqx:
+    image: emqx/emqx:5.8.0
+    container_name: ontology-emqx
+    profiles: ["iot"]
+    restart: unless-stopped
+    environment:
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_DASHBOARD__DEFAULT_PASSWORD:?Run docker/init-env.py or set EMQX_DASHBOARD__DEFAULT_PASSWORD}
+    ports:
+      - "127.0.0.1:1883:1883"
+      - "127.0.0.1:18083:18083"
+    healthcheck:
+      test: ["CMD-SHELL", "emqx ctl status >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+    networks: [ontology-net]
+
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: ontology-kafka
+    profiles: ["mq"]
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "127.0.0.1:9092:9092"
+    mem_limit: 768m
+    networks: [ontology-net]
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    container_name: ontology-keycloak
+    profiles: ["auth"]
+    restart: unless-stopped
+    command: ["start-dev", "--http-port=8090"]
+    environment:
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Run docker/init-env.py or set KEYCLOAK_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:8090:8090"
+    mem_limit: 768m
+    networks: [ontology-net]
+
+volumes:
+  mysql-data:
+  redis-data:
+  pg-data:
+  fuseki-data:
+  minio-data:
+
+networks:
+  ontology-net:
+    driver: bridge

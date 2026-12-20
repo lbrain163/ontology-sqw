@@ -1,0 +1,1540 @@
+"""工作流引擎模块：基于 LangGraph 的节点编排、条件分支、重试、超时、人工审核中断恢复与 SSE 推送。
+
+职责：
+- 定义工作流状态结构 ``WFState`` 与执行器 ``WorkflowRunner``；
+- 支持多种节点类型：start/end、llm/agent/chatflow、agent_auto/tool_agent/autonomous/auto_agent、
+  skill(s)、kb/knowledge/retrieval、ontology/sparql、tool、condition/branch、human/approval/review、
+  http、code/db/database；
+- 支持节点级重试（retry/retryCount）、错误路由（onErrorTarget/errorTarget）、
+  条件分支路由、人工审核中断（LangGraph interrupt + MemorySaver 检查点）与恢复（Command(resume=...)）；
+- 以异步队列桥接后台执行任务与 SSE 输出，统一推送 start / delta / tool / end / error 事件；
+- 支持整体执行超时（timeout_sec）。
+
+主要流程：
+1. ``workflow_stream`` 创建事件队列与 ``WorkflowRunner``，后台任务调用 ``runner.execute``；
+2. ``execute`` 首次运行：预处理输入与 Skills 匹配（注入 skill_prompt/matched_skills），
+   构造初始 ``WFState`` 并调用 LangGraph 图；恢复运行：使用 ``Command(resume=decision)``
+   按 thread_id 从检查点继续；
+3. 图执行时每个节点经 ``_wrap_node`` 包装：推送 node_start/node_end 事件、统计耗时、
+   执行重试、处理错误路由或人工审核中断；
+4. 若结果含 ``__interrupt__`` 则输出 status=pending_approval 的 end 事件，
+   否则输出 status=completed 的 end 事件；异常时输出 error 事件。
+
+与其他模块/后端/数据库的关系：
+- 模型：``llm.stream_chat``、``llm.embed_texts``、``llm.embedding_available``；
+- 智能体：自动智能体节点委托 ``agent_runtime.run_agent_stream``，Skills 匹配使用 ``match_skills``；
+- 向量库：kb 节点与 kb_search 工具直接调用 ``vector_store.search`` 访问 pgvector；
+- MCP：MCP 工具节点使用 ``mcp_client.MCPClient``；
+- 后端：ontology 节点/工具与创建工单调用后端内部接口（``/api/graph/sparql``、``/api/workflow/tools/workorder``）。
+"""
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, TypedDict
+
+import httpx
+from sse_starlette.sse import EventSourceResponse
+
+from .config import settings
+from .errors import (
+    AIError,
+    ERR_EMBEDDING_NOT_CONFIGURED,
+    ERR_LLM_NOT_CONFIGURED,
+    ERR_MODEL_CALL_FAILED,
+    ERR_WORKFLOW_FAILED,
+)
+from .llm import embed_texts, embedding_available, stream_chat
+from .sse import error_event, sse_event
+from .agent_runtime import match_skills, run_agent_stream
+from .mcp_client import MCPClient
+from . import vector_store
+
+logger = logging.getLogger("ai-service.workflow")
+
+# 延迟/容错导入 LangGraph：依赖缺失时不阻断模块加载，
+# 而是提供占位值，在实际执行工作流或触发人工审核时抛出明确的 60005 错误。
+try:
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Command, interrupt
+    try:
+        from langgraph.errors import GraphInterrupt
+    except Exception:  # noqa: BLE001
+        GraphInterrupt = None  # type: ignore
+except Exception as exc:  # pragma: no cover - 依赖缺失时在调用期给出明确错误
+    logger.warning("LangGraph import failed: %s", exc)
+    StateGraph = None  # type: ignore
+    START = "__start__"  # type: ignore
+    END = "__end__"  # type: ignore
+    MemorySaver = None  # type: ignore
+    Command = None  # type: ignore
+    GraphInterrupt = None  # type: ignore
+
+    def interrupt(value: Any) -> Any:  # type: ignore
+        """LangGraph 缺失时的 interrupt 占位实现：直接抛出工作流失败错误。
+
+        参数：
+            value: 原本要挂起并返回给审核方的信息。
+
+        异常：
+            AIError: 错误码 ERR_WORKFLOW_FAILED（60005）。
+        """
+        raise AIError(ERR_WORKFLOW_FAILED, "LangGraph 未正确安装，无法执行人工审核挂起")
+
+
+class WFState(TypedDict, total=False):
+    """工作流图状态（LangGraph State）。
+
+    字段（total=False 表示均可缺省）：
+        inputs: 工作流输入变量（含 question、model、skills、mcp_servers 等）。
+        variables: 运行时变量表：既保存各节点输出（按节点 ID 键），也保存节点输出展开的顶层键
+            以及 skill_prompt / matched_skills 等注入变量。
+        context: RAG/知识检索上下文列表（kb 节点命中会追加）。
+        output: 最终输出（end 节点写入 result/content）。
+        node_runs: 节点执行记录列表（状态、耗时、输入/输出计数、错误信息）。
+        branch_target: 条件分支节点计算出的目标节点 ID，供路由函数读取。
+        error_routes: 错误路由映射：失败节点 ID → 错误处理目标节点 ID。
+    """
+
+    inputs: Dict[str, Any]
+    variables: Dict[str, Any]
+    context: List[Dict[str, Any]]
+    output: Dict[str, Any]
+    node_runs: List[Dict[str, Any]]
+    branch_target: str
+    error_routes: Dict[str, str]
+
+
+# 全局内存检查点存储器：用于保存人工审核挂起时的图状态，按 thread_id 恢复。
+# LangGraph 不可用时为 None，在构建图时抛出 60005。
+_CHECKPOINTER = MemorySaver() if MemorySaver is not None else None
+
+
+def _count_records(value: Any) -> int:
+    """估算节点输出包含的记录条数，用于节点执行记录中的 output_count。
+
+    规则：
+    - None → 0；
+    - list → 长度；
+    - dict：优先取 hits/rows/items/citations/records 中列表字段的长度，
+      否则非空字典计为 1，空字典计为 0；
+    - 其他类型计为 1。
+    """
+    if value is None:
+        return 0
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, dict):
+        for key in ("hits", "rows", "items", "citations", "records"):
+            if key in value and isinstance(value[key], list):
+                return len(value[key])
+        return 1 if value else 0
+    return 1
+
+
+def _render_template(template: Any, ctx: Dict[str, Any]) -> str:
+    """渲染模板字符串中的 ``{{变量}}`` 占位符。
+
+    占位符语法：``{{ key }}``，支持通过点号访问嵌套字典（由 ``_lookup`` 解析）。
+    解析不到的变量渲染为空字符串；字典/列表类型的值渲染为 JSON 字符串（中文不转义）。
+
+    参数：
+        template: 模板内容（任意类型，None 视为空字符串）。
+        ctx: 变量上下文。
+
+    返回：
+        渲染后的字符串。
+    """
+    if template is None:
+        return ""
+    text = str(template)
+
+    def repl(match: re.Match) -> str:
+        """单个占位符替换回调：查找变量并转为字符串。"""
+        key = match.group(1).strip()
+        value = _lookup(ctx, key)
+        if value is None:
+            return ""
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    return re.sub(r"\{\{\s*([^}]+?)\s*\}\}", repl, text)
+
+
+def _lookup(ctx: Dict[str, Any], key: str) -> Any:
+    """从上下文中按键查找变量值。
+
+    先尝试直接以整个 key 作为顶层键查找；否则按 ``.`` 分割逐层深入字典取值。
+    路径中任一层缺失或当前值不是字典时返回 None。
+
+    参数：
+        ctx: 变量上下文字典。
+        key: 变量键或点号路径（如 ``alarm.severity``）。
+
+    返回：
+        找到的值，未找到返回 None。
+    """
+    if not key:
+        return None
+    if key in ctx:
+        return ctx[key]
+    current: Any = ctx
+    for part in key.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return None
+    return current
+
+
+def _to_number(value: Any) -> Optional[float]:
+    """将值安全转换为浮点数；布尔值转换为 1.0/0.0，无法转换时返回 None。"""
+    try:
+        if isinstance(value, bool):
+            return 1.0 if value else 0.0
+        return float(value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def evaluate_condition(cond: Any, ctx: Dict[str, Any]) -> bool:
+    """安全解析简单条件表达式，支持 field op value 与 in 列表。
+
+    支持的输入形式：
+    1. 字典：``{"field": "变量路径", "operator": "==", "value": 期望值}``，
+       operator 缺省为 ``==``；
+    2. 字符串列表成员：``severity in [高, 严重]``（逗号支持中英文，值可带引号），
+       忽略大小写比较；
+    3. 字符串比较：``field >= value`` / ``==`` / ``!=`` / ``>`` / ``<`` / ``<=`` / ``contains``，
+       比较值可带单/双引号；
+    4. 布尔字段：仅填写变量名，按布尔真值判断（None 为 False，数值非 0 为 True，
+       字符串非空且不为 false/0/no/否 为 True）。
+
+    参数：
+        cond: 条件定义（字典或字符串）。
+        ctx: 变量上下文，用于解析字段值。
+
+    返回：
+        条件是否成立；空条件返回 False。
+    """
+    if isinstance(cond, dict):
+        # 字典形式条件：field/operator/value
+        field = str(cond.get("field") or "")
+        operator = str(cond.get("operator") or "==").lower()
+        expected = cond.get("value")
+        actual = _lookup(ctx, field)
+        return _compare(actual, operator, expected)
+    text = str(cond or "").strip()
+    if not text:
+        return False
+    # severity in [高, 严重]
+    m = re.match(r"^([\w.\u4e00-\u9fa5]+)\s+in\s+\[(.*)\]$", text, re.IGNORECASE)
+    if m:
+        actual = _lookup(ctx, m.group(1))
+        # 拆分列表项并去除引号与空白
+        options = [x.strip().strip("'\"") for x in re.split(r"[,，]", m.group(2)) if x.strip()]
+        # 精确匹配或忽略大小写匹配
+        return str(actual) in options or (actual is not None and str(actual).lower() in [o.lower() for o in options])
+    # field op value 形式（运算符优先级按正则顺序匹配）
+    m = re.match(r"^([\w.\u4e00-\u9fa5]+)\s*(>=|<=|==|!=|>|<|contains)\s*(.+)$", text, re.IGNORECASE)
+    if m:
+        actual = _lookup(ctx, m.group(1))
+        return _compare(actual, m.group(2).lower(), m.group(3).strip().strip("'\""))
+    # 布尔字段
+    actual = _lookup(ctx, text)
+    if isinstance(actual, bool):
+        return actual
+    if actual is None:
+        return False
+    if isinstance(actual, (int, float)):
+        return actual != 0
+    return str(actual).lower() not in ("", "false", "0", "no", "否")
+
+
+def _compare(actual: Any, operator: str, expected: Any) -> bool:
+    """按运算符比较实际值与期望值。
+
+    规则：
+    - ``contains``：actual 为列表/元组/集合时判断成员包含；否则按字符串子串包含；
+    - ``==`` / ``=`` 与 ``!=`` / ``<>``：转为字符串后比较；
+    - ``>`` / ``>=`` / ``<`` / ``<=``：两侧均可转为数值时做数值比较，否则返回 False。
+
+    参数：
+        actual: 实际值。
+        operator: 小写运算符字符串。
+        expected: 期望值。
+
+    返回：
+        比较结果布尔值。
+    """
+    if operator == "contains":
+        if isinstance(actual, (list, tuple, set)):
+            return expected in actual
+        return str(expected) in str(actual or "")
+    if operator in ("==", "="):
+        return str(actual) == str(expected)
+    if operator in ("!=", "<>"):
+        return str(actual) != str(expected)
+    # 数值比较：无法转换时视为不成立
+    a_num = _to_number(actual)
+    e_num = _to_number(expected)
+    if a_num is not None and e_num is not None:
+        if operator == ">":
+            return a_num > e_num
+        if operator == ">=":
+            return a_num >= e_num
+        if operator == "<":
+            return a_num < e_num
+        if operator == "<=":
+            return a_num <= e_num
+    return False
+
+
+class WorkflowRunner:
+    """工作流执行器：负责节点执行、图构建、错误处理与 SSE 事件发射。
+
+    实例持有工作流定义（nodes/edges）、节点索引映射以及事件发射回调 ``emit(event, data)``。
+    主要方法：
+    - ``_execute_node``：按节点类型执行具体逻辑并返回 (输出, 状态增量)；
+    - ``_execute_tool``：执行 tool 节点的内置/MCP/自定义工具；
+    - ``_wrap_node``：包装节点执行（重试、耗时、事件、错误路由、人工审核中断透传）；
+    - ``_build_graph``：将节点与连线编译为 LangGraph 图（含条件与错误路由）；
+    - ``execute``：首次运行或从人工审核检查点恢复运行。
+    """
+
+    def __init__(self, definition: Dict[str, Any], emit):
+        """初始化工作流执行器。
+
+        参数：
+            definition: 工作流定义字典，包含 ``nodes``（节点列表）与 ``edges``（连线列表）。
+            emit: 异步事件回调 ``async def emit(event: str, data: Dict[str, Any])``，
+                用于向 SSE 队列推送事件。
+        """
+        self.definition = definition or {}
+        self.nodes: List[Dict[str, Any]] = list(self.definition.get("nodes") or [])
+        self.edges: List[Dict[str, Any]] = list(self.definition.get("edges") or [])
+        # 节点 ID → 节点定义 的索引映射
+        self.node_map = {str(n.get("id")): n for n in self.nodes if n.get("id") is not None}
+        self.emit = emit
+
+    async def _call_backend(self, method: str, path: str, **kwargs: Any) -> Any:
+        """调用后端服务 HTTP 接口（工作流节点内部使用）。
+
+        参数：
+            method: HTTP 方法。
+            path: 接口路径（相对 settings.backend_url）。
+            **kwargs: 透传给 httpx 的参数，支持 headers、json、params 等；
+                headers 会补充默认的 Content-Type: application/json。
+
+        返回：
+            JSON 响应体；非 JSON 响应返回 ``{"text": 响应文本}``。
+
+        异常：
+            httpx.HTTPStatusError: HTTP 状态码 >= 400 时由 raise_for_status 抛出。
+        """
+        url = settings.backend_url.rstrip("/") + path
+        headers = kwargs.pop("headers", {}) or {}
+        headers.setdefault("Content-Type", "application/json")
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.request(method, url, headers=headers, **kwargs)
+            resp.raise_for_status()
+            try:
+                return resp.json()
+            except Exception:  # noqa: BLE001
+                return {"text": resp.text}
+
+    async def _execute_node(self, node: Dict[str, Any], state: WFState) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """返回 (输出, 状态增量)。
+
+        按节点类型执行具体逻辑。通用上下文构造：
+        - ``ctx`` 合并输入变量、运行时变量，并附加 ``input`` 指向完整输入；
+        - ``question`` 缺省时依次回退 inputs 中的 question/query/prompt。
+
+        支持的节点类型及行为：
+        - start：输出 inputs；
+        - end：回溯查找上游 LLM/智能体节点输出或变量，汇总为最终 content/result；
+        - agent_auto/tool_agent/autonomous/auto_agent：调用智能体运行时（含工具/Skills/MCP）；
+        - llm/agent/chatflow：渲染提示词并流式调用 LLM，注入上下文与 skill_prompt；
+        - skill/skills：按问题匹配 Skills，输出 matched/skill_prompt/tool_keys；
+        - kb/knowledge/retrieval：向量化查询并检索 pgvector，命中追加到 context；
+        - ontology/sparql：调用后端 SPARQL 接口查询本体图数据（失败降级为 warning）；
+        - tool：委托 ``_execute_tool`` 执行内置/MCP/自定义工具；
+        - condition/branch：按分支条件求值确定目标节点，写入 branch_target；
+        - human/approval/review：推送等待审核事件并调用 LangGraph interrupt 挂起；
+        - http：发起外部 HTTP 请求（支持模板渲染 URL/请求体）；
+        - code/db/database：PoC 环境受控透传，不执行任意脚本；
+        - 其他：未知类型透传输入。
+
+        参数：
+            node: 节点定义（id/type/label/config）。
+            state: 当前工作流状态。
+
+        返回：
+            ``(output, updates)``：output 为该节点输出字典；updates 为需要写回图状态的特殊增量
+            （如 context、branch_target、variables 等）。
+
+        异常：
+            AIError: 配置缺失或外部调用失败时抛出（如 HTTP 节点未配置 URL、Embedding 未配置）。
+            GraphInterrupt: 人工审核节点触发的中断，用于挂起工作流。
+        """
+        node_id = str(node.get("id"))
+        node_type = str(node.get("type") or "llm").lower()
+        label = node.get("label") or node_id
+        config = node.get("config") or {}
+        inputs = state.get("inputs") or {}
+        variables = dict(state.get("variables") or {})
+        # 模板渲染与条件求值使用的上下文：输入变量 + 运行时变量 + input 引用
+        ctx: Dict[str, Any] = {**inputs, **variables, "input": inputs}
+        # question 缺省回退链：inputs.question → inputs.query → inputs.prompt
+        ctx.setdefault("question", inputs.get("question") or inputs.get("query") or inputs.get("prompt") or "")
+        context_list = list(state.get("context") or [])
+
+        output: Dict[str, Any] = {}
+        updates: Dict[str, Any] = {}
+
+        if node_type == "start":
+            # 开始节点：原样透传输入
+            output = {"inputs": inputs}
+        elif node_type == "end":
+            # 结束节点：按优先级推导最终回答文本
+            answer = ""
+            # 优先级 1：逆序查找最近的上游 LLM/智能体节点输出中的 content
+            for n in reversed(self.nodes):
+                nid = str(n.get("id"))
+                if nid == node_id:
+                    continue
+                if str(n.get("type") or "").lower() in ("llm", "agent", "chatflow"):
+                    out = variables.get(nid)
+                    if isinstance(out, dict) and out.get("content"):
+                        answer = str(out.get("content"))
+                        break
+            # 优先级 2：变量表中的顶层 content/result
+            if not answer:
+                for key in ("content", "result"):
+                    val = variables.get(key)
+                    if isinstance(val, str) and val.strip():
+                        answer = val
+                        break
+            # 优先级 3：逆序查找任意非 start 节点的输出（content/result/message 或 JSON 序列化）
+            if not answer:
+                for n in reversed(self.nodes):
+                    nid = str(n.get("id"))
+                    if nid == node_id or str(n.get("type") or "").lower() == "start":
+                        continue
+                    out = variables.get(nid)
+                    if not out:
+                        continue
+                    if isinstance(out, dict):
+                        for key in ("content", "result", "message"):
+                            val = out.get(key)
+                            if isinstance(val, str) and val.strip():
+                                answer = val
+                                break
+                    if not answer:
+                        answer = json.dumps(out, ensure_ascii=False)[:2000]
+                    break
+            # 优先级 4：图状态中的 output、变量 result 或原始输入
+            if not answer:
+                result_val = state.get("output") or variables.get("result") or inputs
+                if isinstance(result_val, str):
+                    answer = result_val
+                elif isinstance(result_val, dict):
+                    answer = str(result_val.get("content") or result_val.get("result") or "")
+            output = {"result": answer or variables.get("result") or inputs, "content": answer}
+        elif node_type in ("agent_auto", "tool_agent", "autonomous", "auto_agent"):
+            # 自主智能体节点：委托 run_agent_stream 执行完整的 Skills + 工具调用循环
+            # 用户提示词支持模板渲染，缺省为 {{question}}
+            question = _render_template(
+                config.get("userPrompt")
+                or config.get("user_prompt")
+                or config.get("prompt")
+                or "{{question}}",
+                ctx,
+            ).strip()
+            if not question:
+                question = str(ctx.get("question") or inputs.get("question") or "")
+            # 过滤可用工具：节点配置了 tools 时按 name/id 匹配，否则透传全部输入工具
+            available_tools = inputs.get("tools") if isinstance(inputs.get("tools"), list) else []
+            cfg_tools = config.get("tools")
+            if isinstance(cfg_tools, str):
+                cfg_tools = [x.strip() for x in re.split(r"[,，]", cfg_tools) if x.strip()]
+            if isinstance(cfg_tools, list) and cfg_tools:
+                wanted = {str(x) for x in cfg_tools}
+                tools_payload = [
+                    t for t in available_tools
+                    if isinstance(t, dict)
+                    and (str(t.get("name")) in wanted or str(t.get("id")) in wanted)
+                ]
+            else:
+                tools_payload = available_tools
+            # 节点级模型优先；"默认/default/auto" 占位值视为未指定
+            node_model = config.get("model") or inputs.get("model")
+            if isinstance(node_model, str) and node_model.strip() in ("默认", "default", "auto"):
+                node_model = None
+            input_model = inputs.get("model")
+            # 仅当节点未指定模型，或节点模型与请求输入模型一致时，才透传请求的 model_config，
+            # 避免把针对默认模型的密钥用于节点显式指定的其他模型
+            use_input_model_config = (
+                not config.get("model")
+                or not input_model
+                or str(config.get("model")).strip() == str(input_model).strip()
+            )
+            # 组装智能体运行时请求参数（字段与 AgentChatRequest 对齐）
+            agent_payload: Dict[str, Any] = {
+                "agent_name": label,
+                "question": question,
+                "system_prompt": _render_template(
+                    config.get("systemPrompt")
+                    or config.get("system_prompt")
+                    or inputs.get("systemPrompt")
+                    or "",
+                    ctx,
+                ),
+                "history": inputs.get("history") if isinstance(inputs.get("history"), list) else [],
+                "tools": tools_payload,
+                "skills": config.get("skills") if isinstance(config.get("skills"), list) else (inputs.get("skills") or []),
+                "space_ids": inputs.get("spaceIds") or inputs.get("space_ids") or [],
+                "mcp_servers": inputs.get("mcp_servers") if isinstance(inputs.get("mcp_servers"), list) else [],
+                "model": node_model,
+                "model_config": inputs.get("model_config") if use_input_model_config else None,
+                "model_configs": inputs.get("model_configs") if isinstance(inputs.get("model_configs"), dict) else None,
+                "kb_top_k": inputs.get("kbTopK") or inputs.get("kb_top_k") or 5,
+                "tenant_id": inputs.get("tenantId") or inputs.get("tenant_id") or "default",
+                "trace_id": inputs.get("traceId") or inputs.get("trace_id") or "",
+            }
+            full: List[str] = []
+            tool_calls: List[Any] = []
+            skills_hit: List[Any] = []
+            # 消费智能体运行时的 SSE 事件，转换为工作流事件继续向外推送
+            async for raw_ev in run_agent_stream(agent_payload):
+                ev_name = raw_ev.get("event")
+                raw_data = raw_ev.get("data")
+                try:
+                    ev_data = json.loads(raw_data) if isinstance(raw_data, str) else (raw_data or {})
+                except Exception:  # noqa: BLE001
+                    ev_data = {"content": raw_data}
+                if ev_name == "delta":
+                    chunk = str(ev_data.get("content") or "")
+                    if chunk:
+                        full.append(chunk)
+                        # delta 事件附带 node_id，便于前端定位到具体节点
+                        await self.emit("delta", {"node_id": node_id, "content": chunk})
+                elif ev_name == "tool":
+                    # 透传工具调用/发现事件
+                    await self.emit("tool", ev_data)
+                elif ev_name == "skill":
+                    # 透传 Skills 命中事件
+                    await self.emit("skill", ev_data)
+                elif ev_name == "end":
+                    # 记录工具调用摘要与命中 Skills；若流式过程无文本则回退使用 end 的完整内容
+                    if isinstance(ev_data.get("toolCalls"), list):
+                        tool_calls = ev_data.get("toolCalls") or []
+                    if isinstance(ev_data.get("skills"), list):
+                        skills_hit = ev_data.get("skills") or []
+                    if ev_data.get("content") and not full:
+                        full.append(str(ev_data.get("content")))
+                elif ev_name == "error":
+                    # 智能体运行时返回错误事件时，转为异常交由节点包装层处理（重试/错误路由）
+                    raise AIError(
+                        int(ev_data.get("code") or ERR_MODEL_CALL_FAILED),
+                        str(ev_data.get("message") or "自主智能体节点执行失败"),
+                    )
+            output = {
+                "content": "".join(full),
+                "toolCalls": tool_calls,
+                "skills": skills_hit,
+                "model": node_model or settings.llm_model,
+            }
+        elif node_type in ("llm", "agent", "chatflow"):
+            # 普通 LLM 节点：渲染用户提示词与系统提示词，流式调用模型
+            prompt = (
+                config.get("userPrompt")
+                or config.get("user_prompt")
+                or config.get("prompt")
+                or config.get("desc")
+                or "请处理以下输入：{{input}}"
+            )
+            system_prompt = (
+                config.get("systemPrompt")
+                or config.get("system_prompt")
+                or inputs.get("systemPrompt")
+                or "你是能源运营领域的智能助手。"
+            )
+            user_text = _render_template(prompt, ctx)
+            # 渲染结果为空时回退为输入的 JSON 文本
+            if not user_text.strip():
+                user_text = json.dumps(inputs, ensure_ascii=False)
+            # 若上游 kb 节点提供了检索上下文，则拼接最多 8 条作为参考资料前置到用户消息
+            if context_list:
+                context_text = "\n".join(
+                    str(item.get("content", item)) if isinstance(item, dict) else str(item)
+                    for item in context_list[:8]
+                )
+                user_text = f"参考资料：\n{context_text}\n\n{user_text}"
+            system_text = _render_template(system_prompt, ctx)
+            # 若工作流前置匹配了 Skills（variables.skill_prompt），注入到系统提示词
+            skill_prompt = variables.get("skill_prompt")
+            if isinstance(skill_prompt, str) and skill_prompt.strip():
+                system_text = f"{system_text}\n\n【已命中 Skills】\n{skill_prompt}"
+            messages: List[Dict[str, Any]] = [{"role": "system", "content": system_text}]
+            # 注入最近 10 条有效的 user/assistant 历史消息
+            history = inputs.get("history")
+            if isinstance(history, list):
+                for item in history[-10:]:
+                    if not isinstance(item, dict):
+                        continue
+                    role = str(item.get("role") or "")
+                    content = item.get("content")
+                    if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                        messages.append({"role": role, "content": content})
+            messages.append({"role": "user", "content": user_text})
+            # 解析节点模型：空或占位值（默认/default）时不指定模型
+            model_cfg = config.get("model") or inputs.get("model")
+            if isinstance(model_cfg, str) and model_cfg.strip() and model_cfg.strip() not in ("默认", "default"):
+                model = model_cfg.strip()
+            else:
+                model = None
+            input_model = inputs.get("model")
+            # 同自动智能体节点：仅在模型一致或未指定节点模型时透传请求的模型配置
+            use_input_model_config = (
+                not config.get("model")
+                or not input_model
+                or str(config.get("model")).strip() == str(input_model).strip()
+            )
+            full: List[str] = []
+            async for delta in stream_chat(
+                messages,
+                temperature=config.get("temperature"),
+                max_tokens=config.get("maxTokens") or config.get("max_tokens"),
+                model=model,
+                model_config=inputs.get("model_config") if use_input_model_config else None,
+                model_configs=inputs.get("model_configs") if isinstance(inputs.get("model_configs"), dict) else None,
+            ):
+                full.append(delta)
+                # 每个文本增量以带 node_id 的 delta 事件推送
+                await self.emit("delta", {"node_id": node_id, "content": delta})
+            output = {"content": "".join(full), "model": model or settings.llm_model}
+        elif node_type in ("skill", "skills"):
+            # Skills 匹配节点：根据问题匹配 Skills 并生成拼接提示词与工具键，供后续节点使用
+            skills = config.get("skills") or inputs.get("skills") or []
+            # 兼容 skills 以 JSON 字符串形式配置
+            if isinstance(skills, str):
+                try:
+                    skills = json.loads(skills)
+                except Exception:  # noqa: BLE001
+                    skills = []
+            question = str(ctx.get("question") or inputs.get("question") or inputs.get("query") or "")
+            matched = match_skills(question, skills if isinstance(skills, list) else [])
+            # 将命中 Skill 的提示词拼接；额外支持节点配置的补充 prompt 模板
+            prompt = "\n\n".join(
+                f"【{m.get('name')}】\n{m.get('prompt')}" for m in matched if m.get("prompt")
+            )
+            extra = _render_template(config.get("prompt") or "", ctx).strip()
+            if extra:
+                prompt = f"{prompt}\n\n{extra}".strip()
+            # 对外公开的命中信息（不暴露完整 prompt 正文）
+            public_matched = [
+                {k: m.get(k) for k in ("id", "name", "trigger", "tools", "promptPreview", "effect")}
+                for m in matched
+            ]
+            # 汇总命中的内置工具键（去重并排序）
+            tool_keys = sorted({k for m in matched for k in (m.get("toolKeys") or [])})
+            output = {
+                "matched": public_matched,
+                "count": len(public_matched),
+                "skill_prompt": prompt,
+                "tool_keys": tool_keys,
+            }
+        elif node_type in ("kb", "knowledge", "retrieval"):
+            # 知识检索节点：模板渲染查询 → Embedding → pgvector 相似度检索
+            query_tpl = config.get("query") or config.get("queryTemplate") or "{{question}}"
+            query = _render_template(query_tpl, ctx).strip() or str(inputs.get("question") or "")
+            if not embedding_available(inputs.get("embedding_config")):
+                raise AIError(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，知识检索节点无法执行")
+            vectors = await embed_texts([query], embedding_config=inputs.get("embedding_config"))
+            top_k = int(config.get("topK") or config.get("top_k") or 5)
+            threshold = float(config.get("threshold") or 0.0)
+            hits = vector_store.search(
+                tenant_id=str(inputs.get("tenantId") or inputs.get("tenant_id") or "default"),
+                query_embedding=vectors[0],
+                space_ids=config.get("spaceIds") or config.get("space_ids") or inputs.get("spaceIds") or inputs.get("space_ids"),
+                top_k=top_k,
+                threshold=threshold,
+            )
+            output = {"query": query, "hits": hits, "count": len(hits)}
+            # 将命中片段追加到工作流上下文，供后续 LLM 节点引用
+            context_list.extend(hits)
+            updates["context"] = context_list
+        elif node_type in ("ontology", "sparql"):
+            # 本体查询节点：调用后端 SPARQL 接口；未配置查询时使用默认 ABox 全量查询
+            query = config.get("sparql") or config.get("query")
+            if not query:
+                query = (
+                    "SELECT ?s ?p ?o WHERE { GRAPH <urn:ontology:abox:default> "
+                    "{ ?s ?p ?o } } LIMIT 50"
+                )
+            tenant = str(inputs.get("tenantId") or inputs.get("tenant_id") or "default")
+            query = _render_template(query, ctx)
+            try:
+                data = await self._call_backend(
+                    "POST",
+                    "/api/graph/sparql",
+                    json={"query": query, "tenantId": tenant},
+                    headers={"X-Tenant-Id": tenant},
+                )
+                rows = data.get("rows") if isinstance(data, dict) else data
+                output = {"rows": rows or [], "count": len(rows or []), "sparql": query}
+            except Exception as exc:  # noqa: BLE001
+                # 本体查询失败降级为空结果并附带 warning，不中断工作流
+                logger.warning("ontology node query failed: %s", exc)
+                output = {"rows": [], "count": 0, "sparql": query, "warning": f"本体查询失败：{exc}"}
+        elif node_type == "tool":
+            # 工具节点：内置工具（知识检索/本体查询/工单/通知）、MCP 工具或自定义工具
+            output = await self._execute_tool(config, ctx, inputs, state)
+        elif node_type in ("condition", "branch"):
+            # 条件分支节点：按 branches 顺序求值，首个命中分支的 target 作为跳转目标
+            branches = config.get("branches") or []
+            target = ""
+            matched_condition = ""
+            for idx, branch in enumerate(branches):
+                cond = branch.get("condition") if isinstance(branch, dict) else None
+                # 分支本身也可直接作为条件字典（未嵌套 condition 字段时）
+                if cond is None and isinstance(branch, dict):
+                    cond = branch
+                if evaluate_condition(cond, {**ctx, **variables}):
+                    target = str(branch.get("target") or "") if isinstance(branch, dict) else ""
+                    matched_condition = str(cond)
+                    break
+            # 未命中任何分支：回退到 defaultTarget/default
+            if not target:
+                default_target = str(config.get("defaultTarget") or config.get("default") or "")
+                if default_target:
+                    target = default_target
+            # 仍无目标：取第一条出边的目标节点
+            if not target:
+                outgoing = [str(e.get("target")) for e in self.edges if str(e.get("source")) == node_id]
+                target = outgoing[0] if outgoing else ""
+            output = {"matched": target, "condition": matched_condition, "branches": len(branches)}
+            # 写入 branch_target，供 LangGraph 条件路由函数读取
+            updates["branch_target"] = target
+        elif node_type in ("human", "approval", "review"):
+            # 人工审核节点：先推送 waiting_approval 事件，再调用 interrupt 挂起等待外部审核
+            message = _render_template(
+                config.get("message") or "请审核工作流执行结果，通过后继续执行",
+                {**ctx, **variables},
+            )
+            await self.emit(
+                "tool",
+                {
+                    "name": "approval",
+                    "node_id": node_id,
+                    "label": label,
+                    "status": "waiting_approval",
+                    "message": message,
+                    "payload": {"inputs": inputs, "variables": variables},
+                },
+            )
+            # LangGraph interrupt 会抛出中断信号，由检查点保存状态并结束本次执行
+            decision = interrupt(
+                {
+                    "node_id": node_id,
+                    "label": label,
+                    "message": message,
+                    "inputs": inputs,
+                    "variables": variables,
+                }
+            )
+            # 恢复时 interrupt 返回外部传入的 decision：兼容字典或布尔值
+            if isinstance(decision, dict):
+                approved = bool(decision.get("approved", True))
+                comment = decision.get("comment", "")
+                reviewer = decision.get("reviewer", "")
+            else:
+                approved = bool(decision)
+                comment = ""
+                reviewer = ""
+            output = {"approved": approved, "comment": comment, "reviewer": reviewer}
+            # 审核拒绝时在变量中标记 _rejected，便于后续节点/路由判断
+            if not approved:
+                updates["variables"] = {**variables, "_rejected": True}
+        elif node_type == "http":
+            # HTTP 节点：对 URL、请求头、请求体做模板渲染后发起外部请求
+            method = str(config.get("method") or "GET").upper()
+            url = _render_template(config.get("url") or "", ctx)
+            headers = config.get("headers") or {}
+            # headers 兼容字典或 JSON 字符串
+            if isinstance(headers, str):
+                try:
+                    headers = json.loads(headers)
+                except Exception:  # noqa: BLE001
+                    headers = {}
+            body = config.get("body")
+            if isinstance(body, str):
+                body = _render_template(body, ctx)
+            if not url:
+                raise AIError(ERR_WORKFLOW_FAILED, "HTTP 节点未配置 URL")
+            try:
+                async with httpx.AsyncClient(timeout=float(config.get("timeout") or 15)) as client:
+                    resp = await client.request(method, url, headers=headers, json=body if body else None)
+                    # 响应文本截断 4000 字；优先按 JSON 解析，失败则保留文本
+                    text = resp.text[:4000]
+                    try:
+                        parsed = resp.json()
+                    except Exception:  # noqa: BLE001
+                        parsed = None
+                    output = {"status": resp.status_code, "body": parsed if parsed is not None else text}
+            except Exception as exc:  # noqa: BLE001
+                raise AIError(ERR_WORKFLOW_FAILED, f"HTTP 节点请求失败：{exc}") from exc
+        elif node_type in ("code", "db", "database"):
+            # 代码/数据库节点：PoC 环境不执行任意脚本或 SQL，仅受控透传输入
+            output = {
+                "note": "PoC 环境代码/数据库节点以受控透传方式执行，不直接运行任意脚本",
+                "input": inputs,
+                "nodeType": node_type,
+            }
+        else:
+            # 未知节点类型：透传输入并附带提示
+            output = {"note": f"未知节点类型 {node_type}，已透传输入", "input": inputs}
+
+        return output, updates
+
+    async def _execute_tool(
+        self, config: Dict[str, Any], ctx: Dict[str, Any], inputs: Dict[str, Any], state: WFState
+    ) -> Dict[str, Any]:
+        """执行 tool 节点配置的工具调用。
+
+        支持的工具类别：
+        - 知识检索（kb_search / knowledge_search / 知识检索）：Embedding 后检索 pgvector；
+        - 本体查询（ontology_query / sparql / 本体查询）：调用后端 SPARQL 接口；
+        - 创建工单（create_workorder / workorder / 创建工单）：调用后端工单接口；
+        - 通知发送（notify / notification / 通知发送工具）：PoC 受控模拟，仅返回结果；
+        - MCP 工具：工具名以 ``mcp:`` 开头或配置了 mcpServer/mcpTool 时，按配置查找 MCP 服务，
+          新建客户端连接后调用 tools/call，并确保 finally 关闭；
+        - 其他：自定义工具受控回显（返回描述模板渲染结果、参数与输入）。
+
+        参数：
+            config: 工具节点配置（tool/toolName/name、params/arguments、query、sparql、mcpServer 等）。
+            ctx: 模板渲染上下文。
+            inputs: 工作流输入（含 tenantId、embedding_config、spaceIds、mcp_servers 等）。
+            state: 当前工作流状态。
+
+        返回：
+            包含 tool 字段与工具执行结果/命中的字典。
+
+        异常：
+            AIError: Embedding 未配置（60002）、MCP 服务/工具未配置或调用失败（60005）。
+        """
+        tool_name = str(config.get("tool") or config.get("toolName") or config.get("name") or "").lower()
+        params = config.get("params") or config.get("arguments") or {}
+        # params 为字符串时先模板渲染再按 JSON 解析，解析失败按空字典处理
+        if isinstance(params, str):
+            try:
+                params = json.loads(_render_template(params, ctx))
+            except Exception:  # noqa: BLE001
+                params = {}
+        tenant = str(inputs.get("tenantId") or inputs.get("tenant_id") or "default")
+        if tool_name in ("kb_search", "knowledge_search", "知识检索"):
+            # 知识检索工具：问题优先取 config.query，其次上下文中的 question/input
+            query = str(config.get("query") or ctx.get("question") or ctx.get("input") or "")
+            if not embedding_available(inputs.get("embedding_config")):
+                raise AIError(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，知识检索工具无法执行")
+            vectors = await embed_texts([query], embedding_config=inputs.get("embedding_config"))
+            hits = vector_store.search(
+                tenant_id=tenant,
+                query_embedding=vectors[0],
+                space_ids=config.get("spaceIds") or params.get("spaceIds") or inputs.get("spaceIds") or inputs.get("space_ids"),
+                top_k=int(config.get("topK") or params.get("topK") or 5),
+                threshold=float(config.get("threshold") or params.get("threshold") or 0.0),
+            )
+            return {"tool": tool_name, "query": query, "hits": hits, "count": len(hits)}
+        if tool_name in ("ontology_query", "sparql", "本体查询"):
+            # 本体查询工具：未配置 SPARQL 时按租户默认 ABox 图查询前 50 条三元组
+            query = str(config.get("sparql") or params.get("sparql") or "")
+            if not query:
+                query = (
+                    f"SELECT ?s ?p ?o WHERE {{ GRAPH <urn:ontology:abox:{tenant}> "
+                    "{ ?s ?p ?o } } LIMIT 50"
+                )
+            data = await self._call_backend(
+                "POST",
+                "/api/graph/sparql",
+                json={"query": query, "tenantId": tenant},
+                headers={"X-Tenant-Id": tenant},
+            )
+            rows = data.get("rows") if isinstance(data, dict) else data
+            return {"tool": tool_name, "rows": rows or [], "count": len(rows or [])}
+        if tool_name in ("create_workorder", "workorder", "创建工单"):
+            # 创建工单工具：描述字段支持模板渲染并截断 1000 字，来源默认 Workflow
+            payload = {
+                "title": config.get("title") or ctx.get("title") or "工作流自动生成工单",
+                "source": config.get("source") or "Workflow",
+                "priority": config.get("priority") or "中",
+                "assignee": config.get("assignee") or "工程师甲",
+                "description": _render_template(config.get("description") or "{{input}}", ctx)[:1000],
+                "alarmId": ctx.get("alarmId") or inputs.get("alarmId"),
+            }
+            data = await self._call_backend(
+                "POST",
+                "/api/workflow/tools/workorder",
+                json=payload,
+                headers={"X-Tenant-Id": tenant},
+            )
+            return {"tool": tool_name, "workOrder": data}
+        if tool_name in ("notify", "notification", "通知发送工具"):
+            # 通知发送工具：PoC 环境仅返回模拟发送结果
+            return {
+                "tool": tool_name,
+                "sent": True,
+                "target": config.get("target") or "运维值班",
+                "message": _render_template(config.get("message") or "{{input}}", ctx)[:500],
+            }
+        if tool_name.startswith("mcp:") or config.get("mcpServer") or config.get("mcpTool"):
+            # MCP 工具：解析服务标识与原始工具名
+            server_key = str(config.get("mcpServer") or "")
+            original_tool = str(config.get("mcpTool") or config.get("toolName") or "")
+            # 支持 mcp:{server}:{tool} 形式的工具名
+            if tool_name.startswith("mcp:"):
+                parts = tool_name.split(":", 2)
+                if len(parts) >= 2:
+                    server_key = parts[1]
+                if len(parts) >= 3 and not original_tool:
+                    original_tool = parts[2]
+            servers = inputs.get("mcp_servers") if isinstance(inputs.get("mcp_servers"), list) else []
+            target = None
+            # 按服务 id 或 name 匹配目标 MCP 服务配置
+            for server in servers:
+                if not isinstance(server, dict):
+                    continue
+                if server_key and server_key in (str(server.get("id")), str(server.get("name"))):
+                    target = server
+                    break
+            # 仅配置了一个服务且未指定 server_key 时默认使用该服务
+            if target is None and len(servers) == 1 and not server_key:
+                target = servers[0]
+            if target is None:
+                raise AIError(ERR_WORKFLOW_FAILED, f"MCP 工具节点未找到可用 MCP 服务：{server_key or '未指定'}")
+            if not original_tool:
+                raise AIError(ERR_WORKFLOW_FAILED, "MCP 工具节点未配置工具名称")
+            client = MCPClient(
+                name=str(target.get("name") or server_key or "mcp"),
+                transport=str(target.get("transport") or target.get("trans") or "SSE"),
+                endpoint=str(target.get("endpoint") or ""),
+                auth_type=str(target.get("auth_type") or target.get("auth") or ""),
+                secret=str(target.get("secret") or ""),
+                timeout=8.0,
+            )
+            try:
+                # 建立连接并调用 MCP 工具
+                await client.connect()
+                result = await client.call_tool(original_tool, params if isinstance(params, dict) else {})
+                if result.get("isError"):
+                    raise AIError(ERR_WORKFLOW_FAILED, str(result.get("text") or "MCP 工具返回错误"))
+                return {
+                    "tool": f"mcp:{target.get('name')}:{original_tool}",
+                    "server": target.get("name"),
+                    "result": {
+                        "text": result.get("text"),
+                        "structuredContent": result.get("structuredContent"),
+                    },
+                }
+            except AIError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise AIError(ERR_WORKFLOW_FAILED, f"MCP 工具调用失败：{exc}") from exc
+            finally:
+                # 无论成功失败都关闭 MCP 客户端
+                await client.close()
+        # 自定义工具：默认返回受控回显，可在二期接入真实工具注册表
+        return {
+            "tool": tool_name or "custom_tool",
+            "result": {
+                "message": _render_template(config.get("description") or "工具已执行", ctx),
+                "params": params,
+                "input": inputs,
+            },
+        }
+
+    async def _wrap_node(self, node: Dict[str, Any], state: WFState) -> Dict[str, Any]:
+        """包装单个节点的执行：事件推送、重试、错误处理/路由与状态合并。
+
+        执行流程：
+        1. 解析节点重试次数（retry/retryCount，默认 0）与错误路由目标（onErrorTarget/errorTarget）；
+        2. 推送 node_start（status=running）tool 事件；
+        3. 循环执行节点，失败时按次数重试并线性退避（0.3s * 次数，最长 2s）；
+           若异常为 LangGraph 中断（GraphInterrupt 或类名含 Interrupt），直接向上抛出以挂起流程；
+        4. 全部尝试失败：
+           - 记录 failed 节点执行记录并推送 node_end(failed) 事件；
+           - 若配置了错误路由目标且节点类型不是 condition，则写入 error_routes 并把错误输出
+             作为该节点变量返回，由图的错误路由把流程导向错误处理节点；
+           - 否则抛出 AIError（业务异常保留原错误码，其他异常包装为 60005）；
+        5. 成功：
+           - 记录 completed 节点执行记录并推送 node_end(completed) 事件；
+           - 将节点输出写入 variables[node_id]，并把输出顶层键合并到变量表
+             （已存在的键不覆盖，skill_prompt/matched_skills 始终覆盖）；
+           - 合并 context 更新与 branch_target（条件节点路由依据）。
+
+        参数：
+            node: 节点定义。
+            state: 当前工作流状态。
+
+        返回：
+            状态增量字典（variables/context/output/node_runs/branch_target/error_routes）。
+
+        异常：
+            AIError: 节点执行失败且未配置错误路由时抛出。
+            GraphInterrupt: 人工审核节点触发的中断，向上传递由 LangGraph 挂起。
+        """
+        node_id = str(node.get("id"))
+        node_type = str(node.get("type") or "llm").lower()
+        label = node.get("label") or node_id
+        config = node.get("config") or {}
+        # 解析重试次数（非法值按 0 处理）
+        try:
+            retry = max(0, int(config.get("retry") or config.get("retryCount") or 0))
+        except Exception:  # noqa: BLE001
+            retry = 0
+        # 错误路由目标节点 ID（节点失败时跳转）
+        on_error = str(config.get("onErrorTarget") or config.get("errorTarget") or "").strip()
+        started = time.perf_counter()
+        # 推送节点开始事件
+        await self.emit(
+            "tool",
+            {
+                "name": "node_start",
+                "node_id": node_id,
+                "label": label,
+                "node_type": node_type,
+                "status": "running",
+            },
+        )
+        output: Dict[str, Any] = {}
+        updates: Dict[str, Any] = {}
+        last_exc: Optional[BaseException] = None
+        # 最多执行 retry + 1 次（首次执行 + 重试）
+        for attempt in range(retry + 1):
+            try:
+                output, updates = await self._execute_node(node, state)
+                last_exc = None
+                break
+            except Exception as exc:  # noqa: BLE001
+                if (GraphInterrupt is not None and isinstance(exc, GraphInterrupt)) or "Interrupt" in exc.__class__.__name__:
+                    # 人工审核节点触发 LangGraph 中断，交由检查点挂起流程，不能包装为普通错误
+                    raise
+                last_exc = exc
+                if attempt < retry:
+                    # 重试前线性退避：0.3s、0.6s、0.9s... 最长 2s
+                    await asyncio.sleep(min(2.0, 0.3 * (attempt + 1)))
+                    continue
+                break
+
+        if last_exc is not None:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            # 区分业务异常（保留原错误码）与未知异常（包装为 60005）
+            if isinstance(last_exc, AIError):
+                error_code = last_exc.code
+                error_msg = last_exc.message
+                wrapped = last_exc
+            else:
+                logger.exception("workflow node %s failed", node_id)
+                wrapped = AIError(ERR_WORKFLOW_FAILED, f"节点「{label}」执行失败：{last_exc}")
+                error_code = wrapped.code
+                error_msg = wrapped.message
+            # 追加失败执行记录
+            runs = list(state.get("node_runs") or [])
+            runs.append(
+                {
+                    "node_id": node_id,
+                    "label": label,
+                    "node_type": node_type,
+                    "status": "failed",
+                    "elapsed_ms": elapsed_ms,
+                    "input_count": 1,
+                    "output_count": 0,
+                    "error": error_msg,
+                }
+            )
+            error_output = {"error": error_msg, "failed": True}
+            # 推送节点结束事件（failed），携带错误码与错误输出
+            await self.emit(
+                "tool",
+                {
+                    "name": "node_end",
+                    "node_id": node_id,
+                    "label": label,
+                    "node_type": node_type,
+                    "status": "failed",
+                    "elapsed_ms": elapsed_ms,
+                    "error": {"code": error_code, "message": error_msg},
+                    "output": error_output,
+                },
+            )
+            # 配置了错误路由时：记录 error_routes 并返回错误输出，由路由函数导向错误处理节点
+            if on_error and on_error in self.node_map and node_type != "condition":
+                variables = dict(state.get("variables") or {})
+                variables[node_id] = error_output
+                error_routes = dict(state.get("error_routes") or {})
+                error_routes[node_id] = on_error
+                return {
+                    "variables": variables,
+                    "context": state.get("context") or [],
+                    "output": state.get("output") or {},
+                    "node_runs": runs,
+                    "error_routes": error_routes,
+                }
+            # 无错误路由：把执行记录写回状态后向上抛出，终止工作流
+            state["node_runs"] = runs
+            raise wrapped from (last_exc if isinstance(last_exc, Exception) else None)
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        # 追加成功执行记录
+        runs = list(state.get("node_runs") or [])
+        runs.append(
+            {
+                "node_id": node_id,
+                "label": label,
+                "node_type": node_type,
+                "status": "completed",
+                "elapsed_ms": elapsed_ms,
+                "input_count": 1,
+                "output_count": _count_records(output),
+            }
+        )
+        # 推送节点结束事件（completed），携带输出与输出记录数
+        await self.emit(
+            "tool",
+            {
+                "name": "node_end",
+                "node_id": node_id,
+                "label": label,
+                "node_type": node_type,
+                "status": "completed",
+                "elapsed_ms": elapsed_ms,
+                "output_count": _count_records(output),
+                "output": output,
+            },
+        )
+
+        # 合并变量：按节点 ID 保存输出，并把输出顶层键展开到变量表供模板引用
+        variables = dict(state.get("variables") or {})
+        variables[node_id] = output
+        if isinstance(output, dict):
+            for key, value in output.items():
+                if key not in variables or key in ("skill_prompt", "matched_skills"):
+                    variables[key] = value
+        context_list = updates.get("context", state.get("context") or [])
+        result: Dict[str, Any] = {
+            "variables": variables,
+            "context": context_list,
+            "output": output if node_type == "end" else (state.get("output") or {}),
+            "node_runs": runs,
+        }
+        if node_type == "end":
+            result["output"] = output
+        # 条件节点写回分支目标，供条件路由函数决定下一节点
+        if "branch_target" in updates:
+            result["branch_target"] = updates["branch_target"]
+        elif node_type == "condition":
+            result["branch_target"] = updates.get("branch_target", "")
+        return result
+
+    def _build_graph(self):
+        """将工作流定义编译为 LangGraph 可执行图。
+
+        构建步骤：
+        1. 校验 LangGraph 依赖与节点非空；
+        2. 为每个节点注册包装后的执行函数；
+        3. 统计出边与入边，过滤掉指向不存在节点的连线；
+        4. 确定开始节点（优先 type=start，其次入度为 0 的节点），连接 START；
+        5. 按节点类型连接边：
+           - end 节点：连接 END；
+           - condition/branch 节点：收集分支目标、默认目标与出边目标作为候选，
+             使用条件边 + branch_router 根据状态中的 branch_target 选择下一节点
+             （不在候选中时回退到首个候选目标）；
+           - 其他节点：若配置了错误路由目标，则使用条件边 + error_router：
+             状态 error_routes 中该节点映射到错误目标时走错误目标，否则走默认正常目标；
+             无错误路由时按出边连接，无出边则直接连接 END；
+        6. 使用全局内存检查点编译图，支持人工审核中断后的恢复。
+
+        返回：
+            编译后的 LangGraph 图对象。
+
+        异常：
+            AIError: LangGraph 未安装、节点为空、缺少开始节点、条件节点缺少目标连线（均为 60005）。
+        """
+        if StateGraph is None or _CHECKPOINTER is None:
+            raise AIError(ERR_WORKFLOW_FAILED, "LangGraph 运行时未安装，无法执行工作流")
+        if not self.nodes:
+            raise AIError(ERR_WORKFLOW_FAILED, "工作流定义为空，至少需要一个开始节点")
+
+        graph = StateGraph(WFState)
+        # 注册所有节点，每个节点执行函数由 _make_node_fn 包装
+        for node in self.nodes:
+            node_id = str(node.get("id"))
+            graph.add_node(node_id, self._make_node_fn(node))
+
+        # 整理出边与入边（忽略指向不存在节点的脏连线）
+        outgoing: Dict[str, List[Dict[str, Any]]] = {}
+        incoming: Dict[str, int] = {str(n.get("id")): 0 for n in self.nodes}
+        for edge in self.edges:
+            source = str(edge.get("source"))
+            target = str(edge.get("target"))
+            if source not in self.node_map or target not in self.node_map:
+                continue
+            outgoing.setdefault(source, []).append(edge)
+            incoming[target] = incoming.get(target, 0) + 1
+
+        # 选择开始节点：优先 type=start；否则选入度为 0 的节点
+        start_node = next((n for n in self.nodes if str(n.get("type")).lower() == "start"), None)
+        if start_node is None:
+            start_node = next((n for n in self.nodes if incoming.get(str(n.get("id")), 0) == 0), None)
+        if start_node is None:
+            raise AIError(ERR_WORKFLOW_FAILED, "工作流缺少开始节点")
+        graph.add_edge(START, str(start_node.get("id")))
+
+        # 逐个节点连接出边/条件边
+        for node in self.nodes:
+            node_id = str(node.get("id"))
+            node_type = str(node.get("type") or "").lower()
+            if node_type == "end":
+                # 结束节点直接连到图的 END
+                graph.add_edge(node_id, END)
+                continue
+            edges = outgoing.get(node_id, [])
+            if node_type in ("condition", "branch"):
+                # 条件分支：收集所有可能目标（分支 target、默认目标、出边目标）
+                config = node.get("config") or {}
+                branches = config.get("branches") or []
+                targets: List[str] = []
+                for branch in branches:
+                    if isinstance(branch, dict):
+                        tgt = str(branch.get("target") or "")
+                        if tgt in self.node_map and tgt not in targets:
+                            targets.append(tgt)
+                default_target = str(config.get("defaultTarget") or config.get("default") or "")
+                if default_target in self.node_map and default_target not in targets:
+                    targets.append(default_target)
+                for edge in edges:
+                    tgt = str(edge.get("target"))
+                    if tgt in self.node_map and tgt not in targets:
+                        targets.append(tgt)
+                if not targets:
+                    raise AIError(ERR_WORKFLOW_FAILED, f"条件分支节点「{node.get('label') or node_id}」缺少目标连线")
+                mapping = {t: t for t in targets}
+                default_target_id = targets[0]
+
+                def branch_router(state: WFState, _targets=targets, _default=default_target_id) -> str:
+                    """条件路由函数：读取状态中的 branch_target，不在候选目标中时回退默认目标。"""
+                    target = state.get("branch_target") or ""
+                    if target in _targets:
+                        return target
+                    return _default
+
+                graph.add_conditional_edges(node_id, branch_router, mapping)
+            else:
+                config = node.get("config") or {}
+                on_error = str(config.get("onErrorTarget") or config.get("errorTarget") or "").strip()
+                normal_targets = [
+                    str(edge.get("target")) for edge in edges if str(edge.get("target")) in self.node_map
+                ]
+                if on_error in self.node_map and node_type != "end":
+                    # 配置了错误路由：以条件边在“正常目标”与“错误目标”之间选择
+                    mapping: Dict[str, Any] = {t: t for t in normal_targets}
+                    if not mapping:
+                        mapping["__end__"] = END
+                    if on_error not in mapping:
+                        mapping[on_error] = on_error
+                    default_key = normal_targets[0] if normal_targets else "__end__"
+
+                    def error_router(
+                        state: WFState,
+                        _node: str = node_id,
+                        _mapping: Dict[str, Any] = mapping,
+                        _on_error: str = on_error,
+                        _default: str = default_key,
+                    ) -> str:
+                        """错误路由函数：状态 error_routes 中该节点指向错误目标时走错误目标，否则默认正常目标。"""
+                        route = (state.get("error_routes") or {}).get(_node) or ""
+                        if route == _on_error and _on_error in _mapping:
+                            return _on_error
+                        return _default
+
+                    graph.add_conditional_edges(node_id, error_router, mapping)
+                elif edges:
+                    # 普通多出边：逐条连接（LangGraph 会并行调度或按序汇聚）
+                    for edge in edges:
+                        graph.add_edge(node_id, str(edge.get("target")))
+                else:
+                    # 无出边且无错误路由：直接结束
+                    graph.add_edge(node_id, END)
+
+        return graph.compile(checkpointer=_CHECKPOINTER)
+
+    def _make_node_fn(self, node: Dict[str, Any]):
+        """为指定节点生成 LangGraph 节点执行函数。
+
+        参数：
+            node: 节点定义。
+
+        返回：
+            异步节点函数 ``node_fn(state) -> 状态增量``，内部委托 ``_wrap_node``。
+        """
+
+        async def node_fn(state: WFState) -> Dict[str, Any]:
+            """LangGraph 节点回调：执行包装后的节点逻辑并返回状态增量。"""
+            return await self._wrap_node(node, state)
+
+        return node_fn
+
+    async def execute(
+        self,
+        inputs: Optional[Dict[str, Any]],
+        resume_decision: Optional[Dict[str, Any]],
+        thread_id: str,
+    ) -> Dict[str, Any]:
+        """执行工作流（首次运行或从人工审核检查点恢复）。
+
+        参数：
+            inputs: 工作流输入字典；恢复运行时可为 None。
+            resume_decision: 审核决策；非 None 表示从 thread_id 对应检查点恢复运行，
+                会通过 ``Command(resume=resume_decision)`` 注入人工审核节点的 interrupt 返回值。
+            thread_id: 线程 ID，用于关联 LangGraph 检查点（同一 thread 才能恢复挂起的流程）。
+
+        返回：
+            图执行结束后的状态字典（可能包含 ``__interrupt__`` 表示流程挂起等待审核）。
+
+        异常：
+            AIError: LangGraph 未安装或 Command 不可用（60005）。
+        """
+        graph = self._build_graph()
+        # 线程 ID 绑定检查点；recursion_limit=50 限制图的最大递归步数
+        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 50}
+        if resume_decision is not None:
+            # 恢复模式：用 Command(resume=...) 唤醒挂起的人工审核节点
+            if Command is None:
+                raise AIError(ERR_WORKFLOW_FAILED, "LangGraph Command 不可用，无法恢复运行")
+            result = await graph.ainvoke(Command(resume=resume_decision), config)
+        else:
+            # 首次运行：预处理输入与全局 Skills 匹配
+            input_map = dict(inputs or {})
+            initial_variables = dict(input_map)
+            # 判断工作流是否包含自主智能体节点（这些节点自身会匹配 Skills 并推送 skill 事件）
+            has_auto_node = any(
+                str(n.get("type") or "").lower() in ("agent_auto", "tool_agent", "autonomous", "auto_agent")
+                for n in self.nodes
+            )
+            skills = input_map.get("skills")
+            if isinstance(skills, list) and skills:
+                question = str(input_map.get("question") or input_map.get("query") or "")
+                matched = match_skills(question, skills)
+                if matched:
+                    public_matched = [
+                        {k: m.get(k) for k in ("id", "name", "trigger", "tools", "promptPreview", "effect")}
+                        for m in matched
+                    ]
+                    # 无自主智能体节点时由工作流入口统一推送 skill 事件；否则由智能体节点内部推送
+                    if not has_auto_node:
+                        await self.emit("skill", {"skills": public_matched})
+                    # 拼接命中 Skills 提示词并写入初始变量，供 LLM/Skill 节点使用
+                    prompt = "\n\n".join(
+                        f"【{m.get('name')}】\n{m.get('prompt')}" for m in matched if m.get("prompt")
+                    )
+                    initial_variables["skill_prompt"] = prompt
+                    initial_variables["matched_skills"] = public_matched
+            initial: WFState = {
+                "inputs": input_map,
+                "variables": initial_variables,
+                "context": [],
+                "output": {},
+                "node_runs": [],
+                "branch_target": "",
+                "error_routes": {},
+            }
+            result = await graph.ainvoke(initial, config)
+        return dict(result)
+
+
+def _serialize_interrupt(result: Dict[str, Any]) -> Any:
+    """提取并序列化 LangGraph 中断信息。
+
+    参数：
+        result: 图执行结果字典，可能包含 ``__interrupt__`` 字段。
+
+    返回：
+        无中断时返回 None；否则返回首个中断的 value（字典直接返回，
+        非字典包装为 ``{"value": ...}``），解析异常时返回 ``{"value": 字符串}``。
+    """
+    interrupts = result.get("__interrupt__")
+    if not interrupts:
+        return None
+    try:
+        first = interrupts[0]
+        # LangGraph 中断对象通常带 value 属性，非对象时直接取原值
+        value = getattr(first, "value", first)
+        if isinstance(value, dict):
+            return value
+        return {"value": value}
+    except Exception:  # noqa: BLE001
+        return {"value": str(interrupts)}
+
+
+async def workflow_stream(
+    definition: Dict[str, Any],
+    inputs: Optional[Dict[str, Any]] = None,
+    resume_decision: Optional[Dict[str, Any]] = None,
+    thread_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    timeout_sec: Optional[int] = None,
+):
+    """执行工作流并以 SSE 推送 start / delta / tool / end / error。
+
+    实现采用“后台生产者任务 + 异步队列”桥接模式：
+    - 后台任务运行工作流并通过 ``emit`` 将事件写入队列；
+    - 当前异步生成器从队列读取事件并转换为 SSE 字典逐个产出；
+    - 队列中的 ``None`` 作为结束哨兵，表示后台任务已结束。
+
+    参数：
+        definition: 工作流定义（nodes/edges）。
+        inputs: 工作流输入；恢复运行时为 None。
+        resume_decision: 人工审核恢复决策；非 None 表示恢复模式。
+        thread_id: 线程 ID（用于检查点）；为空时自动生成 ``wf-xxxx``。
+        run_id: 运行 ID；为空时自动生成 ``RUN-时间戳``。
+        trace_id: 链路追踪 ID。
+        timeout_sec: 整体执行超时时间（秒）；> 0 时生效，超时抛出 60005 错误事件。
+
+    产出：
+        SSE 事件字典：
+        - start：run_id、thread_id、trace_id、mode（run/resume）；
+        - delta：节点流式文本增量；
+        - tool：节点开始/结束、工具调用、人工审核等待等事件；
+        - skill：Skills 命中事件（如有）；
+        - end：status=completed（含 output/node_runs/variables）或
+          status=pending_approval（含 interrupt/node_runs/variables）；
+        - error：业务错误码与信息（含 run_id/thread_id）。
+
+    异常：
+        无（错误统一以 error 事件返回）。
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+    # 未传入 thread_id/run_id 时自动生成，保证每次运行可追踪
+    actual_thread = thread_id or f"wf-{uuid.uuid4().hex[:12]}"
+    actual_run = run_id or f"RUN-{int(time.time() * 1000)}"
+
+    async def emit(event: str, data: Dict[str, Any]) -> None:
+        """事件发射回调：将 (事件名, 数据) 放入队列，由 SSE 生成器消费。"""
+        await queue.put((event, data))
+
+    runner = WorkflowRunner(definition, emit)
+
+    async def producer() -> None:
+        """后台生产者任务：执行工作流并将 start / end / error 事件写入队列。"""
+        try:
+            # 推送开始事件，标明本次是首次运行还是人工审核恢复
+            await emit(
+                "start",
+                {
+                    "run_id": actual_run,
+                    "thread_id": actual_thread,
+                    "trace_id": trace_id,
+                    "mode": "resume" if resume_decision is not None else "run",
+                },
+            )
+            if settings.llm_configured is False:
+                # 纯非 LLM 工作流仍可执行；LLM 节点会在调用时抛出 60001
+                pass
+            # 配置了正数超时时间时，用 asyncio.wait_for 包裹整体执行
+            if timeout_sec and int(timeout_sec) > 0:
+                try:
+                    result = await asyncio.wait_for(
+                        runner.execute(inputs, resume_decision, actual_thread),
+                        timeout=float(timeout_sec),
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise AIError(
+                        ERR_WORKFLOW_FAILED,
+                        f"工作流执行超时（超过 {int(timeout_sec)} 秒）",
+                    ) from exc
+            else:
+                result = await runner.execute(inputs, resume_decision, actual_thread)
+            interrupts = result.get("__interrupt__")
+            if interrupts:
+                # 存在人工审核中断：输出 pending_approval，前端需携带 thread_id 调用 /resume 恢复
+                payload = _serialize_interrupt(result)
+                await emit(
+                    "end",
+                    {
+                        "run_id": actual_run,
+                        "thread_id": actual_thread,
+                        "status": "pending_approval",
+                        "interrupt": payload,
+                        "node_runs": result.get("node_runs") or [],
+                        "variables": result.get("variables") or {},
+                    },
+                )
+            else:
+                # 正常完成：输出最终结果、节点执行记录与变量
+                await emit(
+                    "end",
+                    {
+                        "run_id": actual_run,
+                        "thread_id": actual_thread,
+                        "status": "completed",
+                        "output": result.get("output") or {},
+                        "node_runs": result.get("node_runs") or [],
+                        "variables": result.get("variables") or {},
+                    },
+                )
+        except AIError as exc:
+            # 业务异常：携带业务错误码输出 error 事件
+            await emit(
+                "error",
+                {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "run_id": actual_run,
+                    "thread_id": actual_thread,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 未预期异常：记录堆栈并以 60005 输出 error 事件
+            logger.exception("workflow execution failed")
+            await emit(
+                "error",
+                {
+                    "code": ERR_WORKFLOW_FAILED,
+                    "message": f"工作流执行失败：{exc}",
+                    "run_id": actual_run,
+                    "thread_id": actual_thread,
+                },
+            )
+        finally:
+            # 无论成功失败都写入结束哨兵，通知消费端退出循环
+            await queue.put(None)
+
+    task = asyncio.create_task(producer())
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        event, data = item
+        yield sse_event(event, data)
+    # 等待后台任务结束，确保异常已被消费
+    await task
+
+
+def workflow_sse_response(**kwargs: Any) -> EventSourceResponse:
+    """构造工作流 SSE 响应对象。
+
+    参数：
+        **kwargs: 透传给 ``workflow_stream`` 的参数（definition、inputs、resume_decision、
+            thread_id、run_id、trace_id、timeout_sec）。
+
+    返回：
+        ``EventSourceResponse``，心跳间隔 15 秒。
+    """
+    return EventSourceResponse(workflow_stream(**kwargs), ping=15)

@@ -1,0 +1,95 @@
+/**
+ * 前端路由配置
+ *
+ * 路由结构：
+ * - /login：登录页（public，无需登录即可访问）
+ * - /：主布局 MainLayout，默认重定向到 /overview，其下所有子页面通过嵌套路由渲染在布局的 <router-view> 中
+ * - 未匹配路径统一重定向到 /overview
+ *
+ * 页面 meta 约定：
+ * - title：页面标题（用于浏览器标题与面包屑）
+ * - page：原型页面编号（P0~P12）
+ * - public：标记为公开页面，跳过登录校验
+ */
+import { createRouter, createWebHistory } from 'vue-router'
+import MainLayout from '../layout/MainLayout.vue'
+
+/** 路由表定义 */
+const routes = [
+  {
+    path: '/login',
+    name: 'login',
+    component: () => import('../views/Login.vue'),
+    meta: { title: '登录', public: true },
+  },
+  {
+    path: '/',
+    component: MainLayout,
+    redirect: '/overview',
+    children: [
+      // 平台总览（P0）
+      { path: 'overview', name: 'overview', component: () => import('../views/Overview.vue'), meta: { title: '平台总览', page: 'P0' } },
+      // 知识图谱探索（P1）
+      { path: 'graph', name: 'graph', component: () => import('../views/GraphExplorer.vue'), meta: { title: '知识图谱', page: 'P1' } },
+      // 本体模型构建（P2）
+      { path: 'ontology', name: 'ontology', component: () => import('../views/Ontology.vue'), meta: { title: '本体模型构建', page: 'P2' } },
+      // 知识抽取（P3）
+      { path: 'extract', name: 'extract', component: () => import('../views/Extraction.vue'), meta: { title: '知识抽取', page: 'P3' } },
+      // 知识库管理（P4）
+      { path: 'kb', name: 'kb', component: () => import('../views/KnowledgeBase.vue'), meta: { title: '知识库', page: 'P4' } },
+      // 智能问答（P5）
+      { path: 'qa', name: 'qa', component: () => import('../views/Qa.vue'), meta: { title: '智能问答', page: 'P5' } },
+      // AI 工作台（P6）
+      { path: 'workbench', name: 'workbench', component: () => import('../views/Workbench.vue'), meta: { title: 'AI 工作台', page: 'P6' } },
+      // 本体应用（P7）
+      { path: 'apps', name: 'apps', component: () => import('../views/Apps.vue'), meta: { title: '本体应用', page: 'P7' } },
+      // 数据源配置与接入（P8）
+      { path: 'datasource', name: 'datasource', component: () => import('../views/DataSource.vue'), meta: { title: '数据源配置与接入', page: 'P8' } },
+      // 质量中心（P9）
+      { path: 'quality', name: 'quality', component: () => import('../views/Quality.vue'), meta: { title: '质量中心', page: 'P9' } },
+      // 业务智能体（P10）
+      { path: 'agents', name: 'agents', component: () => import('../views/Agents.vue'), meta: { title: '业务智能体', page: 'P10' } },
+      // 运营与审计（P11）
+      { path: 'audit', name: 'audit', component: () => import('../views/Audit.vue'), meta: { title: '运营与审计', page: 'P11' } },
+      // 系统管理（P12）
+      { path: 'system', name: 'system', component: () => import('../views/System.vue'), meta: { title: '系统管理', page: 'P12' } },
+    ],
+  },
+  // 兜底路由：未匹配的任意路径重定向到平台总览
+  { path: '/:pathMatch(.*)*', redirect: '/overview' },
+]
+
+/** 路由实例（基于 HTML5 History 模式） */
+const router = createRouter({
+  history: createWebHistory(),
+  routes,
+})
+
+/**
+ * 全局前置守卫：登录态校验与页面标题设置。
+ *
+ * 逻辑：
+ * 1. 目标路由非公开（!meta.public）且本地无 Token → 重定向到 /login，并携带 redirect 参数记录原目标地址；
+ * 2. 已登录用户访问 /login → 重定向到 /overview；
+ * 3. 放行时设置浏览器标题为「页面标题 · 能源 Ontology 智能平台」。
+ *
+ * @param to 即将进入的目标路由
+ * @returns  true 放行，或返回重定向目标对象
+ */
+router.beforeEach((to) => {
+  const token = localStorage.getItem('ontology_token')
+  if (!to.meta.public && !token) {
+    return { path: '/login', query: { redirect: to.fullPath } }
+  }
+  if (token && ['/system','/audit','/datasource','/qa'].includes(to.path)) {
+    const u = JSON.parse(localStorage.getItem('ontology_user') || '{}')
+    if (u?.roleCode === 'readonly' || u?.username === 'demo') return { path: '/overview' }
+  }
+  if (to.path === '/login' && token) {
+    return { path: '/overview' }
+  }
+  document.title = `${to.meta.title || '能源 Ontology 智能平台'} · 能源 Ontology 智能平台`
+  return true
+})
+
+export default router

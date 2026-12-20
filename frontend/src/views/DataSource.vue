@@ -1,0 +1,754 @@
+<template>
+  <!-- 数据源配置与接入页：数据源接入 / 字段映射 / 同步任务与日志 三个标签页 -->
+  <div class="page">
+    <!-- 页头：标题说明、刷新按钮（loadAll）与新增数据源按钮（openDsModal） -->
+    <div class="page-head">
+      <div>
+        <div class="page-title">数据源配置与接入</div>
+        <div class="page-desc">统一接入业务库、时序库、IoT 总线、对象存储与第三方 API，通过字段映射将源表字段映射到本体对象属性，并按同步任务幂等写入租户实例图谱。</div>
+      </div>
+      <div class="page-actions">
+        <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
+        <button class="btn btn-sm btn-primary" @click="openDsModal()">＋ 新增数据源</button>
+      </div>
+    </div>
+
+    <!-- 概览 KPI 区：数据源数（在线/异常）、字段映射数、同步任务数、最近同步成功率 -->
+    <div class="grid g4 mb14">
+      <div class="kpi">
+        <div class="kpi-label">数据源</div>
+        <div class="kpi-value num">{{ datasources.length }}<small>个</small></div>
+        <div class="kpi-foot">在线 {{ onlineCount }} 个 · 异常 {{ datasources.length - onlineCount }} 个</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">字段映射</div>
+        <div class="kpi-value num">{{ mappings.length }}<small>条</small></div>
+        <div class="kpi-foot">源字段 → 本体对象属性</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">同步任务</div>
+        <div class="kpi-value num">{{ tasks.length }}<small>个</small></div>
+        <div class="kpi-foot">启用 {{ tasks.filter((t) => t.status === '启用').length }} 个</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">最近同步成功率</div>
+        <div class="kpi-value num" style="color: var(--green)">{{ successRate }}<small>%</small></div>
+        <div class="kpi-foot">最近结果成功 {{ tasks.filter((t) => t.lastResult === '成功').length }} 个</div>
+      </div>
+    </div>
+
+    <!-- 主内容卡片：标签页切换数据源接入 / 字段映射 / 同步任务与日志 -->
+    <div class="card flush">
+      <div class="tabs" style="margin: 0; padding: 0 14px">
+        <div class="tab" :class="{ active: activeTab === 'ds' }" @click="activeTab = 'ds'">数据源接入 <span class="muted">{{ datasources.length }}</span></div>
+        <div class="tab" :class="{ active: activeTab === 'map' }" @click="activeTab = 'map'">字段映射 <span class="muted">{{ mappings.length }}</span></div>
+        <div class="tab" :class="{ active: activeTab === 'task' }" @click="activeTab = 'task'">同步任务与日志 <span class="muted">{{ tasks.length }}</span></div>
+      </div>
+
+      <div style="padding: 14px 16px">
+        <!-- 数据源接入标签页：数据源列表，支持测试连接（真实探测）、编辑、删除 -->
+        <template v-if="activeTab === 'ds'">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>数据源名称</th>
+                  <th>类型</th>
+                  <th>连接地址</th>
+                  <th>账号</th>
+                  <th>状态</th>
+                  <th>最近同步</th>
+                  <th>说明</th>
+                  <th style="width: 210px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="d in datasources" :key="d.id">
+                  <td class="bold" style="color: var(--text)">{{ d.name }}</td>
+                  <td><span class="tag blue">{{ d.type }}</span></td>
+                  <td class="mono fs12" style="max-width: 280px; word-break: break-all">{{ d.url || '—' }}</td>
+                  <td>{{ d.user || '—' }}</td>
+                  <td>
+                    <span class="tag" :class="d.status === '在线' ? 'green' : 'red'">{{ d.status }}</span>
+                  </td>
+                  <td class="fs12">{{ d.lastSync || '尚未同步' }}</td>
+                  <td style="max-width: 220px">{{ d.desc || '—' }}</td>
+                  <td>
+                    <div class="actions">
+                      <button class="btn btn-xs btn-ghost" :disabled="testingId === d.id" @click="testDs(d)">{{ testingId === d.id ? '测试中...' : '测试连接' }}</button>
+                      <button class="btn btn-xs" @click="openDsModal(d)">编辑</button>
+                      <button class="btn btn-xs btn-danger" @click="removeDs(d)">删除</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!datasources.length">
+                  <td colspan="8"><div class="empty">暂无数据源，点击右上角「新增数据源」接入</div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="note">测试连接均为真实探测：MySQL/PostgreSQL 执行 JDBC 连接校验；TDengine 调用 REST SQL 接口；MQTT 执行 CONNECT/CONNACK 握手；MinIO 校验凭证并列出存储桶；REST API 执行 HTTP 请求；文件系统校验路径可读。</div>
+        </template>
+
+        <!-- 字段映射标签页：源字段 → 本体对象属性映射列表，支持新增、编辑、删除 -->
+        <template v-if="activeTab === 'map'">
+          <div class="filter-bar" style="margin-bottom: 12px">
+            <span class="muted fs12">映射关系格式为 [{source: 源字段, target: 本体属性}]，目标对象必须存在于本体模型，否则无法保存。</span>
+            <span style="flex: 1"></span>
+            <button class="btn btn-sm btn-primary" @click="openMapModal()">＋ 新增字段映射</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>映射名称</th>
+                  <th>数据源</th>
+                  <th>源表 / 主题</th>
+                  <th>目标对象</th>
+                  <th>字段映射</th>
+                  <th>状态</th>
+                  <th style="width: 150px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="m in mappings" :key="m.id">
+                  <td class="bold" style="color: var(--text)">{{ m.name }}</td>
+                  <td>{{ dsName(m.dsId) }}</td>
+                  <td class="mono fs12">{{ m.table || '—' }}</td>
+                  <td>
+                    <span class="tag">{{ typeName(m.target) }}</span>
+                    <span class="muted fs12" style="margin-left: 4px">{{ m.target }}</span>
+                  </td>
+                  <td style="max-width: 340px">
+                    <div class="row wrap" style="gap: 5px">
+                      <span v-for="(f, i) in m.mappings || []" :key="i" class="chip">
+                        <span class="mono">{{ f.source }}</span> → <span class="mono">{{ f.target }}</span>
+                      </span>
+                    </div>
+                  </td>
+                  <td><span class="tag" :class="m.status === '启用' ? 'green' : 'gray'">{{ m.status }}</span></td>
+                  <td>
+                    <div class="actions">
+                      <button class="btn btn-xs" @click="openMapModal(m)">编辑</button>
+                      <button class="btn btn-xs btn-danger" @click="removeMap(m)">删除</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!mappings.length">
+                  <td colspan="7"><div class="empty">暂无字段映射</div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
+        <!-- 同步任务标签页：同步任务列表，支持立即同步、查看同步日志、编辑、删除 -->
+        <template v-if="activeTab === 'task'">
+          <div class="filter-bar" style="margin-bottom: 12px">
+            <span class="muted fs12">执行同步会真实读取数据源（JDBC / TDengine REST / REST API / MinIO / 文件系统）并按字段映射幂等写入 abox 图谱；MQTT 仅支持连接测试。数据源异常或未配置映射时任务失败并记录日志。</span>
+            <span style="flex: 1"></span>
+            <button class="btn btn-sm btn-primary" @click="openTaskModal()">＋ 新增同步任务</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>任务名称</th>
+                  <th>数据源</th>
+                  <th>字段映射</th>
+                  <th>来源 → 目标</th>
+                  <th>频率</th>
+                  <th>状态</th>
+                  <th>最近执行</th>
+                  <th>最近结果</th>
+                  <th style="width: 230px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in tasks" :key="t.id">
+                  <td class="bold" style="color: var(--text)">{{ t.name }}</td>
+                  <td>{{ dsName(t.dsId) }}</td>
+                  <td class="fs12">{{ mapName(t.mappingId) }}</td>
+                  <td class="fs12">{{ t.source || '—' }} <span class="muted">→</span> {{ t.target || '—' }}</td>
+                  <td><span class="tag gray">{{ t.freq }}</span></td>
+                  <td><span class="tag" :class="t.status === '启用' ? 'green' : 'gray'">{{ t.status }}</span></td>
+                  <td class="fs12">{{ t.lastRun || '尚未执行' }}</td>
+                  <td>
+                    <span v-if="t.lastResult" class="tag" :class="t.lastResult === '成功' ? 'green' : 'red'">{{ t.lastResult }}</span>
+                    <span v-else class="muted">—</span>
+                  </td>
+                  <td>
+                    <div class="actions">
+                      <button class="btn btn-xs btn-primary" :disabled="runningId === t.id" @click="runTask(t)">{{ runningId === t.id ? '同步中...' : '立即同步' }}</button>
+                      <button class="btn btn-xs btn-ghost" @click="openLogs(t)">日志</button>
+                      <button class="btn btn-xs" @click="openTaskModal(t)">编辑</button>
+                      <button class="btn btn-xs btn-danger" @click="removeTask(t)">删除</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!tasks.length">
+                  <td colspan="9"><div class="empty">暂无同步任务</div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- 数据源新增/编辑弹窗：配置名称、类型、连接地址、账号密码与说明，提交调用 submitDs -->
+    <Modal v-model="dsModal" :title="dsForm.id ? '编辑数据源' : '新增数据源'" width="wide">
+      <div class="form-grid">
+        <div class="field"><label>数据源名称 *</label><input v-model="dsForm.name" class="txt" /></div>
+        <div class="field">
+          <label>数据源类型</label>
+          <select v-model="dsForm.type">
+            <option>MySQL</option><option>PostgreSQL</option><option>TDengine</option><option>MQTT</option><option>MinIO</option><option>REST API</option><option>文件系统</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label>连接地址 *</label>
+          <input v-model="dsForm.url" class="txt mono" placeholder="jdbc:mysql://host:3306/db、http://host:6041（TDengine REST）、mqtt://host:1883、http://minio:9000、/data/ops 或 https://api..." />
+          <div class="fs12 muted" style="margin-top: 4px">MySQL 填 jdbc:mysql://...；TDengine 填 REST 地址 http://host:6041；MQTT 填 mqtt://host:1883；MinIO 填 http://host:9000；文件系统填目录或文件绝对路径。</div>
+        </div>
+        <div class="field"><label>账号</label><input v-model="dsForm.user" class="txt" /></div>
+        <div class="field"><label>密码 / 密钥</label><input v-model="dsForm.password" class="txt" type="password" placeholder="编辑时留空保持原密码不变" /></div>
+        <div class="field full"><label>说明</label><input v-model="dsForm.desc" class="txt" /></div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="dsModal = false">取消</button>
+        <button class="btn btn-primary" :disabled="busy" @click="submitDs">保存</button>
+      </template>
+    </Modal>
+
+    <!-- 字段映射新增/编辑弹窗：绑定数据源与源表（选择数据源后自动加载表清单）、目标本体对象与字段映射行，提交调用 submitMap -->
+    <Modal v-model="mapModal" :title="mapForm.id ? '编辑字段映射' : '新增字段映射'" width="wide">
+      <div class="form-grid">
+        <div class="field"><label>映射名称 *</label><input v-model="mapForm.name" class="txt" /></div>
+        <div class="field">
+          <label>数据源</label>
+          <select v-model.number="mapForm.dsId" @change="onMapDsChange">
+            <option :value="0">未绑定</option>
+            <option v-for="d in datasources" :key="d.id" :value="d.id">{{ d.name }}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>源表 / 主题 / 文件</label>
+          <input v-model="mapForm.table" class="txt mono" list="ds-table-options" placeholder="如 energy_device 或 bucket/object" />
+          <datalist id="ds-table-options">
+            <option v-for="t in dsTables" :key="t" :value="t" />
+          </datalist>
+          <div class="fs12 muted" style="margin-top: 4px">选择数据源后自动读取可用表/文件清单，也可手工输入；MinIO 填写 bucket/object。</div>
+        </div>
+        <div class="field">
+          <label>目标对象类型 *</label>
+          <select v-model="mapForm.target">
+            <option value="">请选择</option>
+            <option v-for="o in objects" :key="o.code" :value="o.code">{{ o.cn }}（{{ o.code }}）</option>
+          </select>
+        </div>
+        <div class="field"><label>状态</label><select v-model="mapForm.status"><option>启用</option><option>停用</option></select></div>
+      </div>
+      <div class="divider"></div>
+      <div class="row-between mb12">
+        <div class="bold">字段映射（{{ mapForm.mappings.length }}）</div>
+        <button class="btn btn-sm btn-ghost" @click="mapForm.mappings.push({ source: '', target: '' })">＋ 添加映射</button>
+      </div>
+      <div v-if="mapForm.mappings.length" class="table-wrap" style="border: 1px solid var(--line); border-radius: 8px">
+        <table>
+          <thead>
+            <tr><th>源字段</th><th>本体属性</th><th style="width: 60px"></th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(m, i) in mapForm.mappings" :key="i">
+              <td><input v-model="m.source" class="txt input-sm w100 mono" placeholder="如 dev_code" /></td>
+              <td><input v-model="m.target" class="txt input-sm w100 mono" placeholder="如 code" /></td>
+              <td><button class="btn btn-xs btn-danger" @click="mapForm.mappings.splice(i, 1)">删</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty" style="padding: 14px">暂无字段映射，点击「添加映射」</div>
+      <template #footer>
+        <button class="btn" @click="mapModal = false">取消</button>
+        <button class="btn btn-primary" :disabled="busy" @click="submitMap">保存</button>
+      </template>
+    </Modal>
+
+    <!-- 同步任务新增/编辑弹窗：绑定数据源与字段映射，配置同步频率与启停状态，提交调用 submitTask -->
+    <Modal v-model="taskModal" :title="taskForm.id ? '编辑同步任务' : '新增同步任务'" width="wide">
+      <div class="form-grid">
+        <div class="field"><label>任务名称 *</label><input v-model="taskForm.name" class="txt" /></div>
+        <div class="field">
+          <label>数据源</label>
+          <select v-model="taskForm.dsId">
+            <option :value="0">未绑定</option>
+            <option v-for="d in datasources" :key="d.id" :value="d.id">{{ d.name }}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>字段映射</label>
+          <select v-model="taskForm.mappingId">
+            <option :value="0">未绑定</option>
+            <option v-for="m in mappings" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>同步频率</label>
+          <select v-model="taskForm.freq">
+            <option>实时</option><option>每 10 分钟</option><option>每小时</option><option>每日 02:00</option>
+          </select>
+        </div>
+        <div class="field"><label>来源描述</label><input v-model="taskForm.source" class="txt" placeholder="如 运营主库" /></div>
+        <div class="field"><label>目标描述</label><input v-model="taskForm.target" class="txt" placeholder="如 Site/Device" /></div>
+        <div class="field"><label>状态</label><select v-model="taskForm.status"><option>启用</option><option>停用</option></select></div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="taskModal = false">取消</button>
+        <button class="btn btn-primary" :disabled="busy" @click="submitTask">保存</button>
+      </template>
+    </Modal>
+
+    <!-- 同步日志弹窗：展示指定同步任务最近 50 条执行记录（开始/结束时间、状态、记录数、说明） -->
+    <Modal v-model="logsModal" :title="`同步日志 · ${logsTask?.name || ''}`" width="xwide">
+      <div class="row mb12">
+        <span class="tag gray">任务 ID {{ logsTask?.id }}</span>
+        <span class="muted fs12">最多展示最近 50 条同步记录</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>开始时间</th>
+              <th>结束时间</th>
+              <th>状态</th>
+              <th>记录数</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="l in logs" :key="l.id">
+              <td class="fs12 mono">{{ l.startedAt }}</td>
+              <td class="fs12 mono">{{ l.finishedAt }}</td>
+              <td><span class="tag" :class="l.status === '成功' ? 'green' : 'red'">{{ l.status }}</span></td>
+              <td class="num">{{ l.records ?? 0 }}</td>
+              <td>{{ l.message }}</td>
+            </tr>
+            <tr v-if="!logs.length">
+              <td colspan="5"><div class="empty">暂无同步日志</div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <template #footer>
+        <button class="btn" @click="logsModal = false">关闭</button>
+      </template>
+    </Modal>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import Modal from '../components/Modal.vue'
+import { http } from '../utils/http'
+
+/** 页面数据加载中标记 */
+const loading = ref(false)
+/** 弹窗表单提交中标记 */
+const busy = ref(false)
+/** 当前激活标签页：ds（数据源接入）/ map（字段映射）/ task（同步任务与日志） */
+const activeTab = ref('ds')
+/** 正在测试连接的数据源 ID（禁用对应按钮并显示测试中文案） */
+const testingId = ref<number | null>(null)
+/** 正在执行同步的任务 ID（禁用对应按钮并显示同步中文案） */
+const runningId = ref<number | null>(null)
+
+/** 数据源列表（GET /api/datasource/datasources） */
+const datasources = ref<any[]>([])
+/** 字段映射列表（GET /api/datasource/mappings） */
+const mappings = ref<any[]>([])
+/** 同步任务列表（GET /api/datasource/sync-tasks） */
+const tasks = ref<any[]>([])
+/** 本体对象类型列表（GET /api/ontology/objects，用于映射目标对象选择与名称展示） */
+const objects = ref<any[]>([])
+
+/** 状态为「在线」的数据源数量 */
+const onlineCount = computed(() => datasources.value.filter((d) => d.status === '在线').length)
+/** 最近同步成功率：有最近结果的同步任务中结果为「成功」的占比（百分比取整） */
+const successRate = computed(() => {
+  const done = tasks.value.filter((t) => t.lastResult)
+  if (!done.length) return 0
+  return Math.round((done.filter((t) => t.lastResult === '成功').length / done.length) * 100)
+})
+
+/**
+ * 将本体对象编码转换为中文名称。
+ * @param code 对象类型编码
+ */
+function typeName(code: string) {
+  const o = objects.value.find((x) => x.code === code)
+  return o ? o.cn : code || '—'
+}
+/**
+ * 根据数据源 ID 获取数据源名称，未匹配时回退为「数据源 #id」，无 ID 显示「未绑定」。
+ * @param id 数据源 ID
+ */
+function dsName(id: any) {
+  const d = datasources.value.find((x) => x.id === Number(id))
+  return d ? d.name : id ? `数据源 #${id}` : '未绑定'
+}
+/**
+ * 根据映射 ID 获取字段映射名称，未匹配时回退为「映射 #id」，无 ID 显示「未绑定」。
+ * @param id 字段映射 ID
+ */
+function mapName(id: any) {
+  const m = mappings.value.find((x) => x.id === Number(id))
+  return m ? m.name : id ? `映射 #${id}` : '未绑定'
+}
+
+/**
+ * 加载数据源页面全部数据。
+ * 并发请求数据源、字段映射、同步任务与本体对象四个接口，
+ * 使用 Promise.allSettled 容错：成功项写入对应状态，任一失败时提示「部分数据源数据加载失败」。
+ */
+async function loadAll() {
+  loading.value = true
+  try {
+    const res = await Promise.allSettled([
+      http.get('/api/datasource/datasources'),
+      http.get('/api/datasource/mappings'),
+      http.get('/api/datasource/sync-tasks'),
+      http.get('/api/ontology/objects'),
+    ])
+    const setters = [
+      (v: any) => (datasources.value = v || []),
+      (v: any) => (mappings.value = v || []),
+      (v: any) => (tasks.value = v || []),
+      (v: any) => (objects.value = v || []),
+    ]
+    let failed = false
+    res.forEach((r, i) => {
+      if (r.status === 'fulfilled') setters[i](r.value)
+      else failed = true
+    })
+    if (failed) ElMessage.error('部分数据源数据加载失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+// 数据源
+/** 数据源弹窗显隐状态 */
+const dsModal = ref(false)
+/** 数据源表单：id=0 表示新增，非 0 表示编辑；编辑时密码留空表示保持原密码 */
+const dsForm = reactive<any>({ id: 0, name: '', type: 'MySQL', url: '', user: '', password: '', desc: '' })
+
+/**
+ * 打开数据源弹窗：传入数据源对象为编辑态并回填（密码始终清空），否则为新增态。
+ * @param d 可选，待编辑的数据源
+ */
+function openDsModal(d?: any) {
+  Object.assign(dsForm, { id: d?.id || 0, name: d?.name || '', type: d?.type || 'MySQL', url: d?.url || '', user: d?.user || '', password: '', desc: d?.desc || '' })
+  dsModal.value = true
+}
+
+/**
+ * 提交数据源表单。
+ * 校验名称非空 → 按 id 新增（POST /api/datasource/datasources）或更新（PUT /api/datasource/datasources/:id）
+ * → 成功后关闭弹窗并 loadAll 刷新。
+ */
+async function submitDs() {
+  if (!dsForm.name.trim()) {
+    ElMessage.warning('请填写数据源名称')
+    return
+  }
+  busy.value = true
+  try {
+    const payload = { ...dsForm, name: dsForm.name.trim() }
+    if (dsForm.id) await http.put(`/api/datasource/datasources/${dsForm.id}`, payload)
+    else await http.post('/api/datasource/datasources', payload)
+    ElMessage.success('数据源已保存')
+    dsModal.value = false
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+/**
+ * 测试数据源连接（后端真实探测：JDBC / TDengine REST / MQTT 握手 / MinIO / REST API / 文件路径）。
+ * 调用 POST /api/datasource/datasources/:id/test：
+ * - 返回 ok=true 提示成功与耗时；ok=false 警告失败原因与耗时；
+ * - 请求完成后刷新数据源状态（loadAll）；finally 清除 testingId。
+ * @param d 目标数据源
+ */
+async function testDs(d: any) {
+  testingId.value = d.id
+  try {
+    const res = await http.post(`/api/datasource/datasources/${d.id}/test`, {})
+    if (res?.ok) ElMessage.success(`${res.message}（耗时 ${res.latencyMs ?? 0} ms）`)
+    else ElMessage.warning(`${res?.message || '连接测试失败'}（耗时 ${res?.latencyMs ?? 0} ms）`)
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '测试失败')
+  } finally {
+    testingId.value = null
+  }
+}
+
+/**
+ * 删除数据源：二次确认后调用 DELETE /api/datasource/datasources/:id（关联字段映射一并删除），
+ * 成功后 loadAll 刷新。
+ * @param d 目标数据源
+ */
+async function removeDs(d: any) {
+  try {
+    await ElMessageBox.confirm(`确认删除数据源「${d.name}」？其关联的字段映射将一并删除。`, '删除确认', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await http.del(`/api/datasource/datasources/${d.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '删除失败')
+  }
+}
+
+// 映射
+/** 字段映射弹窗显隐状态 */
+const mapModal = ref(false)
+/** 当前数据源可用的表 / 主题 / 文件清单（供源表输入框 datalist 提示） */
+const dsTables = ref<string[]>([])
+/** 字段映射表单：dsId=0 未绑定，mappings 为 { source, target } 数组 */
+const mapForm = reactive<any>({ id: 0, name: '', dsId: 0, table: '', target: '', status: '启用', mappings: [] as any[] })
+
+/**
+ * 加载指定数据源可用的表 / 主题 / 文件清单（GET /api/datasource/datasources/:id/tables）。
+ * 无 dsId 或请求失败时置为空数组。
+ * @param dsId 数据源 ID
+ */
+async function loadDsTables(dsId: number) {
+  dsTables.value = []
+  if (!dsId) return
+  try {
+    dsTables.value = (await http.get(`/api/datasource/datasources/${dsId}/tables`)) || []
+  } catch {
+    dsTables.value = []
+  }
+}
+
+/**
+ * 字段映射弹窗中数据源下拉变更：重新加载该数据源的表清单。
+ */
+function onMapDsChange() {
+  loadDsTables(Number(mapForm.dsId) || 0)
+}
+
+/**
+ * 打开字段映射弹窗。
+ * 传入映射对象为编辑态并深拷贝 mappings 数组；否则为新增态，默认绑定首个数据源并预置一行空映射。
+ * 打开后加载对应数据源的表清单。
+ * @param m 可选，待编辑的字段映射
+ */
+function openMapModal(m?: any) {
+  Object.assign(mapForm, {
+    id: m?.id || 0,
+    name: m?.name || '',
+    dsId: m?.dsId ? Number(m.dsId) : datasources.value[0]?.id || 0,
+    table: m?.table || '',
+    target: m?.target || '',
+    status: m?.status || '启用',
+    mappings: (m?.mappings || []).map((x: any) => ({ source: x.source, target: x.target })),
+  })
+  if (!mapForm.mappings.length) mapForm.mappings.push({ source: '', target: '' })
+  mapModal.value = true
+  loadDsTables(Number(mapForm.dsId) || 0)
+}
+
+/**
+ * 提交字段映射表单。
+ * 依次校验：映射名称非空、目标对象类型已选、至少有一条非空字段映射（过滤 source/target 均为空的行）；
+ * 按 id 新增（POST /api/datasource/mappings）或更新（PUT /api/datasource/mappings/:id）
+ * → 成功后关闭弹窗并 loadAll 刷新。
+ */
+async function submitMap() {
+  if (!mapForm.name.trim()) {
+    ElMessage.warning('请填写映射名称')
+    return
+  }
+  if (!mapForm.target) {
+    ElMessage.warning('请选择目标对象类型')
+    return
+  }
+  const list = mapForm.mappings.filter((m: any) => m.source.trim() || m.target.trim())
+  if (!list.length) {
+    ElMessage.warning('请至少配置一条字段映射')
+    return
+  }
+  busy.value = true
+  try {
+    const payload = { ...mapForm, name: mapForm.name.trim(), mappings: list }
+    if (mapForm.id) await http.put(`/api/datasource/mappings/${mapForm.id}`, payload)
+    else await http.post('/api/datasource/mappings', payload)
+    ElMessage.success('字段映射已保存')
+    mapModal.value = false
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+/**
+ * 删除字段映射：二次确认后调用 DELETE /api/datasource/mappings/:id，成功后 loadAll 刷新。
+ * @param m 目标字段映射
+ */
+async function removeMap(m: any) {
+  try {
+    await ElMessageBox.confirm(`确认删除字段映射「${m.name}」？`, '删除确认', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await http.del(`/api/datasource/mappings/${m.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '删除失败')
+  }
+}
+
+// 同步任务
+/** 同步任务弹窗显隐状态 */
+const taskModal = ref(false)
+/** 同步任务表单：dsId / mappingId 为 0 表示未绑定；freq 为同步频率 */
+const taskForm = reactive<any>({ id: 0, name: '', dsId: 0, mappingId: 0, source: '', target: '', freq: '每 10 分钟', status: '启用' })
+
+/**
+ * 打开同步任务弹窗。
+ * 传入任务对象为编辑态并回填；否则为新增态，默认绑定首个数据源与首个字段映射。
+ * @param t 可选，待编辑的同步任务
+ */
+function openTaskModal(t?: any) {
+  Object.assign(taskForm, {
+    id: t?.id || 0,
+    name: t?.name || '',
+    dsId: t?.dsId ? Number(t.dsId) : datasources.value[0]?.id || 0,
+    mappingId: t?.mappingId ? Number(t.mappingId) : mappings.value[0]?.id || 0,
+    source: t?.source || '',
+    target: t?.target || '',
+    freq: t?.freq || '每 10 分钟',
+    status: t?.status || '启用',
+  })
+  taskModal.value = true
+}
+
+/**
+ * 提交同步任务表单。
+ * 校验任务名称非空 → 按 id 新增（POST /api/datasource/sync-tasks）或更新（PUT /api/datasource/sync-tasks/:id）
+ * → 成功后关闭弹窗并 loadAll 刷新。
+ */
+async function submitTask() {
+  if (!taskForm.name.trim()) {
+    ElMessage.warning('请填写任务名称')
+    return
+  }
+  busy.value = true
+  try {
+    const payload = { ...taskForm, name: taskForm.name.trim() }
+    if (taskForm.id) await http.put(`/api/datasource/sync-tasks/${taskForm.id}`, payload)
+    else await http.post('/api/datasource/sync-tasks', payload)
+    ElMessage.success('同步任务已保存')
+    taskModal.value = false
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+/**
+ * 删除同步任务：二次确认后调用 DELETE /api/datasource/sync-tasks/:id（同步日志一并删除），
+ * 成功后 loadAll 刷新。
+ * @param t 目标同步任务
+ */
+async function removeTask(t: any) {
+  try {
+    await ElMessageBox.confirm(`确认删除同步任务「${t.name}」？其同步日志将一并删除。`, '删除确认', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await http.del(`/api/datasource/sync-tasks/${t.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '删除失败')
+  }
+}
+
+/**
+ * 立即执行同步任务。
+ * 调用 POST /api/datasource/sync-tasks/:id/run，由后端真实读取数据源并按字段映射幂等写入实例图谱：
+ * - 返回 status=成功：提示成功信息或写入记录数；否则警告失败原因；
+ * - 执行后刷新全部数据；若当前正打开该任务的日志弹窗，则同步刷新日志；
+ * - 请求异常时提示失败并仍刷新数据；finally 清除 runningId。
+ * @param t 目标同步任务
+ */
+async function runTask(t: any) {
+  runningId.value = t.id
+  try {
+    const res = await http.post(`/api/datasource/sync-tasks/${t.id}/run`, {})
+    if (res?.status === '成功') ElMessage.success(res.message || `同步成功，写入 ${res.records ?? 0} 条记录`)
+    else ElMessage.warning(res?.message || '同步失败')
+    await loadAll()
+    if (logsModal.value && logsTask.value?.id === t.id) await loadLogs(t)
+  } catch (e: any) {
+    ElMessage.error(e?.message || '同步执行失败')
+    await loadAll()
+  } finally {
+    runningId.value = null
+  }
+}
+
+// 日志
+/** 同步日志弹窗显隐状态 */
+const logsModal = ref(false)
+/** 当前查看日志的同步任务 */
+const logsTask = ref<any>(null)
+/** 同步日志列表 */
+const logs = ref<any[]>([])
+
+/**
+ * 加载指定同步任务的执行日志（GET /api/datasource/sync-tasks/:id/logs，最多最近 50 条）。
+ * @param t 同步任务
+ */
+async function loadLogs(t: any) {
+  logs.value = (await http.get(`/api/datasource/sync-tasks/${t.id}/logs`)) || []
+}
+
+/**
+ * 打开同步日志弹窗：记录目标任务、清空旧日志、打开弹窗并加载日志；失败时提示「日志加载失败」。
+ * @param t 同步任务
+ */
+async function openLogs(t: any) {
+  logsTask.value = t
+  logs.value = []
+  logsModal.value = true
+  try {
+    await loadLogs(t)
+  } catch (e: any) {
+    ElMessage.error(e?.message || '日志加载失败')
+  }
+}
+
+// 页面挂载后加载数据源、映射、任务与本体对象
+onMounted(loadAll)
+</script>
