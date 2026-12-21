@@ -198,6 +198,7 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       SPRING_PROFILES_ACTIVE: docker
+      SQW_ALLOWED_LOGINS: "${SQW_ALLOWED_LOGINS:-}"
       # MySQL 初始化探针表会使数据库非空，基线 0 保证仍执行 V1。
       SPRING_FLYWAY_BASELINE_VERSION: "0"
       DB_HOST: mysql

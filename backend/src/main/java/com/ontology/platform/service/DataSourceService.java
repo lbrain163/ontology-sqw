@@ -117,7 +117,7 @@ public class DataSourceService {
     /**
      * 新增或更新数据源配置。
      *
-     * <p>更新时若密码留空，则通过 COALESCE(NULLIF(?, ''), password) 保留原密码；
+     * <p>更新时仅在连接地址不变且密码留空时保留原密码；
      * 新增时默认状态为「在线」。写入后记录审计日志。
      *
      * @param id   数据源主键，大于 0 表示更新，否则新增
@@ -137,9 +137,10 @@ public class DataSourceService {
         String password = JsonUtil.str(body, "password", JsonUtil.str(body, "pass", ""));
         String desc = JsonUtil.str(body, "desc", JsonUtil.str(body, "description", ""));
         if (id > 0) {
-            // 更新：密码为空时保留原密码，避免编辑时误清空凭证
-            jdbc.update("UPDATE ds_datasource SET name=?, type=?, connection_url=?, username=?, password=COALESCE(NULLIF(?, ''), password), description=? WHERE id=?",
-                    name, type, url, user, password, desc, id);
+            // 比对旧地址后再赋值，换地址时不要复用已保存的凭证。
+            jdbc.update("UPDATE ds_datasource SET name=?, type=?, " +
+                            "password=IF(BINARY connection_url=BINARY ?, COALESCE(NULLIF(?, ''), password), ?), connection_url=?, username=?, description=? WHERE id=?",
+                    name, type, url, password, password, url, user, desc, id);
         } else {
             // 新增：默认状态置为「在线」
             jdbc.update("INSERT INTO ds_datasource (name, type, connection_url, username, password, status, description) VALUES (?,?,?,?,?,?,?)",
@@ -985,7 +986,7 @@ public class DataSourceService {
     }
 
     /**
-     * 构建 MinIO 客户端；用户名/密码为空时回退使用应用配置中的默认 accessKey/secretKey。
+     * 构建 MinIO 客户端；仅服务器配置的同一端点可以使用内部默认凭证。
      *
      * @param url      MinIO 端点地址
      * @param user     数据源配置的 accessKey
@@ -993,6 +994,9 @@ public class DataSourceService {
      * @return MinioClient 实例
      */
     private MinioClient minioClient(String url, String user, String password) {
+        if ((user.isBlank() || password.isBlank()) && !url.equals(appProperties.getMinio().getEndpoint())) {
+            throw new BusinessException(45000, "外部 MinIO 服务需要填写访问凭证");
+        }
         String access = user.isBlank() ? appProperties.getMinio().getAccessKey() : user;
         String secret = password.isBlank() ? appProperties.getMinio().getSecretKey() : password;
         return MinioClient.builder().endpoint(url).credentials(access, secret).build();

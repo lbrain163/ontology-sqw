@@ -284,7 +284,7 @@ public class SystemService {
      * <p>
      * 校验参数键非空。id 大于 0 时按主键更新；id 为 0 时先按 {@code param_key} 查询是否已存在，
      * 存在则改为更新其值/描述（幂等 upsert），不存在则插入新记录。
-     * 副作用：写入/更新 {@code sys_param}，并写入审计日志“更新系统参数”（参数值超过 80 字符会截断）。
+     * 副作用：写入/更新 {@code sys_param}，并写入审计日志“更新系统参数”（不记录参数值）。
      * 异常：{@link BusinessException}——49020（参数键为空）。
      *
      * @param id   参数记录 ID；大于 0 表示更新，否则按参数键 upsert
@@ -309,7 +309,7 @@ public class SystemService {
                 jdbc.update("INSERT INTO sys_param (param_key, param_value, description) VALUES (?,?,?)", key, value, desc);
             }
         }
-        auditService.log("更新系统参数", key, "成功", value.length() > 80 ? value.substring(0, 80) : value);
+        auditService.log("更新系统参数", key, "成功", "");
         return listParams().stream().filter(p -> key.equals(p.get("paramKey"))).findFirst().orElse(new LinkedHashMap<>());
     }
 

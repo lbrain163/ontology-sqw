@@ -35,8 +35,15 @@ export const useAuthStore = defineStore('auth', {
   }),
   /** 计算属性 */
   getters: {
-    /** 是否已登录：存在 Token 即视为已登录 */
-    isLogin: (state) => !!state.token,
+    /** 需要完整的登录态，用户信息丢失时重新登录以取得当前角色。 */
+    isLogin: (state) => !!state.token && !!state.user?.roleCode,
+    /** 侧栏、头像菜单和直接访问均按角色判断，接口权限由服务端独立校验。 */
+    canVisit: (state) => (path: string) => {
+      const role = state.user?.roleCode
+      if (path === '/system') return role === 'system'
+      if (['/audit', '/datasource', '/qa'].includes(path)) return !!role && role !== 'readonly'
+      return true
+    },
     /** 展示用用户名：优先 name，其次 username，兜底「用户」 */
     displayName: (state) => state.user?.name || state.user?.username || '用户',
     /** 展示用角色名：优先 roleName，其次 roleCode，兜底空字符串 */

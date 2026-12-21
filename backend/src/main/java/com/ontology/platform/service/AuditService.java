@@ -65,6 +65,15 @@ public class AuditService {
         }
     }
 
+    // 历史审计日志可能包含系统参数值。总览动态与审计页面使用同一访问边界。
+    static String visibilityFilter() {
+        if ("system".equals(ContextUtil.roleCode())) {
+            return "";
+        }
+        return "AND target NOT LIKE '/api/system/%' AND action NOT IN " +
+                "('更新系统参数','删除系统参数','更新系统用户','新建系统用户','删除系统用户','重置用户密码','新建角色','更新角色','删除角色') ";
+    }
+
     /**
      * 分页查询审计日志列表。
      * <p>
@@ -79,6 +88,7 @@ public class AuditService {
     public List<Map<String, Object>> list(String keyword, String result, int limit) {
         StringBuilder sql = new StringBuilder("SELECT id, trace_id, user_id, username, action, target, result, detail, ip, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at FROM audit_log WHERE 1=1 ");
         java.util.List<Object> args = new java.util.ArrayList<>();
+        sql.append(visibilityFilter());
         // 动态拼接关键字模糊匹配条件（四个字段任一命中）
         if (keyword != null && !keyword.isBlank()) {
             sql.append("AND (action LIKE ? OR target LIKE ? OR username LIKE ? OR trace_id LIKE ?) ");

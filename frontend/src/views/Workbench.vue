@@ -881,7 +881,7 @@
           <label>鉴权方式</label>
           <select v-model="mcpForm.auth"><option>无需鉴权</option><option>API Key</option><option>Bearer Token</option></select>
         </div>
-        <div class="field"><label>密钥（可选）</label><input v-model="mcpForm.secret" class="txt" type="password" placeholder="留空保持原密钥不变" /></div>
+        <div class="field"><label>密钥（可选）</label><input v-model="mcpForm.secret" class="txt" type="password" placeholder="连接地址不变时，留空保留原密钥" /></div>
         <div class="field full"><label>暴露工具</label><input v-model="mcpForm.tools" class="txt" placeholder="如 query / describe / schema" /></div>
       </div>
       <template #footer>
@@ -917,7 +917,7 @@
         <div class="field full"><label>说明</label><input v-model="modelForm.desc" class="txt" /></div>
         <div class="field"><label>提供方</label><input v-model="modelForm.provider" class="txt" /></div>
         <div class="field"><label>Endpoint</label><input v-model="modelForm.endpoint" class="txt mono" /></div>
-        <div class="field"><label>API Key</label><input v-model="modelForm.key" class="txt" type="password" placeholder="留空保持原密钥不变" /></div>
+        <div class="field"><label>API Key</label><input v-model="modelForm.key" class="txt" type="password" placeholder="连接地址不变时，留空保留原密钥" /></div>
         <div class="field"><label>Temperature</label><input v-model="modelForm.temp" class="txt" /></div>
         <div class="field"><label>上下文长度</label><input v-model="modelForm.ctx" class="txt" placeholder="如 64K" /></div>
       </div>
@@ -2010,7 +2010,7 @@ async function removeTool(t: any) {
 }
 
 // MCP
-// MCP 弹窗状态与表单（secret 留空表示编辑时保持原密钥不变）
+// MCP 弹窗状态与表单，编辑时不回填密钥
 const mcpModal = ref(false)
 const mcpForm = reactive<any>({ id: 0, name: '', desc: '', trans: 'SSE', endpoint: '', auth: '无需鉴权', secret: '', tools: '' })
 // 打开 MCP 弹窗：传入 m 为编辑，否则新增
@@ -2115,7 +2115,7 @@ async function removeSkill(s: any) {
 }
 
 // 模型
-// 模型弹窗状态与表单（key 留空表示编辑时保持原密钥不变）
+// 模型弹窗状态与表单，编辑时不回填密钥
 const modelModal = ref(false)
 const modelForm = reactive<any>({ id: 0, name: '', desc: '', role: '备用', provider: '', endpoint: '', key: '', temp: '0.3', ctx: '32K' })
 // 打开模型弹窗：传入 m 为编辑，否则新增

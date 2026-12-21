@@ -191,7 +191,7 @@ public class OverviewService {
         // 最新动态：最近 6 条审计日志
         List<Map<String, Object>> feed = jdbc.queryForList(
                 "SELECT id, username, action, target, result, detail, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at " +
-                        "FROM audit_log ORDER BY id DESC LIMIT 6");
+                        "FROM audit_log WHERE 1=1 " + AuditService.visibilityFilter() + "ORDER BY id DESC LIMIT 6");
         result.put("feed", feed);
 
         // 智能体运行统计：委托审计服务统计 + 工作流服务统计
