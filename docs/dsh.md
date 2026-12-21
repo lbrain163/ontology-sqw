@@ -8,9 +8,26 @@ DSH 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo �
 
 ## 如何打开 Web 工作区
 
-**仅限已获授权的成员。** DSH 可以执行终端命令、修改共享文件和使用模型额度。公开演示账号无法登录，公网演示入口也不转发 DSH。请向管理员申请 SSH 公钥授权、端口转发和运行服务器端 `access` 脚本的权限。只提交自己的公钥，私钥留在本机。
+**仅限已获授权的成员。** DSH 可以执行终端命令、修改共享文件和使用模型额度。公开演示账号无法登录，公网演示入口也不转发 DSH。每个网关账号都能操作同一个 DSH 实例，工作区与会话没有按账号隔离。只向可信操作者授权。
 
-### 1. 在自己的电脑上配置 SSH
+### 方式一 · 用浏览器直接登录
+
+1. 向管理员申请独立的 DSH 网关账号。电脑或手机打开 [https://82.157.60.170:3080/](https://82.157.60.170:3080/)，无需 SSH。
+2. 网关使用[独立自签名证书](dsh.crt)，与 Demo 证书不同。若浏览器提示证书不受信任，先查看证书详情，对照下方 SHA-256 指纹。无法核验或指纹不符时，请停止并联系管理员。
+3. 在浏览器身份验证窗口输入网关账号和密码。成功后自动进入 DSH，无需在 URL 中填令牌。选择或打开 `/workspace`，即可新建会话。
+4. 建议使用隐私窗口，用完关闭所有隐私窗口。浏览器可能缓存 HTTP Basic 凭据，单独退出 DSH 或关闭一个标签页不一定清除网关登录状态。
+
+```text
+A7:38:84:D5:5A:C3:CE:A7:58:90:51:6C:BD:9F:A8:38:B0:84:C2:6B:A4:CD:9E:05:7F:D6:C0:66:88:F0:7C:82
+```
+
+云防火墙允许所有 IPv4 来源访问 TCP `3080`。独立的 Nginx 网关对页面、静态文件、API 和 WebSocket 校验账号，并拒绝跨站请求。网关在内网完成 DSH 令牌交换，浏览器取得安全会话 Cookie。仅有 Cookie 无法通过网关。模型转发端口 `8081` 不对公网开放。
+
+### 方式二 · 使用 SSH 隧道
+
+此通道独立授权。请向管理员申请 SSH 公钥授权、端口转发和运行服务器端 `access` 脚本的权限。只提交自己的公钥，私钥留在本机。
+
+#### 1. 在自己的电脑上配置 SSH
 
 已配置 `tencent-demo` 的成员可直接跳到第 2 步。其他成员在本机 `~/.ssh/config` 中添加以下配置，将 `YOUR_SSH_USER` 换成管理员确认的登录名，并在 `IdentityFile` 后填写自己的私钥路径。
 
@@ -25,7 +42,7 @@ Host tencent-demo
 
 首次执行 `ssh tencent-demo` 时，通过可信渠道向管理员核对主机指纹。确认登录成功后执行 `exit` 回到本机终端。
 
-### 2. 在本机建立隧道并取得登录链接
+#### 2. 在本机建立隧道并取得登录链接
 
 ```bash
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
@@ -35,7 +52,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 
 保持终端开启，在**同一台电脑**的浏览器中打开终端打印的完整链接。链接以 `http://127.0.0.1:3080/` 开头，包含本次服务启动的登录令牌。首次只输入裸地址会收到 `401`。请勿转发链接、截图或把终端输出贴到 Issue。
 
-### 3. 打开工作区并验证
+#### 3. 打开工作区并验证
 
 1. 选择已有的 `workspace`，或点「编辑路径」，输入 `/workspace`，回车后点「打开」。
 2. 在工作区终端运行 `pwd`，应显示 `/workspace`。新建会话，检查默认模型是否为 `DeepSeek-Flash`。如需验证模型响应，可发送一条简短测试消息，会使用订阅额度。
@@ -50,7 +67,8 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 | Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r1` |
 | 容器内安装位置 | `/opt/harness/node_modules/@deepseek-ai/dsh`，命令入口为 `/opt/harness/node_modules/.bin/dsh` |
 | 内部网络 | Web 监听 `172.29.83.10:3080`，模型转发服务 `router` 使用 `python:3.11-slim`，监听 `172.29.83.11:8081`。均未向宿主机发布端口 |
-| 自启动 | Docker 和 containerd 随主机启动，两个容器的重启策略均为 `always` |
+| HTTPS 入口 | `deploy/web-edge/` 下的独立 Compose 项目 `dsh-edge` 将宿主机 TCP `3080` 映射至网关 `8443` |
+| 自启动 | Docker 和 containerd 随主机启动，网关、Web 和模型转发容器均使用 `always` |
 
 DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
 
@@ -80,15 +98,18 @@ docker compose exec -T harness dsh --version
 docker compose exec -T harness node --version
 ./access --check
 ./check-routing
+docker compose -f web-edge/compose.yaml ps
+systemctl is-active dsh-edge-refresh.timer
 ```
 
 实测 `harness` 和 `router` 均为 `healthy`。Web 容器内的 DSH 版本为 `0.3.0-rc.4`，Node.js 版本为 `v24.24.0`。登录检查按顺序返回匿名访问 `401`、令牌换取 Cookie `303`、带 Cookie 访问 `200`。`./check-routing` 的 7 项模拟测试均通过，不调用外部模型。
 
 | 现象 | 处理方法 |
 | --- | --- |
+| HTTPS 入口返回 `401` | 匿名访问应返回 `401`。确认使用独立网关账号，清除旧凭据或用全新隐私窗口重试。若刚重启 Web，等待约一分钟让网关更新登录配置 |
 | SSH 提示 `Permission denied (publickey)` | 核对登录名、私钥路径和公钥授权。能登录但无法执行 `access` 时，请管理员检查脚本访问权限 |
 | 本机提示 `Address already in use` | 检查本机 3080 端口是否已有隧道。关闭自己之前的转发后重试，当前 Web 配置要求使用 `127.0.0.1:3080` |
-| 网页返回 `401`，或重启后旧链接失效 | 重新建立隧道，使用当前完整链接。单独在服务器上运行 `./access` 只会打印链接，不会建立本机隧道 |
+| SSH 隧道网页返回 `401`，或重启后旧链接失效 | 重新建立隧道，使用当前完整链接。单独在服务器上运行 `./access` 只会打印链接，不会建立本机隧道 |
 | 可以打开网页但模型无响应 | 运行 `docker compose logs --tail 30 router`。连续 `429` 时检查额度，模型端 `401/403` 时检查授权。需要实测三款模型时运行 `./check-models`，会使用订阅额度 |
 
-恢复已停止的服务时，在部署目录执行 `docker compose up -d --wait --wait-timeout 75`。若需重启 Web，先确认没有运行中的任务，再执行 `docker compose restart harness`，随后重新获取登录链接。Web 启动日志含令牌，排障时不要公开原始日志或完整的 Compose 展开配置。
+恢复已停止的服务时，在部署目录执行 `docker compose up -d --wait --wait-timeout 75`。若需重启 Web，先确认没有运行中的任务，再执行 `docker compose restart harness`，SSH 用户随后重新获取登录链接。HTTPS 网关由 `dsh-edge-refresh.timer` 自动刷新，也可在部署目录执行 `./web-edge/refresh`。撤销网关账号后需重启网关断开已有 WebSocket，SSH 权限单独撤销。Web 启动日志含令牌，排障时不要公开原始日志或完整的 Compose 展开配置。

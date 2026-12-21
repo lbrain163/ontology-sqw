@@ -48,7 +48,7 @@
 
 ### DeepSeek Harness（DSH）
 
-同一台腾讯云服务器还独立运行 **DeepSeek Harness `0.3.0-rc.4`**，部署目录为 `/opt/deepseek-harness/deploy`。它未接入共享 Demo，演示账号不能登录 DSH。获授权的成员通过 SSH 隧道打开 Web 工作区。
+同一台腾讯云服务器还独立运行 **DeepSeek Harness `0.3.0-rc.4`**，部署目录为 `/opt/deepseek-harness/deploy`。它未接入共享 Demo，演示账号不能登录 DSH。获授权的成员可通过 [DSH Web](https://82.157.60.170:3080/) 登录。首次访问请先按下方指南核对自签名证书指纹，再输入独立的网关账号和密码。原 SSH 隧道仍可使用。
 
 [查看 DSH 部署与访问指南](docs/dsh.md) · [查看接入评估](docs/harness-evaluation.md)
 
