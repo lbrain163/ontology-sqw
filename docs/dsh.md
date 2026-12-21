@@ -1,0 +1,94 @@
+# 腾讯云 DeepSeek Harness（DSH）部署与访问
+
+[项目首页](../README.md) · [文档中心](README.md) · [接入评估](harness-evaluation.md)
+
+**2026-12-21 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上运行着 DeepSeek Harness `0.3.0-rc.4`。部署目录是 `/opt/deepseek-harness/deploy`，浏览器工作区是 `/workspace`。
+
+DSH 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `demo` 分支不会安装或更新 DSH。
+
+## 如何打开 Web 工作区
+
+**仅限已获授权的成员。** DSH 可以执行终端命令、修改共享文件和使用模型额度。公开演示账号无法登录，公网演示入口也不转发 DSH。请向管理员申请 SSH 公钥授权、端口转发和运行服务器端 `access` 脚本的权限。只提交自己的公钥，私钥留在本机。
+
+### 1. 在自己的电脑上配置 SSH
+
+已配置 `tencent-demo` 的成员可直接跳到第 2 步。其他成员在本机 `~/.ssh/config` 中添加以下配置，将 `YOUR_SSH_USER` 换成管理员确认的登录名，并在 `IdentityFile` 后填写自己的私钥路径。
+
+```sshconfig
+Host tencent-demo
+    HostName 82.157.60.170
+    Port 22222
+    User YOUR_SSH_USER
+    IdentityFile ~/.ssh/id_ed25519_tencent
+    IdentitiesOnly yes
+```
+
+首次执行 `ssh tencent-demo` 时，通过可信渠道向管理员核对主机指纹。确认登录成功后执行 `exit` 回到本机终端。
+
+### 2. 在本机建立隧道并取得登录链接
+
+```bash
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
+  -L 127.0.0.1:3080:172.29.83.10:3080 tencent-demo \
+  '/opt/deepseek-harness/deploy/access --hold'
+```
+
+保持终端开启，在**同一台电脑**的浏览器中打开终端打印的完整链接。链接以 `http://127.0.0.1:3080/` 开头，包含本次服务启动的登录令牌。首次只输入裸地址会收到 `401`。请勿转发链接、截图或把终端输出贴到 Issue。
+
+### 3. 打开工作区并验证
+
+1. 选择已有的 `workspace`，或点「编辑路径」，输入 `/workspace`，回车后点「打开」。
+2. 在工作区终端运行 `pwd`，应显示 `/workspace`。新建会话，检查默认模型是否为 `DeepSeek-Flash`。如需验证模型响应，可发送一条简短测试消息，会使用订阅额度。
+3. 用完后在建立隧道的终端按 `Ctrl+C`。断开隧道不会停止云端容器。下次访问重新执行第 2 步。
+
+## 服务版本与部署位置
+
+| 项目 | 腾讯云实例配置 |
+| --- | --- |
+| 主机 | Ubuntu Server 24.04.4 LTS，x86-64 |
+| Compose 项目 | `deepseek-harness`，配置文件为 `/opt/deepseek-harness/deploy/compose.yaml` |
+| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r1` |
+| 容器内安装位置 | `/opt/harness/node_modules/@deepseek-ai/dsh`，命令入口为 `/opt/harness/node_modules/.bin/dsh` |
+| 内部网络 | Web 监听 `172.29.83.10:3080`，模型转发服务 `router` 使用 `python:3.11-slim`，监听 `172.29.83.11:8081`。均未向宿主机发布端口 |
+| 自启动 | Docker 和 containerd 随主机启动，两个容器的重启策略均为 `always` |
+
+DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
+
+| 宿主机相对路径 | 用途 |
+| --- | --- |
+| `deploy/` | Compose 配置、`access`、转发程序 `gateway.py`、检查脚本和运维手册 `README.md` |
+| `deploy/build/` | 构建镜像用的 Dockerfile、包清单和依赖锁文件 |
+| `workspace/` | 挂载到容器 `/workspace`，供 DSH 读写。获授权的 `dsh-work` 组成员可直接编辑 |
+| `shared/` | `dsh-share` 组的文件交换区，未挂入容器。这里的文件不会自动出现在 Web 工作区 |
+| `deploy/state/` | 挂载到容器 `/home/node/.dsh`，持久化会话、凭据和偏好。Web 配置在 `profiles/web/cordis.patch.yml` |
+| `deploy/secrets/`、`backups/` | 管理员保管的密钥和备份，禁止提交到 Git |
+
+## 模型与数据范围
+
+浏览器通过 SSH 隧道连接 DSH，DSH 通过内部 `router` 调用 MiniMax 中国站。默认模型为 `DeepSeek-Flash`，可在会话中点击模型名切换。按默认顺序请求时，若在开始转发回答前遇到限流、超时或服务端临时故障，转发器会依次尝试 `MiniMax-M4` 和 `MiniMax-M3.1-Flash`。三款模型共用订阅额度。
+
+工作区内的文件可能被其他授权成员修改。消息、选中的文件和工具输出可能发送给模型提供方。请使用脱敏测试数据，勿放入私钥、真实业务资料或生产配置。
+
+## 运维检查与故障排查
+
+以下命令由有 Docker 权限的运维人员在**服务器**上执行。脚本随服务器部署，不在本仓库中。
+
+```bash
+cd /opt/deepseek-harness/deploy
+docker compose ps
+docker compose exec -T harness dsh --version
+docker compose exec -T harness node --version
+./access --check
+./check-routing
+```
+
+实测 `harness` 和 `router` 均为 `healthy`。Web 容器内的 DSH 版本为 `0.3.0-rc.4`，Node.js 版本为 `v24.24.0`。登录检查按顺序返回匿名访问 `401`、令牌换取 Cookie `303`、带 Cookie 访问 `200`。`./check-routing` 的 7 项模拟测试均通过，不调用外部模型。
+
+| 现象 | 处理方法 |
+| --- | --- |
+| SSH 提示 `Permission denied (publickey)` | 核对登录名、私钥路径和公钥授权。能登录但无法执行 `access` 时，请管理员检查脚本访问权限 |
+| 本机提示 `Address already in use` | 检查本机 3080 端口是否已有隧道。关闭自己之前的转发后重试，当前 Web 配置要求使用 `127.0.0.1:3080` |
+| 网页返回 `401`，或重启后旧链接失效 | 重新建立隧道，使用当前完整链接。单独在服务器上运行 `./access` 只会打印链接，不会建立本机隧道 |
+| 可以打开网页但模型无响应 | 运行 `docker compose logs --tail 30 router`。连续 `429` 时检查额度，模型端 `401/403` 时检查授权。需要实测三款模型时运行 `./check-models`，会使用订阅额度 |
+
+恢复已停止的服务时，在部署目录执行 `docker compose up -d --wait --wait-timeout 75`。若需重启 Web，先确认没有运行中的任务，再执行 `docker compose restart harness`，随后重新获取登录链接。Web 启动日志含令牌，排障时不要公开原始日志或完整的 Compose 展开配置。

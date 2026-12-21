@@ -1,6 +1,6 @@
 # 腾讯云演示环境运维
 
-[文档中心](README.md) · [腾讯云服务器](../README.md#腾讯云服务器) · [在线演示](../README.md#在线演示) · [验收清单](verification.md)
+[文档中心](README.md) · [腾讯云服务器](../README.md#腾讯云服务器) · [在线演示](../README.md#在线演示) · [验收清单](verification.md) · [独立服务 DSH](dsh.md)
 
 本文供已经获得运维授权的发布人使用。`ops/` 工具预置在演示服务器上，随环境单独维护。自行部署请使用[自托管指南](self-hosting.md)，不要把仓库的默认 Compose 配置直接套用到共享实例。
 

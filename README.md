@@ -46,6 +46,12 @@
 | 运行方式 | Docker Compose。9 个应用及依赖容器和 1 个 HTTPS 网关容器随主机启动。MinIO 初始化任务完成后退出 |
 | 访问范围 | 网关转发页面和经过鉴权的 API。数据库、对象存储和模型服务均不提供公网直连 |
 
+### DeepSeek Harness（DSH）
+
+同一台腾讯云服务器还独立运行 **DeepSeek Harness `0.3.0-rc.4`**，部署目录为 `/opt/deepseek-harness/deploy`。它未接入共享 Demo，演示账号不能登录 DSH。获授权的成员通过 SSH 隧道打开 Web 工作区。
+
+[查看 DSH 部署与访问指南](docs/dsh.md) · [查看接入评估](docs/harness-evaluation.md)
+
 ## 开发与部署
 
 | 目标 | 说明 |
