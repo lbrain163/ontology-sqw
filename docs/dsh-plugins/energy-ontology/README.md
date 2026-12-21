@@ -33,7 +33,7 @@ JSON
 
 | 项目 | 版本与配置 |
 | --- | --- |
-| DSH / Node.js | `0.3.0-rc.4` / `v24.24.0`，复用服务器已有的 `sqw-dsh:0.3.0-rc.4-r1`。Web 继续使用 r2 |
+| DSH / Node.js | `0.3.0-rc.4` / `v24.24.0`，复用服务器已有的 `sqw-dsh:0.3.0-rc.4-r1`。[Web 已更新到 r3](../market/README.md)，与本配置分别维护 |
 | 独立镜像 | `sqw-dsh-energy:0.3.0-rc.4-1.0.0`。运行脚本按 `image.id` 中的 SHA-256 选择镜像，[实机快照](installed.json)可用于比对 |
 | 13 个官方组件 | 均属于 `@deepseek-ai/`，版本均为 `0.3.0-rc.4`。精确名称及加载顺序见 [Cordis 配置](cordis.patch.yml) |
 | 1 个受限扩展 | `energy-restricted@1.0.0`，只注册 `energy_workflow`。使用 [dsh-defend 0.5.4](https://www.npmjs.com/package/dsh-defend/v/0.5.4) 的 `detect` 库与镜像内的 `yaml@2.9.1`，两者不计作 Cordis 插件 |

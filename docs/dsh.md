@@ -65,6 +65,8 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 
 ## Web 已安装的插件
 
+打开 **插件 → 插件市场**，可使用 [dshmarket 1.88.8](dsh-plugins/market/README.md) 浏览和搜索离线目录、查看已安装的插件及其兼容性。Web 保留内网隔离，不支持直接从公网下载插件。
+
 刷新页面后，新建标准会话即可使用 [插件清单中的示例](dsh-plugins/README.md)。Web 已安装 JSON 规范化、CSV 转换和 Markdown 表格复制，另启用了随 DSH 提供的时间线和统计视图。使用 `/office` 可加载内置 Office 技能，服务端已配好 Python 文档库和中文字体。
 
 ## Web 服务版本与部署位置
@@ -73,7 +75,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 | --- | --- |
 | 主机 | Ubuntu Server 24.04.4 LTS，x86-64 |
 | Compose 项目 | `deepseek-harness`，配置文件为 `/opt/deepseek-harness/deploy/compose.yaml` |
-| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r2` |
+| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r3` |
 | 容器内安装位置 | `/opt/harness/node_modules/@deepseek-ai/dsh`，命令入口为 `/opt/harness/node_modules/.bin/dsh` |
 | 内部网络 | Web 监听 `172.29.83.10:3080`，模型转发服务 `router` 使用 `python:3.11-slim`，监听 `172.29.83.11:8081`。均未向宿主机发布端口 |
 | HTTPS 入口 | `deploy/web-edge/` 下的独立 Compose 项目 `dsh-edge` 将宿主机 TCP `3080` 映射至网关 `8443` |
@@ -85,7 +87,8 @@ DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
 | --- | --- |
 | `deploy/` | Compose 配置、`access`、转发程序 `gateway.py`、检查脚本和运维手册 `README.md` |
 | `deploy/build/` | 构建基础镜像 `r1` 的 Dockerfile、包清单和依赖锁文件 |
-| `deploy/extensions/20261222-r2/` | [插件镜像](dsh-plugins/README.md)的离线构建文件、依赖校验值、验收和回退脚本 |
+| `deploy/extensions/20261222-r2/` | 原有 [Web 插件与 Office 依赖](dsh-plugins/README.md)的离线构建文件和测试 |
+| `deploy/extensions/20261222-r3/` | [市场安装包、目录与策略](dsh-plugins/market/README.md)、校验值、验收脚本及本次回退入口 |
 | `workspace/` | 挂载到容器 `/workspace`，供 DSH 读写。获授权的 `dsh-work` 组成员可直接编辑 |
 | `shared/` | `dsh-share` 组的文件交换区，未挂入容器。这里的文件不会自动出现在 Web 工作区 |
 | `deploy/state/` | 挂载到容器 `/home/node/.dsh`，持久化会话、凭据和偏好。Web 配置在 `profiles/web/cordis.patch.yml` |
@@ -106,6 +109,7 @@ cd /opt/deepseek-harness/deploy
 docker compose ps
 docker compose exec -T harness dsh --version
 docker compose exec -T harness node --version
+./extensions/20261222-r3/check-market
 ./access --check
 ./check-routing
 docker compose -f web-edge/compose.yaml ps

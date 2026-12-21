@@ -14,6 +14,7 @@
 | 复核发布结果 | [发布验收](verification.md) | 对照访问控制、业务路径和数据检查项逐一确认 |
 | 访问腾讯云上的 DSH | [DeepSeek Harness 部署与访问](dsh.md) | 使用独立 HTTPS 账号或 SSH 隧道打开 `/workspace`，并核对服务版本 |
 | 使用和维护 DSH Web 插件 | [插件清单与配置](dsh-plugins/README.md) | 按示例处理台账，核对服务端版本、配置和回退条件 |
+| 浏览 DSH 插件市场 | [dshmarket 入口与验收](dsh-plugins/market/README.md) | 搜索离线社区目录，检查已安装项、兼容性与下载限制 |
 | 核对本体查询环境 | [独立配置 energy-ontology](dsh-plugins/energy-ontology/README.md) | 查看 12 项能力对照、实际加载版本、Hook 验证、六步 DAG、只读文件格式和 MCP 接入条件 |
 | 了解独立的模型实验 | [DeepSeek Harness 接入评估](harness-evaluation.md) | 区分已完成的合成数据实验与待验证的集成方案 |
 

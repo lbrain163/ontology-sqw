@@ -6,12 +6,12 @@
 
 | 配置 | 已核实的清单 | 验证范围 |
 | --- | --- | --- |
-| `web` | [7 个组合包声明](web-profile.example.json)，含 3 个锁版社区包。统计视图单独插入 | 下文说明 Web 的 5 项增补功能及 Office 依赖。公网入口需要授权 |
+| `web` | [8 个组合包声明](web-profile.example.json)，含 4 个锁版社区包。统计视图单独插入 | [社区市场](market/README.md)、台账工具、时间线、统计和 Office 依赖。公网入口需要授权 |
 | [`energy-ontology`](energy-ontology/README.md) | [13 个官方组件、1 个受限扩展](energy-ontology/installed.json)。`dsh-defend/detect` 作为检测库使用 | [逐项验收](energy-ontology/verification.txt)覆盖工具权限、预算、会话、Hook、六步流程和 3 个模拟 MCP 数据源。仅服务器端可用 |
 
 ## Web 实例
 
-镜像为 `sqw-dsh:0.3.0-rc.4-r2`。最初部署 r2 时安装了下表的 3 个社区包、启用 2 个随附模块，并补齐 Office 依赖。复核时磁盘配置还列有 `@deepseek-ai/dsh-client-ui-connectors@0.3.0-rc.4` 和 `llm-deepseek` 模型配置。已确认相关包存在，未对连接器或新增模型执行外部调用。本体查询部署没有改写这两个条目。
+当前镜像为 `sqw-dsh:0.3.0-rc.4-r3`。在原 r2 基础上仅增装 `dshmarket@1.88.8` 及其运行依赖和离线目录。保留原有模型配置、连接器、时间线、统计视图和 Office 环境。`@deepseek-ai/dsh-client-ui-connectors@0.3.0-rc.4` 和 `llm-deepseek` 的配置存在，未对连接器或该模型发起外部调用。
 
 ## Web 使用方法
 
@@ -19,6 +19,7 @@
 
 | 功能 | 来源和安装版本 | 如何使用 |
 | --- | --- | --- |
+| 可视化插件市场 | 社区 [dshmarket 1.88.8](market/README.md) | **插件 → 插件市场**。支持离线搜索、已安装项和冲突诊断。Web 容器不直接下载公网插件 |
 | JSON 规范化 | 社区 [dsh-json-tools 0.1.0](https://www.npmjs.com/package/dsh-json-tools/v/0.1.0) | 用 `json_sort` 递归整理对象键，或用 `json_format` 缩进和压缩 JSON。适合对比两份对象定义 |
 | CSV 转换 | 社区 [dsh-json-csv 0.1.0](https://www.npmjs.com/package/dsh-json-csv/v/0.1.0) | `csv_to_json` 解析带表头的台账，`json_to_csv` 把对象数组转为 CSV 文本 |
 | Markdown 表格复制 | 社区 [dsh-markdown-table-to-clipboard 0.1.1](https://www.npmjs.com/package/dsh-markdown-table-to-clipboard/v/0.1.1) | 在助手回答的 Markdown 表格右上角点复制按钮，得到整张表的 Markdown 文本。桌面浏览器先将鼠标移到表格上 |
@@ -61,16 +62,17 @@ ESS-03,北京二站,A-2291
 
 | 文件或目录 | 内容 |
 | --- | --- |
-| `compose.yaml` | `harness.image` 选用 `sqw-dsh:0.3.0-rc.4-r2`。仅重建 Web 容器 |
-| `state/profiles/web/package.json` | [Web 配置快照](web-profile.example.json)列出 3 个精确版本依赖、基础组合包、Web 组合包和其余 5 个组合包 |
-| `state/profiles/web/cordis.patch.yml` | [本次追加的配置](extra.yml)只调整时间线并插入统计视图。保留已有模型、提供商和界面设置，切勿用片段覆盖整个文件 |
-| `state/profiles/web/node_modules/` | 3 个社区包分别链接至容器的 `/opt/harness/node_modules/<包名>`。链接目标在镜像内，宿主机直接查看时可能显示为失效 |
+| `compose.yaml` | `harness.image` 选用 `sqw-dsh:0.3.0-rc.4-r3`。仅重建 Web 容器 |
+| `state/profiles/web/package.json` | [Web 配置快照](web-profile.example.json)列出 4 个精确版本依赖和 8 个组合包声明 |
+| `state/profiles/web/cordis.patch.yml` | [r2 片段](extra.yml)配置时间线与统计视图，[r3 片段](market/market.yml)配置插件市场。保留已有模型、提供商和界面设置，切勿用片段覆盖整个文件 |
+| `state/profiles/web/node_modules/` | 4 个社区包分别链接至容器的 `/opt/harness/node_modules/<包名>`。链接目标在镜像内，宿主机直接查看时可能显示为失效 |
 | `extensions/20261222-r2/` | Dockerfile、3 份 npm 安装包、解包目录、Python wheels、字体、校验值、测试和回退脚本 |
-| `extensions/20261222-r2/backup-path` | 记录本次变更前的受限备份目录。备份含状态及工作区，请勿上传或分享 |
+| `extensions/20261222-r3/` | [市场离线包与策略](market/README.md)、[校验清单](market/SHA256SUMS)、`check-market` 和回退脚本 |
+| `extensions/20261222-r3/backup-path` | 记录安装市场前的备份位置，包含原配置、会话和工作区。不要分享或提交 |
 
-本次先检查 npm 包清单、可执行代码和加载配置，再按发布包 SHA-512 核对下载结果。三个社区包均无安装脚本，不另装 DSH 核心。Python wheel 从腾讯云镜像下载，按 PyPI 对应文件的 SHA-256 校验。字体包按系统软件源清单校验。[SHA256SUMS](SHA256SUMS)覆盖全部 14 个下载文件。以原 `r1` 镜像为基础离线构建 `r2`，启动时不需要在工作容器中执行联网安装命令。
+r2 的 [14 份下载文件校验值](SHA256SUMS)覆盖原有三个社区插件、Python wheels 和中文字体。r3 保留这些依赖，另行核对 4 份 npm 包和 2 份配置文件。两次部署均采用离线镜像构建，启动时无需从网络安装依赖。
 
-选型参照[同版官方组合包目录](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/util/official-bundles/src/bundles.ts)和[插件管理说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/boot/plugin-manager/README.zh.md)。插件对整个 Web 配置生效，服务端插件可以使用进程权限。共享实例未启用跨会话历史检索、自动审批、额外的持久终端工具或第三方账号连接器。不要向模型提供密钥和未脱敏的业务资料。
+选型参照[同版官方组合包目录](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/util/official-bundles/src/bundles.ts)和[插件管理说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/boot/plugin-manager/README.zh.md)。插件对整个 Web 配置生效，服务端插件可以使用进程权限。共享实例的插件变更会影响全部 Web 用户。不要向模型提供密钥和未脱敏的业务资料。
 
 ## Web 运维验证与回退
 
@@ -81,19 +83,21 @@ cd /opt/deepseek-harness/deploy
 docker compose ps
 docker compose -f web-edge/compose.yaml ps
 ./extensions/20261222-r2/check-extensions
+./extensions/20261222-r3/check-market
 ./access --check
 ./check-routing
 ```
 
-- **插件与数据**　隔离实例已核对 DSH 工具注册。生产容器已验证 5 个配置条目，JSON 格式化、排序和 CSV 双向转换通过中文、逗号、引号和换行样例。
+- **插件市场**　实际加载 `dshmarket@1.88.8`，所有依赖满足要求。已在外网授权 Chrome 会话中验证市场入口、65 页目录、关键词搜索与已安装项。
+- **插件与数据**　原有 5 个增补配置条目均保留，JSON 格式化、排序和 CSV 双向转换通过中文、逗号、引号和换行样例。
 - **文档**　生产容器完成 DOCX、XLSX、PPTX 读写，中文 DOCX 转 PDF 后可提取原文，Excel 公式重算结果正确。
 - **访问**　外网匿名访问三个前端模块均返回 `401`，授权后均返回 `200`，WebSocket 握手返回 `101`。7 个模拟模型路由用例通过。未实际发送模型对话或在各浏览器逐一验证剪贴板操作。
 
-完整回退需同时恢复镜像、Web 配置和三个包链接。先在服务器执行以下只读检查，确认部署之后没有会被覆盖的配置修改。
+当前回退目标为安装市场前的 r2 实例。管理员可运行以下只读检查。
 
 ```bash
-cd /opt/deepseek-harness/deploy/extensions/20261222-r2
+cd /opt/deepseek-harness/deploy/extensions/20261222-r3
 ./rollback --check
 ```
 
-**当前回退检查未通过。** 2026-12-22 复查返回 `compose.yaml: OK`，Web 的 `package.json` 和 `cordis.patch.yml` 均与最初部署时的校验值不同，脚本已停止。需先备份并核对后续变更，制定保留现有配置的恢复方案。不要跳过校验或覆盖基线。本次未执行回退。维护 `energy-ontology` 无需运行此脚本。
+2026-12-22 实测返回 `r3 rollback inputs valid`，未执行回退。脚本会核对本次上线后的文件摘要。若有后续修改，请先比对和备份。旧 r2 目录的回退脚本面向 r1，不能用来卸载市场。详细影响见[市场维护说明](market/README.md)。

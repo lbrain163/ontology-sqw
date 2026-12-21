@@ -50,7 +50,7 @@
 
 同一台腾讯云服务器上部署了 **DeepSeek Harness `0.3.0-rc.4`**，两个配置独立运行。
 
-**Web 服务**部署在 `/opt/deepseek-harness/deploy`。它未接入共享 Demo，演示账号不能登录 DSH。获授权的成员可通过 [DSH Web](https://82.157.60.170:3080/) 登录。首次访问请先按下方指南核对自签名证书指纹，再输入独立的网关账号和密码。原 SSH 隧道仍可使用。
+**Web 服务**部署在 `/opt/deepseek-harness/deploy`。它未接入共享 Demo，演示账号不能登录 DSH。获授权的成员可通过 [DSH Web](https://82.157.60.170:3080/) 登录。首次访问请先按下方指南核对自签名证书指纹，再输入独立的网关账号和密码。原 SSH 隧道仍可使用。登录后打开 **插件 → 插件市场**，可在 [dshmarket 社区目录](docs/dsh-plugins/market/README.md)中搜索插件、查看已安装项和检查冲突。
 
 **能源本体查询**使用独立的 [`energy-ontology` 配置](docs/dsh-plugins/energy-ontology/README.md)，仅供服务器管理员按次运行。六步流程已通过离线验收，正式目录待导入本体，尚未连接真实模型和数据库。Web 登录不授予此配置的使用权限。
 
