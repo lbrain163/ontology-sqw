@@ -1870,7 +1870,8 @@ function pretty(obj: any) {
 const nodeChartOption = computed(() => {
   const list = selectedRunDetail.value?.nodeRuns || []
   return {
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: (p: any) => `${p[0]?.name}: ${p[0]?.value} ms` },
+    // 节点名由用户填写。将悬浮提示绘制在画布中，避免把名称作为 HTML 插入页面。
+    tooltip: { renderMode: 'richText', trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: (p: any) => `${p[0]?.name}: ${p[0]?.value} ms` },
     grid: { left: 112, right: 60, top: 10, bottom: 24 },
     xAxis: { type: 'value', splitLine: { lineStyle: { color: '#F2F0F8' } }, axisLabel: { fontSize: 10.5, color: '#8A94A6' } },
     yAxis: { type: 'category', data: list.map((n: any) => n.nodeLabel || n.nodeId), axisLine: { show: false }, axisTick: { show: false }, axisLabel: { fontSize: 11, color: '#5A6675' } },

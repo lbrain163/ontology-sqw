@@ -85,13 +85,15 @@ class Settings(BaseSettings):
     backend_url: str = "http://backend:8081"
 
     # Service
+    # 公开演示环境只允许运行业务逻辑和固定的内部接口，禁止请求自定义外部服务。
+    sqw_public_sandbox: bool = False
     # 服务名称，用于健康检查返回与日志标识
     service_name: str = "ai-service"
 
     @property
     def llm_configured(self) -> bool:
         """判断 LLM 是否已配置：需要同时具备 API Key、Base URL 与模型名。"""
-        return bool(self.llm_api_key and self.llm_base_url and self.llm_model)
+        return not self.sqw_public_sandbox and bool(self.llm_api_key and self.llm_base_url and self.llm_model)
 
     @property
     def embedding_configured(self) -> bool:
@@ -100,6 +102,8 @@ class Settings(BaseSettings):
         若单独配置了 ``embedding_api_key`` 则视为已配置；
         否则允许复用 LLM 的 API Key 与 Base URL（例如同一供应商同时提供对话与向量模型）。
         """
+        if self.sqw_public_sandbox:
+            return False
         if self.embedding_api_key:
             return True
         # 复用 LLM 的 Key 与 Base URL

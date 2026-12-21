@@ -11,6 +11,7 @@ import io.minio.GetObjectResponse;
 import io.minio.MinioClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -67,6 +68,7 @@ public class DataSourceService {
 
     /** 平台元数据库访问模板 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
     /** 图谱服务，用于将同步后的数据节点写入 Fuseki */
     private final GraphService graphService;
     /** 审计日志服务 */
@@ -82,8 +84,9 @@ public class DataSourceService {
      * @param auditService  审计日志服务
      * @param appProperties 应用配置
      */
-    public DataSourceService(JdbcTemplate jdbc, GraphService graphService, AuditService auditService, AppProperties appProperties) {
+    public DataSourceService(JdbcTemplate jdbc, GraphService graphService, AuditService auditService, AppProperties appProperties, PublicSandbox sandbox) {
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
         this.graphService = graphService;
         this.auditService = auditService;
         this.appProperties = appProperties;
@@ -174,6 +177,7 @@ public class DataSourceService {
      * @throws BusinessException 数据源不存在时抛出 45001
      */
     public Map<String, Object> testDatasource(long id) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ds_datasource WHERE id = ?", id);
         if (rows.isEmpty()) {
             throw new BusinessException(45001, "数据源不存在");
@@ -214,6 +218,7 @@ public class DataSourceService {
      * @return 包含 ok（布尔）与 message（说明）的结果 Map；不抛异常，失败信息写入 message
      */
     public Map<String, Object> testConnection(Map<String, Object> ds) {
+        sandbox.requireCustomConnection();
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
         String user = str(ds.get("username"));
@@ -290,6 +295,7 @@ public class DataSourceService {
      * @throws BusinessException 数据源不存在（45001）或读取失败（45032）
      */
     public List<String> listTables(long id) {
+        sandbox.requireCustomConnection();
         Map<String, Object> ds = requireDatasource(id);
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
@@ -371,6 +377,7 @@ public class DataSourceService {
      * @return 包含 columns（列名列表）、rows（数据行列表）、count（行数）的 Map
      */
     public Map<String, Object> preview(long id, String table, int limit) {
+        sandbox.requireCustomConnection();
         Map<String, Object> ds = requireDatasource(id);
         // 预览场景限制最多 50 行
         List<Map<String, Object>> rows = queryRows(ds, table == null ? "" : table, Math.min(Math.max(limit, 1), 50), new LinkedHashMap<>());
@@ -397,6 +404,7 @@ public class DataSourceService {
      * @throws BusinessException 参数缺失/非法（45033/45034/45035）、类型不支持（45031/45036）或读取失败（45037）
      */
     public List<Map<String, Object>> queryRows(Map<String, Object> ds, String table, int limit, Map<String, Object> config) {
+        sandbox.requireCustomConnection();
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
         String user = str(ds.get("username"));
@@ -1297,6 +1305,7 @@ public class DataSourceService {
      * @throws BusinessException 任务不存在时抛出 45021
      */
     public Map<String, Object> runSync(long taskId) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ds_sync_task WHERE id = ?", taskId);
         if (rows.isEmpty()) {
             throw new BusinessException(45021, "同步任务不存在");

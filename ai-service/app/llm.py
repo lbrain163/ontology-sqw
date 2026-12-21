@@ -31,6 +31,7 @@ from .errors import (
     ERR_EMBEDDING_NOT_CONFIGURED,
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
+    ERR_SANDBOX_RESTRICTED,
 )
 
 logger = logging.getLogger("ai-service.llm")
@@ -72,6 +73,9 @@ def _resolve_llm(
     异常：
         AIError: 解析后仍缺少 base_url、api_key 或模型名时抛出 ERR_LLM_NOT_CONFIGURED（HTTP 400）。
     """
+    # 模型市场可覆盖 endpoint、密钥和提供商，公开环境在解析任何配置前拒绝调用。
+    if settings.sqw_public_sandbox:
+        raise AIError(ERR_SANDBOX_RESTRICTED, "公开演示环境未开放外部模型调用", http_status=403)
     # 先以环境变量配置作为兜底
     base_url = settings.llm_base_url
     api_key = settings.llm_api_key
@@ -377,6 +381,8 @@ def _resolve_embedding(embedding_config: Optional[Dict[str, Any]] = None) -> tup
     异常：
         AIError: 缺少必要参数时抛出 ERR_EMBEDDING_NOT_CONFIGURED（HTTP 400）。
     """
+    if settings.sqw_public_sandbox:
+        raise AIError(ERR_SANDBOX_RESTRICTED, "公开演示环境未开放外部向量模型调用", http_status=403)
     # 环境变量兜底：Base URL 与 API Key 均支持从 LLM 配置回退
     base_url = settings.effective_embedding_base_url
     api_key = settings.effective_embedding_api_key

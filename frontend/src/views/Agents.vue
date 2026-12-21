@@ -54,7 +54,7 @@
       <div v-for="a in filteredAgents" :key="a.id" class="agent-card">
         <div class="row-between">
           <div class="row">
-            <div class="agent-icon" :style="{ background: a.color || '#7C5CFC' }">{{ a.icon || a.name?.slice(0, 1) }}</div>
+            <div class="agent-icon" :style="{ backgroundColor: a.color || '#7C5CFC' }">{{ a.icon || a.name?.slice(0, 1) }}</div>
             <div>
               <div class="bold" style="color: var(--text)">{{ a.name }}</div>
               <div class="row wrap mt8" style="gap: 5px">
@@ -170,7 +170,7 @@
         <div class="drawer-box agent-drawer">
           <div class="drawer-head">
             <div class="row" style="min-width: 0">
-              <div class="agent-icon" :style="{ background: chatAgent?.color || '#7C5CFC', width: '34px', height: '34px', flexBasis: '34px', fontSize: '14px', borderRadius: '10px' }">{{ chatAgent?.icon || '智' }}</div>
+              <div class="agent-icon" :style="{ backgroundColor: chatAgent?.color || '#7C5CFC', width: '34px', height: '34px', flexBasis: '34px', fontSize: '14px', borderRadius: '10px' }">{{ chatAgent?.icon || '智' }}</div>
               <div style="min-width: 0">
                 <div class="bold ellipsis" style="color: var(--text)">{{ chatAgent?.name }}</div>
                 <div class="fs12 muted ellipsis">{{ chatAgent?.category }} · {{ chatAgent?.desc }}</div>

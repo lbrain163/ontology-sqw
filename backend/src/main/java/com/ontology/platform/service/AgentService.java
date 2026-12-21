@@ -8,6 +8,7 @@ import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
@@ -64,6 +65,7 @@ public class AgentService {
     private static final Logger log = LoggerFactory.getLogger(AgentService.class);
     /** JDBC 模板，用于读写智能体配置、会话、消息、工具调用、技能命中、工作流运行与工单表。 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
     /** AI 服务客户端，用于调用智能体对话、工作流执行、MCP 测试与模型测试接口。 */
     private final AiServiceClient aiClient;
     /** 审计服务，用于记录工具/MCP/Skill/模型/对话/工单等操作日志。 */
@@ -83,8 +85,9 @@ public class AgentService {
      * @param modelConfigService 模型配置服务
      */
     public AgentService(JdbcTemplate jdbc, AiServiceClient aiClient, AuditService auditService,
-                        WorkflowService workflowService, ModelConfigService modelConfigService) {
+                        WorkflowService workflowService, ModelConfigService modelConfigService, PublicSandbox sandbox) {
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
         this.aiClient = aiClient;
         this.auditService = auditService;
         this.workflowService = workflowService;
@@ -301,6 +304,7 @@ public class AgentService {
      * @return 包含 ok、status、message、protocol、tools、elapsedMs 的测试结果
      */
     public Map<String, Object> testMcp(long id) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_mcp WHERE id = ?", id);
         if (rows.isEmpty()) {
             throw new BusinessException(43202, "MCP 服务不存在");
@@ -547,6 +551,7 @@ public class AgentService {
      * @return 包含 ok、message、可能包含 latencyMs 的测试结果
      */
     public Map<String, Object> testModel(long id) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_model WHERE id = ?", id);
         if (rows.isEmpty()) {
             throw new BusinessException(43205, "模型配置不存在");
@@ -1208,7 +1213,7 @@ public class AgentService {
             m.put("name", r.get("name"));
             m.put("cat", r.get("category"));
             m.put("desc", r.get("description"));
-            m.put("conn", r.get("connection"));
+            m.put("conn", sandbox.enabled() ? "" : r.get("connection"));
             m.put("perms", r.get("permission"));
             m.put("limit", r.get("quota"));
             toolPayload.add(m);
@@ -1237,7 +1242,7 @@ public class AgentService {
         }
 
         // MCP 服务
-        List<Long> mcpIds = parseLongList(runtimeConfig.get("mcpIds"));
+        List<Long> mcpIds = sandbox.enabled() ? List.of() : parseLongList(runtimeConfig.get("mcpIds"));
         List<Map<String, Object>> mcpPayload = new ArrayList<>();
         for (Long mcpId : mcpIds) {
             List<Map<String, Object>> mcpRows = jdbc.queryForList("SELECT * FROM agent_mcp WHERE id = ?", mcpId);

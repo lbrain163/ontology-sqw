@@ -127,7 +127,7 @@
             <div v-for="app in apps" :key="app.id" class="agent-card">
               <div class="row-between">
                 <div class="row">
-                  <div class="agent-icon" :style="{ background: appColor(app) }">{{ app.icon || app.name?.slice(0, 1) }}</div>
+                  <div class="agent-icon" :style="{ backgroundColor: appColor(app) }">{{ app.icon || app.name?.slice(0, 1) }}</div>
                   <div>
                     <div class="bold" style="color: var(--text)">{{ app.name }}</div>
                     <div class="row wrap mt8" style="gap: 5px">
@@ -398,7 +398,7 @@
         <div class="drawer-box app-drawer">
           <div class="drawer-head">
             <div class="row" style="min-width: 0">
-              <div class="agent-icon" :style="{ background: appColor(chatApp), width: '34px', height: '34px', flexBasis: '34px', fontSize: '14px', borderRadius: '10px' }">{{ chatApp?.icon || '应' }}</div>
+              <div class="agent-icon" :style="{ backgroundColor: appColor(chatApp), width: '34px', height: '34px', flexBasis: '34px', fontSize: '14px', borderRadius: '10px' }">{{ chatApp?.icon || '应' }}</div>
               <div style="min-width: 0">
                 <div class="bold ellipsis" style="color: var(--text)">{{ chatApp?.name }}</div>
                 <div class="fs12 muted ellipsis">

@@ -45,6 +45,7 @@ from .errors import (
     ERR_EMBEDDING_NOT_CONFIGURED,
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
+    ERR_SANDBOX_RESTRICTED,
     ERR_WORKFLOW_FAILED,
 )
 from .llm import embed_texts, embedding_available, stream_chat
@@ -763,6 +764,8 @@ class WorkflowRunner:
             if not approved:
                 updates["variables"] = {**variables, "_rejected": True}
         elif node_type == "http":
+            if settings.sqw_public_sandbox:
+                raise AIError(ERR_SANDBOX_RESTRICTED, "公开演示环境未开放自定义 HTTP 节点", http_status=403)
             # HTTP 节点：对 URL、请求头、请求体做模板渲染后发起外部请求
             method = str(config.get("method") or "GET").upper()
             url = _render_template(config.get("url") or "", ctx)

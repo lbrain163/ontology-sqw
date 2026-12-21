@@ -25,12 +25,8 @@ def test_missing_llm_returns_6xxxx_error():
                 chunks.append(item)
 
         asyncio.run(collect())
-        text = "".join(
-            item.decode() if isinstance(item, bytes) else (item.get("data", "") if isinstance(item, dict) else str(item))
-            for item in chunks
-        )
-        assert "start" in text
-        assert "error" in text
-        assert str(ERR_LLM_NOT_CONFIGURED) in text
+        # body_iterator 返回未序列化的 SSE 事件，事件名与数据是两个独立字段。
+        assert [item["event"] for item in chunks] == ["start", "error"]
+        assert json.loads(chunks[-1]["data"])["code"] == ERR_LLM_NOT_CONFIGURED
     finally:
         settings.llm_api_key = original_key

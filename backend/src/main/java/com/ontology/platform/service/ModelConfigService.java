@@ -1,6 +1,7 @@
 package com.ontology.platform.service;
 
 import com.ontology.platform.common.JsonUtil;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -30,14 +31,16 @@ public class ModelConfigService {
 
     /** JDBC 模板，用于查询 {@code agent_model} 表。 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
 
     /**
      * 构造模型配置服务。
      *
      * @param jdbc Spring 注入的 JDBC 模板
      */
-    public ModelConfigService(JdbcTemplate jdbc) {
+    public ModelConfigService(JdbcTemplate jdbc, PublicSandbox sandbox) {
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
     }
 
     /**
@@ -95,6 +98,9 @@ public class ModelConfigService {
      * @return 模型名称 → 运行时配置 的有序 Map；无可用模型时返回空 Map（不会返回 null）
      */
     public Map<String, Object> usableConfigs() {
+        if (sandbox.enabled()) {
+            return Map.of();
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_model WHERE enabled = 1 ORDER BY id");
         for (Map<String, Object> row : rows) {
@@ -123,6 +129,9 @@ public class ModelConfigService {
      * @return 默认模型的运行时配置；无可用配置时返回 {@code null}
      */
     public Map<String, Object> defaultConfig() {
+        if (sandbox.enabled()) {
+            return null;
+        }
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM agent_model WHERE enabled = 1 AND role_type = '默认' ORDER BY id LIMIT 1");
         if (rows.isEmpty()) {
@@ -151,6 +160,9 @@ public class ModelConfigService {
      * @return Embedding 模型运行时配置；未找到可用配置时返回 {@code null}
      */
     public Map<String, Object> defaultEmbeddingConfig() {
+        if (sandbox.enabled()) {
+            return null;
+        }
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM agent_model WHERE enabled = 1 AND (role_type IN ('检索','Embedding','embedding') " +
                         "OR LOWER(name) LIKE '%embedding%' OR LOWER(name) LIKE '%bge%' OR name LIKE '%向量%') ORDER BY id");
@@ -178,6 +190,9 @@ public class ModelConfigService {
      * @return 匹配到的模型运行时配置；未匹配或不可用时返回 {@code null}
      */
     public Map<String, Object> resolveForAgent(String model) {
+        if (sandbox.enabled()) {
+            return null;
+        }
         String name = model == null ? "" : model.trim();
         // 空名称或“默认/default”统一回落到默认模型解析
         if (name.isEmpty() || "默认".equals(name) || "default".equalsIgnoreCase(name)) {

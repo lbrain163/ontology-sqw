@@ -12,20 +12,20 @@
 
 | 服务 | 容器内 TCP 端口 | 访问范围 |
 | --- | --- | --- |
-| `visitor` | 8090 | 独立的只读入口，公网使用[首页所列端口](../README.md#在线演示) |
+| `gateway` | 8090 | HTTPS 网关，公网使用[首页所列端口](../README.md#在线演示) |
 | `frontend` | 18080 | Nginx 提供静态页面并转发 API，请勿将原始登录接口直接暴露给公网 |
 | `backend`、`ai-service` | 8081、8000 | Compose 网络内的业务与模型接口 |
 | `mysql`、`redis`、`pgvector` | 3306、6379、5432 | 业务数据库、缓存、向量数据库 |
 | `fuseki`、`tika` | 3030、9998 | RDF 图谱和文档解析 |
 | `minio` | 9000、9001 | 对象存储与控制台，仅限内部网络 |
 
-主项目的 9 个常驻容器应为 `healthy`，一次性任务 `minio-init` 正常退出。只读入口在 `deploy/public` 下独立运行，主项目发布时无需重建它。入口重启后访客需重新登录。
+主项目的 9 个常驻容器应为 `healthy`，一次性任务 `minio-init` 正常退出。网关在 `deploy/access-edge` 下独立运行。应用版本更新无需重建网关。若修改 [Nginx 入口配置](../docker/edge/nginx.conf)，需单独校验并重载网关。证书更新后同步更新公开证书和 README 指纹，私钥仅保留在部署端。
 
 在部署目录单独检查入口。切换版本后，还需从服务器以外的网络验证登录和图谱查询。
 
 ```bash
 cd /opt/ontology-sqw/deploy
-docker compose -f public/compose.yaml ps
+docker compose -f access-edge/compose.yaml ps
 ```
 
 ## 发布一个已审核的版本
@@ -74,7 +74,7 @@ do
 done
 ```
 
-四处提交号应与本次发布目标一致。再从浏览器打开[在线演示](../README.md#在线演示)的登录页，查看页面源代码中的 `git-revision`，确认访客拿到的版本一致。按[验收清单](verification.md)检查只读登录和图谱。页面显示的版本只代表运行中的应用，后续纯文档提交可能使分支领先于应用。
+四处提交号应与本次发布目标一致。再从浏览器打开[在线演示](../README.md#在线演示)的登录页，查看页面源代码中的 `git-revision`，确认浏览器拿到的版本一致。按[验收清单](verification.md)检查两种角色的权限和图谱。页面显示的版本只代表运行中的应用，后续纯文档提交可能使分支领先于应用。
 
 ### 4. 从外网确认登录页
 
@@ -87,6 +87,12 @@ python3 docker/check-public.py --revision "$(git rev-parse HEAD)"
 该检查读取项目首页中的演示地址，验证登录页、入口脚本和未登录请求的权限限制。文档分支领先于运行版本时，请将参数改为已发布的完整提交号。最后按[验收清单](verification.md)在实际使用的浏览器中登录，核对图谱查询。
 
 如果服务端检查正常，外网直连超时且浏览器返回 502，请先检查轻量服务器防火墙是否允许访客来源访问演示端口，再对比浏览器所用代理的结果。无需开放后端、数据库或模型端口。
+
+### 5. 核对账号权限
+
+在受信任的服务器终端运行 `python3 /opt/ontology-sqw/source/docker/check-roles.py`，按提示分别输入演示和管理密码。脚本按角色验证业务查询、工作流校验和系统接口，不修改工作流或用户。登录会生成审计记录。
+
+共享部署使用 `SQW_ALLOWED_LOGINS` 限定可登录账号，并在后端和 AI 服务同时开启 `SQW_PUBLIC_SANDBOX=true`。业务服务使用隔离网络。保留公开账号时应保持隔离，禁止向此环境放入生产数据或真实服务密钥。更改角色后应使旧会话失效，重新登录核验。
 
 ## 日常操作
 
@@ -103,7 +109,7 @@ python3 docker/check-public.py --revision "$(git rev-parse HEAD)"
 
 ### 修改运行配置
 
-先私下备份部署目录中的 `.env`，用受控编辑器修改。对话使用 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，向量服务使用 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`。服务进程健康不代表推理成功，改动后用脱敏样本分别验证。
+先私下备份部署目录中的 `.env`，用受控编辑器修改。以下模型配置只适用于非公开的独立部署。对话使用 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，向量服务使用 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`。服务进程健康不代表推理成功，改动后用脱敏样本分别验证。
 
 ```bash
 docker compose config -q
