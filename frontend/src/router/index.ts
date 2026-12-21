@@ -13,13 +13,15 @@
  */
 import { createRouter, createWebHistory } from 'vue-router'
 import MainLayout from '../layout/MainLayout.vue'
+import Login from '../views/Login.vue'
 
 /** 路由表定义 */
 const routes = [
   {
     path: '/login',
     name: 'login',
-    component: () => import('../views/Login.vue'),
+    // 登录页随入口加载，避免发布切换时再请求旧版本的登录分块。
+    component: Login,
     meta: { title: '登录', public: true },
   },
   {
