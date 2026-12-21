@@ -1,0 +1,21 @@
+{
+  "name": "dsh-profile-web",
+  "private": true,
+  "dependencies": {
+    "dsh-json-tools": "0.1.0",
+    "dsh-json-csv": "0.1.0",
+    "dsh-markdown-table-to-clipboard": "0.1.1"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-timeline",
+        "dsh-json-tools",
+        "dsh-json-csv",
+        "dsh-markdown-table-to-clipboard"
+      ]
+    }
+  }
+}

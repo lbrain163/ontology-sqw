@@ -13,6 +13,7 @@
 | 更新腾讯云演示环境 | [发布与运维](operations.md) | 登录页和 3 个应用镜像的提交号一致 |
 | 复核发布结果 | [发布验收](verification.md) | 对照访问控制、业务路径和数据检查项逐一确认 |
 | 访问腾讯云上的 DSH | [DeepSeek Harness 部署与访问](dsh.md) | 使用独立 HTTPS 账号或 SSH 隧道打开 `/workspace`，并核对服务版本 |
+| 使用和维护 DSH 插件 | [插件清单与配置](dsh-plugins/README.md) | 按示例处理台账，核对服务端版本、配置和回退条件 |
 | 了解独立的模型实验 | [DeepSeek Harness 接入评估](harness-evaluation.md) | 区分已完成的合成数据实验与待验证的集成方案 |
 
 共享演示按账号角色区分业务操作与系统管理。独立部署和开发调试使用各自环境中初始化的账号。

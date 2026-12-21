@@ -1,0 +1,90 @@
+# 腾讯云 DSH 插件清单与配置
+
+[项目首页](../../README.md) · [DSH 登录与部署](../dsh.md) · [文档中心](../README.md)
+
+**2026-12-22 验收**　腾讯云 Web 实例使用 `@deepseek-ai/dsh@0.3.0-rc.4`、Node.js `v24.24.0` 和镜像 `sqw-dsh:0.3.0-rc.4-r2`。本次新增 3 个社区组合包，启用 2 个随附模块，并补齐 Office 运行依赖。原有模型顺序、账号和网络隔离保持不变。
+
+## 使用方法
+
+按[登录指南](../dsh.md)打开 Web，刷新页面并在 `/workspace` 新建标准（`standard`）会话。需要调用工具时请选择带工具的预设。纯聊天（`chat`）预设有自己的工具白名单。
+
+| 功能 | 来源和安装版本 | 如何使用 |
+| --- | --- | --- |
+| JSON 规范化 | 社区 [dsh-json-tools 0.1.0](https://www.npmjs.com/package/dsh-json-tools/v/0.1.0) | 用 `json_sort` 递归整理对象键，或用 `json_format` 缩进和压缩 JSON。适合对比两份对象定义 |
+| CSV 转换 | 社区 [dsh-json-csv 0.1.0](https://www.npmjs.com/package/dsh-json-csv/v/0.1.0) | `csv_to_json` 解析带表头的台账，`json_to_csv` 把对象数组转为 CSV 文本 |
+| Markdown 表格复制 | 社区 [dsh-markdown-table-to-clipboard 0.1.1](https://www.npmjs.com/package/dsh-markdown-table-to-clipboard/v/0.1.1) | 在助手回答的 Markdown 表格右上角点复制按钮，得到整张表的 Markdown 文本。桌面浏览器先将鼠标移到表格上 |
+| 时间线 | 官方 [@deepseek-ai/dsh-timeline 0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/timeline/README.zh.md) | 输入 `/timeline` 打开任务树。保留 Todo，关闭自动展开和定时生成报告，避免额外后台模型调用 |
+| 会话统计 | 官方 [@deepseek-ai/dsh-experimental-client-ui-stats 0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/client-ui-stats/README.zh.md) | 在会话的「统计」页签查看各轮的上下文大小、首 token 延迟、模型与工具耗时。可用指标取决于模型返回值 |
+
+时间线和统计视图均为实验功能。时间线属于组合包，统计视图单独加载，不启用抓取请求的完整调试器。表格复制需要浏览器允许写入剪贴板。
+
+### 用一份脱敏台账试用
+
+在标准会话中发送以下内容。使用真实模型会占用订阅额度。
+
+```text
+请调用 csv_to_json 解析下面的台账，再用 json_sort 整理键顺序。
+按原始行序输出 Markdown 表格，并列出两条记录的告警编号。
+设备编号,站点,告警编号
+ESS-02,"北京,一站",A-2290
+ESS-03,北京二站,A-2291
+```
+
+应得到两条记录，第一行的「北京,一站」保留为一个字段。可在回答里试用表格复制，再到「统计」查看工具耗时。
+
+这两个数据插件只处理传入的值和文本，不会自行读写工作区。转 CSV 时使用第一条记录的键作为列名，请先统一各行字段。CSV 解析默认按字符串返回，工具展示较长结果时可能截断。大批量数据、长编号、复杂引号或公式请使用工作区脚本处理，导出后校验行数和字段。
+
+## Office 与已有能力
+
+原有 [Web 组合包](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/web-app/README.zh.md)已经提供文件、终端、技能和 MCP 管理入口。本次没有添加外部 MCP 服务或新的模型账号。
+
+输入 `/office` 加载[官方 Office 技能](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/skill/skill-office/README.zh.md)。例如请它把上面的两行台账保存为 `/workspace/告警清单.xlsx`，重新打开并检查行数。Web 使用 `pythonEnvironment: user`，容器内直接调用 `python3`。使用模型读取图片时仍受当前纯文本模型配置限制。
+
+| 组件 | 本次验收的版本与用途 |
+| --- | --- |
+| 随附 Office 组件 | `@deepseek-ai/dsh-skill-office`、`@deepseek-ai/dsh-office-kit`、`@deepseek-ai/dsh-tool-document` 均为 `0.3.0-rc.4`。LibreOffice Kit API `0.2.5`，Linux x64 原生引擎 `0.2.4` |
+| 新增 Python 库 | [python-docx](https://pypi.org/project/python-docx/) `1.2.0`、[openpyxl](https://pypi.org/project/openpyxl/) `3.1.5`、[python-pptx](https://pypi.org/project/python-pptx/) `1.0.2`、[pypdf](https://pypi.org/project/pypdf/) `7.4.2`。共 10 个 Python 包，详见[依赖锁文件](requirements.lock) |
+| 新增中文字体 | Ubuntu `fonts-noto-cjk` 字体包 `1:20230817+repack1-3`，中文模板建议使用 `Noto Sans CJK SC`。样例转换仍报告缺少 Courier 与 Calibri，依赖这些字体的文件请复核排版 |
+
+## 配置与安装位置
+
+以下路径以服务器 `/opt/deepseek-harness/deploy/` 为根目录。GitHub 只保存脱敏配置与校验值。插件包和离线构建材料保存在服务器。
+
+| 文件或目录 | 内容 |
+| --- | --- |
+| `compose.yaml` | `harness.image` 选用 `sqw-dsh:0.3.0-rc.4-r2`。仅重建 Web 容器 |
+| `state/profiles/web/package.json` | [Web 配置快照](web-profile.example.json)列出 3 个精确版本依赖、基础组合包、Web 组合包和追加的 4 个组合包 |
+| `state/profiles/web/cordis.patch.yml` | [本次追加的配置](extra.yml)只调整时间线并插入统计视图。保留已有模型、提供商和界面设置，切勿用片段覆盖整个文件 |
+| `state/profiles/web/node_modules/` | 3 个社区包分别链接至容器的 `/opt/harness/node_modules/<包名>`。链接目标在镜像内，宿主机直接查看时可能显示为失效 |
+| `extensions/20261222-r2/` | Dockerfile、3 份 npm 安装包、解包目录、Python wheels、字体、校验值、测试和回退脚本 |
+| `extensions/20261222-r2/backup-path` | 记录本次变更前的受限备份目录。备份含状态及工作区，请勿上传或分享 |
+
+本次先检查 npm 包清单、可执行代码和加载配置，再按发布包 SHA-512 核对下载结果。三个社区包均无安装脚本，不另装 DSH 核心。Python wheel 从腾讯云镜像下载，按 PyPI 对应文件的 SHA-256 校验。字体包按系统软件源清单校验。[SHA256SUMS](SHA256SUMS)覆盖全部 14 个下载文件。以原 `r1` 镜像为基础离线构建 `r2`，启动时不需要在工作容器中执行联网安装命令。
+
+选型参照[同版官方组合包目录](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/util/official-bundles/src/bundles.ts)和[插件管理说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/boot/plugin-manager/README.zh.md)。插件对整个 Web 配置生效，服务端插件可以使用进程权限。共享实例未启用跨会话历史检索、自动审批、额外的持久终端工具或第三方账号连接器。不要向模型提供密钥和未脱敏的业务资料。
+
+## 运维验证与回退
+
+有 Docker 权限的管理员可在服务器运行以下检查。脚本使用临时样例，无需模型额度。
+
+```bash
+cd /opt/deepseek-harness/deploy
+docker compose ps
+docker compose -f web-edge/compose.yaml ps
+./extensions/20261222-r2/check-extensions
+./access --check
+./check-routing
+```
+
+- **插件与数据**　隔离实例已核对 DSH 工具注册。生产容器已验证 5 个配置条目，JSON 格式化、排序和 CSV 双向转换通过中文、逗号、引号和换行样例。
+- **文档**　生产容器完成 DOCX、XLSX、PPTX 读写，中文 DOCX 转 PDF 后可提取原文，Excel 公式重算结果正确。
+- **访问**　外网匿名访问三个前端模块均返回 `401`，授权后均返回 `200`，WebSocket 握手返回 `101`。7 个模拟模型路由用例通过。未实际发送模型对话或在各浏览器逐一验证剪贴板操作。
+
+完整回退需同时恢复镜像、Web 配置和三个包链接。先在服务器执行以下只读检查，确认部署之后没有会被覆盖的配置修改。
+
+```bash
+cd /opt/deepseek-harness/deploy/extensions/20261222-r2
+./rollback --check
+```
+
+若检查失败，先比对并保留后续修改。检查通过且确认没有运行中任务后，可在该目录执行 `./rollback --apply` 回到 `r1`。该操作会中断 Web 连接并刷新网关登录配置，保留现有会话和工作区。完成后重新检查登录与模型路由。回退脚本已通过前置检查，线上未执行实际回退。

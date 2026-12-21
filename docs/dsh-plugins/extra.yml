@@ -1,0 +1,9 @@
+# dsh-extensions-r2
+- id: timeline-experimental
+  config:
+    reportsEnabled: false
+    allowTodo: true
+    autoOpenSidebar: false
+- insert:
+    - id: client-ui-stats
+      name: '@deepseek-ai/dsh-experimental-client-ui-stats'

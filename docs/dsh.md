@@ -1,8 +1,8 @@
 # 腾讯云 DeepSeek Harness（DSH）部署与访问
 
-[项目首页](../README.md) · [文档中心](README.md) · [接入评估](harness-evaluation.md)
+[项目首页](../README.md) · [文档中心](README.md) · [插件清单与配置](dsh-plugins/README.md) · [接入评估](harness-evaluation.md)
 
-**2026-12-21 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上运行着 DeepSeek Harness `0.3.0-rc.4`。部署目录是 `/opt/deepseek-harness/deploy`，浏览器工作区是 `/workspace`。
+**2026-12-22 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上运行着 DeepSeek Harness `0.3.0-rc.4`。部署目录是 `/opt/deepseek-harness/deploy`，浏览器工作区是 `/workspace`。
 
 DSH 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `demo` 分支不会安装或更新 DSH。
 
@@ -58,13 +58,17 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 2. 在工作区终端运行 `pwd`，应显示 `/workspace`。新建会话，检查默认模型是否为 `DeepSeek-Flash`。如需验证模型响应，可发送一条简短测试消息，会使用订阅额度。
 3. 用完后在建立隧道的终端按 `Ctrl+C`。断开隧道不会停止云端容器。下次访问重新执行第 2 步。
 
+## 已安装的插件
+
+刷新页面后，新建标准会话即可使用 [插件清单中的示例](dsh-plugins/README.md)。本次下载并安装了 JSON 规范化、CSV 转换和 Markdown 表格复制，另启用了随 DSH 提供的时间线和统计视图。使用 `/office` 可加载内置 Office 技能，服务端已配好 Python 文档库和中文字体。
+
 ## 服务版本与部署位置
 
 | 项目 | 腾讯云实例配置 |
 | --- | --- |
 | 主机 | Ubuntu Server 24.04.4 LTS，x86-64 |
 | Compose 项目 | `deepseek-harness`，配置文件为 `/opt/deepseek-harness/deploy/compose.yaml` |
-| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r1` |
+| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r2` |
 | 容器内安装位置 | `/opt/harness/node_modules/@deepseek-ai/dsh`，命令入口为 `/opt/harness/node_modules/.bin/dsh` |
 | 内部网络 | Web 监听 `172.29.83.10:3080`，模型转发服务 `router` 使用 `python:3.11-slim`，监听 `172.29.83.11:8081`。均未向宿主机发布端口 |
 | HTTPS 入口 | `deploy/web-edge/` 下的独立 Compose 项目 `dsh-edge` 将宿主机 TCP `3080` 映射至网关 `8443` |
@@ -75,7 +79,8 @@ DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
 | 宿主机相对路径 | 用途 |
 | --- | --- |
 | `deploy/` | Compose 配置、`access`、转发程序 `gateway.py`、检查脚本和运维手册 `README.md` |
-| `deploy/build/` | 构建镜像用的 Dockerfile、包清单和依赖锁文件 |
+| `deploy/build/` | 构建基础镜像 `r1` 的 Dockerfile、包清单和依赖锁文件 |
+| `deploy/extensions/20261222-r2/` | [插件镜像](dsh-plugins/README.md)的离线构建文件、依赖校验值、验收和回退脚本 |
 | `workspace/` | 挂载到容器 `/workspace`，供 DSH 读写。获授权的 `dsh-work` 组成员可直接编辑 |
 | `shared/` | `dsh-share` 组的文件交换区，未挂入容器。这里的文件不会自动出现在 Web 工作区 |
 | `deploy/state/` | 挂载到容器 `/home/node/.dsh`，持久化会话、凭据和偏好。Web 配置在 `profiles/web/cordis.patch.yml` |
@@ -83,7 +88,7 @@ DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
 
 ## 模型与数据范围
 
-浏览器通过 SSH 隧道连接 DSH，DSH 通过内部 `router` 调用 MiniMax 中国站。默认模型为 `DeepSeek-Flash`，可在会话中点击模型名切换。按默认顺序请求时，若在开始转发回答前遇到限流、超时或服务端临时故障，转发器会依次尝试 `MiniMax-M4` 和 `MiniMax-M3.1-Flash`。三款模型共用订阅额度。
+浏览器经 HTTPS 网关或 SSH 隧道连接 DSH，DSH 通过内部 `router` 调用 MiniMax 中国站。默认模型为 `DeepSeek-Flash`，可在会话中点击模型名切换。按默认顺序请求时，若在开始转发回答前遇到限流、超时或服务端临时故障，转发器会依次尝试 `MiniMax-M4` 和 `MiniMax-M3.1-Flash`。三款模型共用订阅额度。
 
 工作区内的文件可能被其他授权成员修改。消息、选中的文件和工具输出可能发送给模型提供方。请使用脱敏测试数据，勿放入私钥、真实业务资料或生产配置。
 
