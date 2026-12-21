@@ -14,7 +14,8 @@
         "@deepseek-ai/dsh-timeline",
         "dsh-json-tools",
         "dsh-json-csv",
-        "dsh-markdown-table-to-clipboard"
+        "dsh-markdown-table-to-clipboard",
+        "@deepseek-ai/dsh-client-ui-connectors"
       ]
     }
   }

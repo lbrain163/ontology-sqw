@@ -1,0 +1,37 @@
+{
+  "metrics": [
+    {
+      "id": "generation",
+      "name": "发电量",
+      "aliases": [
+        "发电量合计"
+      ],
+      "unit": "kWh",
+      "source": "doris",
+      "templateId": "daily_metric_v1",
+      "approved": true
+    },
+    {
+      "id": "alarms",
+      "name": "告警数",
+      "aliases": [
+        "告警数量"
+      ],
+      "unit": "次",
+      "source": "neo4j",
+      "templateId": "daily_metric_v1",
+      "approved": true
+    },
+    {
+      "id": "closed_orders",
+      "name": "完结工单数",
+      "aliases": [
+        "结单数"
+      ],
+      "unit": "张",
+      "source": "mysql",
+      "templateId": "daily_metric_v1",
+      "approved": true
+    }
+  ]
+}

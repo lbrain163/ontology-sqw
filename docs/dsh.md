@@ -2,9 +2,14 @@
 
 [项目首页](../README.md) · [文档中心](README.md) · [插件清单与配置](dsh-plugins/README.md) · [接入评估](harness-evaluation.md)
 
-**2026-12-22 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上运行着 DeepSeek Harness `0.3.0-rc.4`。部署目录是 `/opt/deepseek-harness/deploy`，浏览器工作区是 `/workspace`。
+**2026-12-22 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上使用 DeepSeek Harness `0.3.0-rc.4`。先按用途选择配置。
 
-DSH 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `demo` 分支不会安装或更新 DSH。
+| 用途 | 配置与主机目录 | 入口和边界 |
+| --- | --- | --- |
+| 浏览器协作、模型对话、处理文档 | `web` · `/opt/deepseek-harness/deploy` | HTTPS 网关或 SSH 隧道，使用共享的 `/workspace`。下文的账号、模型、端口和维护命令均适用于 Web |
+| 本体查询流程与审计 | [`energy-ontology`](dsh-plugins/energy-ontology/README.md) · `/opt/deepseek-harness/energy-ontology` | 服务器上执行 `./energy check`。独立的 Headless 容器按次启动，无网络和 Web 入口。已通过模拟数据验收，尚未连接真实数据源与模型 |
+
+DSH Web 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `demo` 分支不会安装或更新 DSH。
 
 ## 如何打开 Web 工作区
 
@@ -58,11 +63,11 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 2. 在工作区终端运行 `pwd`，应显示 `/workspace`。新建会话，检查默认模型是否为 `DeepSeek-Flash`。如需验证模型响应，可发送一条简短测试消息，会使用订阅额度。
 3. 用完后在建立隧道的终端按 `Ctrl+C`。断开隧道不会停止云端容器。下次访问重新执行第 2 步。
 
-## 已安装的插件
+## Web 已安装的插件
 
-刷新页面后，新建标准会话即可使用 [插件清单中的示例](dsh-plugins/README.md)。本次下载并安装了 JSON 规范化、CSV 转换和 Markdown 表格复制，另启用了随 DSH 提供的时间线和统计视图。使用 `/office` 可加载内置 Office 技能，服务端已配好 Python 文档库和中文字体。
+刷新页面后，新建标准会话即可使用 [插件清单中的示例](dsh-plugins/README.md)。Web 已安装 JSON 规范化、CSV 转换和 Markdown 表格复制，另启用了随 DSH 提供的时间线和统计视图。使用 `/office` 可加载内置 Office 技能，服务端已配好 Python 文档库和中文字体。
 
-## 服务版本与部署位置
+## Web 服务版本与部署位置
 
 | 项目 | 腾讯云实例配置 |
 | --- | --- |
@@ -86,13 +91,13 @@ DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
 | `deploy/state/` | 挂载到容器 `/home/node/.dsh`，持久化会话、凭据和偏好。Web 配置在 `profiles/web/cordis.patch.yml` |
 | `deploy/secrets/`、`backups/` | 管理员保管的密钥和备份，禁止提交到 Git |
 
-## 模型与数据范围
+## Web 模型与数据范围
 
-浏览器经 HTTPS 网关或 SSH 隧道连接 DSH，DSH 通过内部 `router` 调用 MiniMax 中国站。默认模型为 `DeepSeek-Flash`，可在会话中点击模型名切换。按默认顺序请求时，若在开始转发回答前遇到限流、超时或服务端临时故障，转发器会依次尝试 `MiniMax-M4` 和 `MiniMax-M3.1-Flash`。三款模型共用订阅额度。
+浏览器经 HTTPS 网关或 SSH 隧道连接 DSH，DSH 通过内部 `router` 调用 MiniMax 中国站。默认模型为 `DeepSeek-Flash`，可在会话中点击模型名切换。按默认顺序请求时，若在开始转发回答前遇到限流、超时或服务端临时故障，转发器会依次尝试 `MiniMax-M4` 和 `MiniMax-M3.1-Flash`。三款模型共用订阅额度。另在 Web 配置中看到了 `llm-deepseek` 的模型条目，仅核实配置存在，未验证其凭据和可用性。
 
 工作区内的文件可能被其他授权成员修改。消息、选中的文件和工具输出可能发送给模型提供方。请使用脱敏测试数据，勿放入私钥、真实业务资料或生产配置。
 
-## 运维检查与故障排查
+## Web 运维检查与故障排查
 
 以下命令由有 Docker 权限的运维人员在**服务器**上执行。脚本随服务器部署，不在本仓库中。
 

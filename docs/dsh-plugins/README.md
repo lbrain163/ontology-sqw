@@ -2,9 +2,18 @@
 
 [项目首页](../../README.md) · [DSH 登录与部署](../dsh.md) · [文档中心](../README.md)
 
-**2026-12-22 验收**　腾讯云 Web 实例使用 `@deepseek-ai/dsh@0.3.0-rc.4`、Node.js `v24.24.0` 和镜像 `sqw-dsh:0.3.0-rc.4-r2`。本次新增 3 个社区组合包，启用 2 个随附模块，并补齐 Office 运行依赖。原有模型顺序、账号和网络隔离保持不变。
+**2026-12-22 实机复核**　两个配置均使用 DSH `0.3.0-rc.4` 和 Node.js `v24.24.0`，各自保有独立的配置、镜像和数据目录。
 
-## 使用方法
+| 配置 | 已核实的清单 | 验证范围 |
+| --- | --- | --- |
+| `web` | [7 个组合包声明](web-profile.example.json)，含 3 个锁版社区包。统计视图单独插入 | 下文说明 Web 的 5 项增补功能及 Office 依赖。公网入口需要授权 |
+| [`energy-ontology`](energy-ontology/README.md) | [13 个官方组件、1 个受限扩展](energy-ontology/installed.json)。`dsh-defend/detect` 作为检测库使用 | [逐项验收](energy-ontology/verification.txt)覆盖工具权限、预算、会话、Hook、六步流程和 3 个模拟 MCP 数据源。仅服务器端可用 |
+
+## Web 实例
+
+镜像为 `sqw-dsh:0.3.0-rc.4-r2`。最初部署 r2 时安装了下表的 3 个社区包、启用 2 个随附模块，并补齐 Office 依赖。复核时磁盘配置还列有 `@deepseek-ai/dsh-client-ui-connectors@0.3.0-rc.4` 和 `llm-deepseek` 模型配置。已确认相关包存在，未对连接器或新增模型执行外部调用。本体查询部署没有改写这两个条目。
+
+## Web 使用方法
 
 按[登录指南](../dsh.md)打开 Web，刷新页面并在 `/workspace` 新建标准（`standard`）会话。需要调用工具时请选择带工具的预设。纯聊天（`chat`）预设有自己的工具白名单。
 
@@ -46,14 +55,14 @@ ESS-03,北京二站,A-2291
 | 新增 Python 库 | [python-docx](https://pypi.org/project/python-docx/) `1.2.0`、[openpyxl](https://pypi.org/project/openpyxl/) `3.1.5`、[python-pptx](https://pypi.org/project/python-pptx/) `1.0.2`、[pypdf](https://pypi.org/project/pypdf/) `7.4.2`。共 10 个 Python 包，详见[依赖锁文件](requirements.lock) |
 | 新增中文字体 | Ubuntu `fonts-noto-cjk` 字体包 `1:20230817+repack1-3`，中文模板建议使用 `Noto Sans CJK SC`。样例转换仍报告缺少 Courier 与 Calibri，依赖这些字体的文件请复核排版 |
 
-## 配置与安装位置
+## Web 配置与安装位置
 
 以下路径以服务器 `/opt/deepseek-harness/deploy/` 为根目录。GitHub 只保存脱敏配置与校验值。插件包和离线构建材料保存在服务器。
 
 | 文件或目录 | 内容 |
 | --- | --- |
 | `compose.yaml` | `harness.image` 选用 `sqw-dsh:0.3.0-rc.4-r2`。仅重建 Web 容器 |
-| `state/profiles/web/package.json` | [Web 配置快照](web-profile.example.json)列出 3 个精确版本依赖、基础组合包、Web 组合包和追加的 4 个组合包 |
+| `state/profiles/web/package.json` | [Web 配置快照](web-profile.example.json)列出 3 个精确版本依赖、基础组合包、Web 组合包和其余 5 个组合包 |
 | `state/profiles/web/cordis.patch.yml` | [本次追加的配置](extra.yml)只调整时间线并插入统计视图。保留已有模型、提供商和界面设置，切勿用片段覆盖整个文件 |
 | `state/profiles/web/node_modules/` | 3 个社区包分别链接至容器的 `/opt/harness/node_modules/<包名>`。链接目标在镜像内，宿主机直接查看时可能显示为失效 |
 | `extensions/20261222-r2/` | Dockerfile、3 份 npm 安装包、解包目录、Python wheels、字体、校验值、测试和回退脚本 |
@@ -63,7 +72,7 @@ ESS-03,北京二站,A-2291
 
 选型参照[同版官方组合包目录](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/util/official-bundles/src/bundles.ts)和[插件管理说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/boot/plugin-manager/README.zh.md)。插件对整个 Web 配置生效，服务端插件可以使用进程权限。共享实例未启用跨会话历史检索、自动审批、额外的持久终端工具或第三方账号连接器。不要向模型提供密钥和未脱敏的业务资料。
 
-## 运维验证与回退
+## Web 运维验证与回退
 
 有 Docker 权限的管理员可在服务器运行以下检查。脚本使用临时样例，无需模型额度。
 
@@ -87,4 +96,4 @@ cd /opt/deepseek-harness/deploy/extensions/20261222-r2
 ./rollback --check
 ```
 
-若检查失败，先比对并保留后续修改。检查通过且确认没有运行中任务后，可在该目录执行 `./rollback --apply` 回到 `r1`。该操作会中断 Web 连接并刷新网关登录配置，保留现有会话和工作区。完成后重新检查登录与模型路由。回退脚本已通过前置检查，线上未执行实际回退。
+**当前回退检查未通过。** 2026-12-22 复查返回 `compose.yaml: OK`，Web 的 `package.json` 和 `cordis.patch.yml` 均与最初部署时的校验值不同，脚本已停止。需先备份并核对后续变更，制定保留现有配置的恢复方案。不要跳过校验或覆盖基线。本次未执行回退。维护 `energy-ontology` 无需运行此脚本。

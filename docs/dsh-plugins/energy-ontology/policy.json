@@ -1,0 +1,10 @@
+{
+  "profile":"energy-ontology",
+  "limits":{"global":1000000,"session":32768},
+  "knowledge":"/knowledge",
+  "servers":{
+    "neo4j":{"urlEnv":"ENERGY_NEO4J_MCP_URL","tokenEnv":"ENERGY_NEO4J_MCP_TOKEN"},
+    "doris":{"urlEnv":"ENERGY_DORIS_MCP_URL","tokenEnv":"ENERGY_DORIS_MCP_TOKEN"},
+    "mysql":{"urlEnv":"ENERGY_MYSQL_MCP_URL","tokenEnv":"ENERGY_MYSQL_MCP_TOKEN"}
+  }
+}
