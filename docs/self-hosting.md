@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [系统架构](architecture.md) · [访客指南](guide.md)
 
-本文介绍如何在自己的机器上用 Docker Compose 启动一套演示环境。默认入口仅在宿主机可用。已有数据卷的部署请直接阅读[升级与数据保护](#升级与数据保护)。
+体验共享实例请直接查看[在线演示](../README.md#在线演示)。以下步骤使用 Docker Compose 启动独立的演示环境，默认入口仅在宿主机可用。已有数据卷的部署请直接阅读[升级与数据保护](#升级与数据保护)。
 
 ## 首次启动
 
@@ -26,19 +26,23 @@ docker compose -f docker/docker-compose.yml up -d --build
 docker compose -f docker/docker-compose.yml ps -a
 ```
 
-等待 9 个常驻服务显示 `healthy`。`minio-init` 创建存储桶后会退出，预期为 `Exited (0)`。然后从宿主机检查实际响应。
+等待 9 个常驻服务显示 `healthy`。`minio-init` 创建存储桶后会退出，预期为 `Exited (0)`。以下命令从 Compose 读取端口映射，在宿主机检查三个服务的响应。
 
 ```bash
-curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/login
-curl -fsS http://127.0.0.1:8081/api/health | python3 -m json.tool
-curl -fsS http://127.0.0.1:8000/health | python3 -m json.tool
+frontend=$(docker compose -f docker/docker-compose.yml port frontend 80)
+backend=$(docker compose -f docker/docker-compose.yml port backend 8081)
+ai=$(docker compose -f docker/docker-compose.yml port ai-service 8000)
+curl -fsS -o /dev/null -w '%{http_code}\n' "http://$frontend/login"
+curl -fsS "http://$backend/api/health" | python3 -m json.tool
+curl -fsS "http://$ai/health" | python3 -m json.tool
+printf '登录页  http://%s/login\n' "$frontend"
 ```
 
 - 登录页应返回 `200`。
 - 后端应返回 `code = 0`、`data.status = UP`，且 `data.components` 中的 7 项依赖都为 `UP`。如出现 `DEGRADED`，查看组件明细。
 - AI 服务应返回 `status = UP` 和 `pgvector.status = UP`。模型配置标志为 `false` 时仍可浏览本体和图谱。
 
-### 3. 初始化本地账号
+### 3. 初始化自托管账号
 
 确认后端完成数据库迁移后，在交互终端运行一次。
 
@@ -46,13 +50,13 @@ curl -fsS http://127.0.0.1:8000/health | python3 -m json.tool
 python3 docker/init-admin.py
 ```
 
-按提示输入两次专用于此环境的密码，至少 12 个字符，首尾不能有空白。脚本只更新尚未初始化的账号。使用终端提示的账号和刚设置的密码登录[本机演示入口](http://127.0.0.1:8080/login)。如需开放访客体验，可在「系统管理 → 用户管理」为只读访客设置独立密码，并将账号状态由「停用」改为「正常」。
+按提示输入两次专用于此环境的密码，至少 12 个字符，首尾不能有空白。脚本只更新尚未初始化的账号。打开上一步打印的登录页，使用终端提示的账号和刚设置的密码登录。如需开放访客体验，可在「系统管理 → 用户管理」为只读访客设置独立密码，并将账号状态由「停用」改为「正常」。
 
 共享演示站的凭据仅适用于该站点。公开版的示例账号初始值无法直接登录，`example.invalid` 地址也仅作占位。
 
 ## 服务与端口
 
-[Compose 文件](../docker/docker-compose.yml)默认将所有端口绑定到宿主机的 `127.0.0.1`。在远程主机上部署时，通过受控隧道访问前端。以下是仓库默认值，独立部署可覆盖这些端口。
+[Compose 文件](../docker/docker-compose.yml)默认只允许从宿主机访问映射端口。下表列出独立部署的默认值。远程部署时请限制访问范围，仅为前端设置受保护的入口。
 
 | 服务 | 宿主机端口 | 容器端口 | 用途 |
 | --- | --- | --- | --- |
@@ -73,11 +77,11 @@ python3 docker/init-admin.py
 
 ## 配置变更
 
-编辑本机的 `docker/.env`。容器之间按服务名和容器端口通信，调整宿主机端口时无需改动内部地址。
+在部署目录编辑 `docker/.env`。容器之间按服务名和容器端口通信，调整宿主机端口时无需改动内部地址。
 
 | 配置项 | 用法 |
 | --- | --- |
-| `FRONTEND_PORT`、`BACKEND_PORT`、`AI_SERVICE_PORT` | 修改宿主机入口后，同步调整上面的检查地址 |
+| `FRONTEND_PORT`、`BACKEND_PORT`、`AI_SERVICE_PORT` | 修改宿主机端口后，重新应用配置并再次运行第 2 步的端口查询与健康检查命令 |
 | `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL` | 填写兼容 OpenAI 接口的服务地址、密钥和模型名 |
 | `LLM_TEMPERATURE`、`LLM_MAX_TOKENS` | 默认值分别为 `0.3` 和 `2048` |
 | `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL` | 地址和密钥留空时分别复用对话服务对应值。若供应商不同，显式设置两项，避免把密钥发到错误的服务 |

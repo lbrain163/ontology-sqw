@@ -1,6 +1,6 @@
 # 腾讯云演示环境运维
 
-[文档中心](README.md) · [服务器规格与演示入口](../README.md#腾讯云服务器) · [验收清单](verification.md)
+[文档中心](README.md) · [腾讯云服务器](../README.md#腾讯云服务器) · [在线演示](../README.md#在线演示) · [验收清单](verification.md)
 
 本文供已经获得运维授权的发布人使用。`ops/` 工具预置在演示服务器上，随环境单独维护。自行部署请使用[自托管指南](self-hosting.md)，不要把仓库的默认 Compose 配置直接套用到共享实例。
 
@@ -12,13 +12,21 @@
 
 | 服务 | 容器内 TCP 端口 | 访问范围 |
 | --- | --- | --- |
-| `frontend` | 18080 | 仅映射到主机 `127.0.0.1:18080`，浏览器通过授权转发访问 |
+| `visitor` | 8090 | 独立的只读入口，公网使用[首页所列端口](../README.md#在线演示) |
+| `frontend` | 18080 | Nginx 提供静态页面并转发 API，请勿将原始登录接口直接暴露给公网 |
 | `backend`、`ai-service` | 8081、8000 | Compose 网络内的业务与模型接口 |
 | `mysql`、`redis`、`pgvector` | 3306、6379、5432 | 业务数据库、缓存、向量数据库 |
 | `fuseki`、`tika` | 3030、9998 | RDF 图谱和文档解析 |
 | `minio` | 9000、9001 | 对象存储与控制台，仅限内部网络 |
 
-`minio-init` 是一次性任务。9 个常驻服务应为 `healthy`。访客不需要访问后端、模型、数据库或对象存储端口。
+主项目的 9 个常驻容器应为 `healthy`，一次性任务 `minio-init` 正常退出。只读入口在 `deploy/public` 下独立运行，主项目发布时无需重建它。入口重启后访客需重新登录。
+
+在部署目录单独检查入口。切换版本后，还需从服务器以外的网络验证登录和图谱查询。
+
+```bash
+cd /opt/ontology-sqw/deploy
+docker compose -f public/compose.yaml ps
+```
 
 ## 发布一个已审核的版本
 
@@ -52,10 +60,12 @@ read -r -p '输入已审核的完整提交号 ' sha
 
 ### 3. 核对运行版本
 
+先在服务器核对前端文件和三个应用镜像的版本。
+
 ```bash
 cd /opt/ontology-sqw/deploy
 ./ops/check
-curl -fsS http://127.0.0.1:18080/login | grep git-revision
+docker compose exec -T frontend grep git-revision /usr/share/nginx/html/index.html
 for service in frontend backend ai-service
 do
   cid=$(docker compose ps -q "$service")
@@ -64,7 +74,7 @@ do
 done
 ```
 
-四处提交号应与本次发布目标一致。按[验收清单](verification.md)检查只读登录和图谱。页面显示的版本只代表运行中的应用，后续纯文档提交可能使分支领先于应用。
+四处提交号应与本次发布目标一致。再从浏览器打开[在线演示](../README.md#在线演示)的登录页，查看页面源代码中的 `git-revision`，确认访客拿到的版本一致。按[验收清单](verification.md)检查只读登录和图谱。页面显示的版本只代表运行中的应用，后续纯文档提交可能使分支领先于应用。
 
 ## 日常操作
 
@@ -96,7 +106,7 @@ docker compose up -d --no-deps --wait --wait-timeout 180 ai-service backend
 ```
 
 - 仅重启进程不会重新加载容器环境变量。修改已初始化数据库的凭据时需协调数据库和调用方同步更新。
-- 主机端口与容器配额由服务器配置生成工具管理。变更时同时核对反向代理、健康检查、转发说明和验收脚本。
+- 主机端口与容器配额由服务器配置生成工具管理。变更时同时核对反向代理、健康检查、首页入口和验收脚本。
 - 服务日志、完整配置展开结果和容器环境可能包含敏感信息。排障时只分享必要的脱敏片段。
 
 ## 备份与回退

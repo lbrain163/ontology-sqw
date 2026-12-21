@@ -176,8 +176,8 @@ ontology_project/
 ## Migration Plan
 
 - 全新工程，无存量数据迁移
-- 部署：`cd docker && cp .env.example .env && docker compose up -d --build`
-- 验证：`docker compose ps` 全 healthy；访问 `http://localhost:8080`；`curl http://localhost:8080/api/health`
+- 按[自托管指南](../../../docs/self-hosting.md)初始化配置并启动应用。
+- 使用 `docker compose ps -a` 核对常驻服务健康状态与一次性任务退出码，再检查登录页及后端依赖。
 - 回滚/重置：`docker compose down`（保留数据）；`docker compose down -v`（清空数据卷重建）
 
 ## Open Questions

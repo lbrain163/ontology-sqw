@@ -19,22 +19,22 @@ git fetch origin
 git switch --no-track -c feature/energy-report origin/main
 ```
 
-## 本地开发
+## 开发环境
 
 先启动一套独立的开发环境，避免调试请求写入共享数据。以下命令在仓库根目录运行。使用容器构建时无需在宿主机安装三套开发工具。
 
 ### 前端
 
-使用 Node.js 20 或与项目依赖兼容的更高版本。`npm ci` 按锁文件重新安装依赖。
+使用 Node.js 20 或与项目依赖兼容的更高版本。`npm ci` 按锁文件重新安装依赖。启动 Vite 前，请将 `DEV_HOST` 设为开发机的回环地址，避免将开发代理暴露给其他设备。
 
 ```bash
 cd frontend
 npm ci
 npm run build
-npm run dev -- --host 127.0.0.1
+./node_modules/.bin/vite --host "${DEV_HOST:?请先设置 DEV_HOST}"
 ```
 
-打开 [Vite 开发页](http://127.0.0.1:5173)。[开发代理](../frontend/vite.config.ts)把 `/api` 转给本机 `8081`，`/ai` 转给本机 `8000`。如果自托管时改过端口，需同步调整代理目标。画布交互可按[访客指南](guide.md)做回归。
+打开 Vite 在终端中打印的开发页链接。[开发代理](../frontend/vite.config.ts)把 `/api` 转发至后端的 `8081` 端口，把 `/ai` 转发至 AI 服务的 `8000` 端口。如果自托管时改过端口，需同步调整代理目标。画布交互可按[访客指南](guide.md)做回归。
 
 ### Java 后端
 
