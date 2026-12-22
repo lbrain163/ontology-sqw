@@ -333,10 +333,12 @@ class WorkflowRunner:
                 headers 会补充默认的 Content-Type: application/json。
 
         返回：
-            JSON 响应体；非 JSON 响应返回 ``{"text": 响应文本}``。
+            后端统一响应结构 ``{"code": 0, "message": "...", "data": ...}`` 解包后的 data 字段；
+            非统一结构返回原始 JSON 响应体；非 JSON 响应返回 ``{"text": 响应文本}``。
 
         异常：
             httpx.HTTPStatusError: HTTP 状态码 >= 400 时由 raise_for_status 抛出。
+            AIError: 后端返回统一响应且 code 非 0 时抛出，携带后端 message。
         """
         url = settings.backend_url.rstrip("/") + path
         headers = kwargs.pop("headers", {}) or {}
@@ -345,9 +347,22 @@ class WorkflowRunner:
             resp = await client.request(method, url, headers=headers, **kwargs)
             resp.raise_for_status()
             try:
-                return resp.json()
+                body = resp.json()
             except Exception:  # noqa: BLE001
                 return {"text": resp.text}
+        # 兼容后端统一响应结构 {code, message, data}：
+        # 工作流本体节点/工具直接读取 data 内的 objectTypes / nodes / rows，
+        # 若不解包会把业务数据全部当成空结果（例如本体节点始终输出 0 条）。
+        if isinstance(body, dict) and "code" in body:
+            code = body.get("code")
+            if code not in (0, None):
+                raise AIError(
+                    ERR_WORKFLOW_FAILED,
+                    f"后端接口 {path} 返回错误：{body.get('message') or code}",
+                )
+            if "data" in body:
+                return body.get("data")
+        return body
 
     def _ancestor_ids(self, node_id: str) -> List[str]:
         """返回指定节点的全部上游祖先节点 ID（按拓扑序排列，越靠近开始节点越靠前）。
@@ -412,7 +427,8 @@ class WorkflowRunner:
             out: 本体节点输出字典（objectTypes / nodes）。
 
         返回：
-            (文本, 命中条数)，文本最多列出 5 个对象类型与 5 个实例。
+            (文本, 命中条数)，文本最多列出 5 个对象类型与 5 个实例；
+            当节点使用 SPARQL 模式（仅有 rows 三元组）时，最多列出 10 条三元组。
         """
         lines: List[str] = []
         count = 0
@@ -445,6 +461,20 @@ class WorkflowRunner:
         for node in (nodes or [])[:5]:
             if isinstance(node, dict):
                 lines.append(f"实例：{node.get('label') or node.get('nodeUri')}（{node.get('nodeType') or ''}）")
+                count += 1
+        # SPARQL 模式兜底：节点输出只有 rows 三元组（无 objectTypes/nodes），
+        # 按 s/p/o 或任意列值格式化为可读文本，避免本体节点结果被静默丢弃。
+        if not lines:
+            for row in (out.get("rows") if isinstance(out, dict) else None) or []:
+                if len(lines) >= 10:
+                    break
+                if isinstance(row, dict):
+                    if {"s", "p", "o"}.issubset(row.keys()):
+                        lines.append(f"{row.get('s')} {row.get('p')} {row.get('o')}")
+                    else:
+                        lines.append("；".join(f"{k}={v}" for k, v in row.items()))
+                else:
+                    lines.append(str(row))
                 count += 1
         return "\n".join(lines), count
 
@@ -487,6 +517,10 @@ class WorkflowRunner:
             atype = str(anode.get("type") or "").lower()
             label = str(anode.get("label") or aid)
             out = variables.get(aid) if isinstance(variables.get(aid), dict) else {}
+            # 上游节点执行失败时会在输出中附带 warning（如本体查询降级为空结果），
+            # 这里透传到 LLM 请求 warnings，供 Prompt 预览界面提示用户。
+            if out.get("warning"):
+                warnings.append(f"上游节点「{label}」{out.get('warning')}")
             if atype in ("kb", "knowledge", "retrieval"):
                 enabled = context_mode != "manual" and (explicit_sources is None or aid in explicit_sources)
                 hits = out.get("hits") or []
