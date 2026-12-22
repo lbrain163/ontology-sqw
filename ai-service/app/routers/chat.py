@@ -42,7 +42,15 @@ from ..errors import (
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
 )
-from ..llm import complete_chat, embed_texts, embedding_available, llm_available, parse_json_object, stream_chat
+from ..llm import (
+    complete_chat,
+    embed_texts,
+    embedding_available,
+    llm_available,
+    parse_json_object,
+    stream_chat,
+    stream_chat_events,
+)
 from ..agent_runtime import run_agent_stream
 from ..mcp_client import test_mcp_server
 from ..schemas import (
@@ -219,21 +227,31 @@ async def chat(req: ChatRequest):
             )
             return
         full: List[str] = []
+        reasoning_parts: List[str] = []
         try:
-            async for delta in stream_chat(
+            async for ev in stream_chat_events(
                 messages,
                 temperature=req.temperature,
                 max_tokens=req.max_tokens,
                 model=req.model,
             ):
+                if ev.get("type") == "reasoning":
+                    # 思考过程增量：单独以 reasoning 事件推送
+                    reasoning_delta = ev.get("content") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        yield sse_event("reasoning", {"content": reasoning_delta})
+                    continue
+                delta = ev.get("content") or ""
                 full.append(delta)
                 # 每个文本增量作为一个 delta 事件推送
                 yield sse_event("delta", {"content": delta})
-            # 结束事件：汇总完整文本与模型信息
+            # 结束事件：汇总完整文本、思考过程与模型信息
             yield sse_event(
                 "end",
                 {
                     "content": "".join(full),
+                    "reasoning": "".join(reasoning_parts),
                     "model": req.model or settings.llm_model,
                     "trace_id": trace_id,
                 },
@@ -396,19 +414,29 @@ async def rag_ask(req: RagAskRequest):
             messages.append({"role": "user", "content": user_prompt})
 
             full: List[str] = []
-            async for delta in stream_chat(
+            reasoning_parts: List[str] = []
+            async for ev in stream_chat_events(
                 messages,
                 model=req.model,
                 model_config=req.llm_config,
                 model_configs=req.model_configs,
             ):
+                if ev.get("type") == "reasoning":
+                    # 思考过程增量：单独以 reasoning 事件推送
+                    reasoning_delta = ev.get("content") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        yield sse_event("reasoning", {"content": reasoning_delta})
+                    continue
+                delta = ev.get("content") or ""
                 full.append(delta)
                 yield sse_event("delta", {"content": delta})
-            # 结束事件：返回完整回答、引用来源与追踪信息
+            # 结束事件：返回完整回答、思考过程、引用来源与追踪信息
             yield sse_event(
                 "end",
                 {
                     "content": "".join(full),
+                    "reasoning": "".join(reasoning_parts),
                     "citations": citations,
                     "trace_id": trace_id,
                     "model": req.model or settings.llm_model,

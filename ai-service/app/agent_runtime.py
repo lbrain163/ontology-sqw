@@ -40,7 +40,7 @@ from .errors import (
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
 )
-from .llm import llm_available, stream_chat, stream_chat_step
+from .llm import llm_available, stream_chat_events, stream_chat_step
 from .mcp_client import MCPClient, make_tool_function_name
 from .skill_matcher import match_skills_scored
 from .sse import error_event, sse_event
@@ -825,8 +825,9 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
             "kb_top_k": payload.get("kb_top_k") or 5,
         }
 
-        # 累计本轮对话产生的完整文本与工具调用摘要，用于最终 end 事件
+        # 累计本轮对话产生的完整文本、思考过程与工具调用摘要，用于最终 end 事件
         full_text: List[str] = []
+        full_reasoning: List[str] = []
         tool_summary: List[Dict[str, Any]] = []
         # 命中 Skills 的对外公开字段（不包含完整 prompt）
         skills_public = [
@@ -862,6 +863,13 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                         assistant_text.append(delta)
                         full_text.append(delta)
                         yield sse_event("delta", {"content": delta})
+                    elif ev.get("type") == "reasoning":
+                        # 模型思考过程增量：累积并通过 reasoning 事件实时推送给前端
+                        reasoning_delta = ev.get("content") or ""
+                        if reasoning_delta:
+                            emitted = True
+                            full_reasoning.append(reasoning_delta)
+                            yield sse_event("reasoning", {"content": reasoning_delta})
                     elif ev.get("type") == "tool_calls":
                         # 流结束后模型给出的工具调用列表
                         tool_calls = ev.get("tool_calls") or []
@@ -871,13 +879,22 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                     logger.warning("tool calling unsupported or failed, fallback plain chat: %s", exc)
                     # 清空工具 schema，后续轮次不再传 tools 参数
                     tools_schema = []
-                    async for delta in stream_chat(
+                    async for plain_ev in stream_chat_events(
                         messages,
                         model=model,
                         model_config=model_config,
                         model_configs=model_configs,
                     ):
+                        if plain_ev.get("type") == "reasoning":
+                            # 降级普通对话时同样透传思考过程
+                            reasoning_delta = plain_ev.get("content") or ""
+                            if reasoning_delta:
+                                emitted = True
+                                full_reasoning.append(reasoning_delta)
+                                yield sse_event("reasoning", {"content": reasoning_delta})
+                            continue
                         emitted = True
+                        delta = plain_ev.get("content") or ""
                         assistant_text.append(delta)
                         full_text.append(delta)
                         yield sse_event("delta", {"content": delta})
@@ -1003,6 +1020,7 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
             "end",
             {
                 "content": "".join(full_text),
+                "reasoning": "".join(full_reasoning),
                 "toolCalls": tool_summary,
                 "skills": skills_public,
                 "trace_id": trace_id,

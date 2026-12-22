@@ -924,6 +924,96 @@ public class WorkflowService {
      * @param out  SSE 输出流（可为 ByteArrayOutputStream 以丢弃输出）
      * @return 新建运行实例的 runId
      */
+    /**
+     * 预览指定 LLM 节点最终发给模型的内容（不调用大模型、不写运行记录）。
+     * <p>
+     * 处理逻辑：
+     * <ol>
+     *   <li>读取内联图定义（body.definition / body.graph）或按 defId 加载最新版本/草稿图；</li>
+     *   <li>校验图定义与 nodeId；</li>
+     *   <li>补齐 inputs 中的 model_config / model_configs / embedding_config 与 tenantId；</li>
+     *   <li>调用 ai-service {@code /api/ai/workflow/preview}，返回 system/user/messages、
+     *       上下文来源、模型解析信息与 warnings。</li>
+     * </ol>
+     * 只读操作，无数据库副作用。
+     *
+     * @param body 预览请求体：definition/graph 或 defId、nodeId、inputs（可含 question/model/skills）
+     * @return 包含 system、user、messages、model、modelSource、contextSources、contextCounts 等字段的预览结果
+     */
+    public Map<String, Object> previewPrompt(Map<String, Object> body) {
+        // 1. 解析工作流定义：优先内联图，其次按 defId 读取最新版本或草稿
+        Map<String, Object> definition = JsonUtil.asMap(body.get("definition"));
+        if (definition == null || definition.isEmpty()) {
+            definition = JsonUtil.asMap(body.get("graph"));
+        }
+        long defId = JsonUtil.lng(body, "defId", 0L);
+        if ((definition == null || definition.isEmpty()) && defId > 0) {
+            List<Map<String, Object>> verRows = jdbc.queryForList(
+                    "SELECT id, graph_json FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", defId);
+            if (!verRows.isEmpty()) {
+                definition = JsonUtil.parseMap(String.valueOf(verRows.get(0).get("graph_json")));
+            } else {
+                String graphJson = jdbc.queryForObject("SELECT graph_json FROM wf_def WHERE id = ?", String.class, defId);
+                definition = JsonUtil.parseMap(graphJson == null ? "" : graphJson);
+            }
+        }
+        if (definition == null || definition.isEmpty()) {
+            throw new BusinessException(43000, "缺少工作流定义或 defId");
+        }
+        String nodeId = JsonUtil.str(body, "nodeId");
+        if (nodeId.isEmpty()) {
+            throw new BusinessException(43001, "缺少要预览的节点 ID");
+        }
+        // 2. 图定义校验
+        Map<String, Object> validation = validateGraph(definition);
+        if (!Boolean.TRUE.equals(validation.get("valid"))) {
+            @SuppressWarnings("unchecked")
+            List<String> errors = (List<String>) validation.get("errors");
+            throw new BusinessException(43001, "图定义校验失败：" + String.join("；", errors));
+        }
+        // 3. 补齐输入上下文与模型/向量配置
+        Map<String, Object> inputs = JsonUtil.asMap(body.get("inputs"));
+        if (inputs == null) {
+            inputs = new LinkedHashMap<>();
+        }
+        if (JsonUtil.str(inputs, "question").isEmpty()) {
+            inputs.put("question", "请分析当前告警并给出处置建议");
+        }
+        if (!inputs.containsKey("model_config")) {
+            inputs.put("model_config", modelConfigService.resolveForAgent(JsonUtil.str(inputs, "model")));
+        }
+        if (!inputs.containsKey("model_configs")) {
+            inputs.put("model_configs", modelConfigService.usableConfigs());
+        }
+        if (!inputs.containsKey("embedding_config")) {
+            inputs.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
+        }
+        if (!inputs.containsKey("tenantId")) {
+            inputs.put("tenantId", ContextUtil.tenantId());
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("definition", definition);
+        payload.put("node_id", nodeId);
+        payload.put("inputs", inputs);
+        payload.put("trace_id", ContextUtil.traceId());
+        try {
+            JsonNode node = aiClient.postJsonRaw("/api/ai/workflow/preview", payload);
+            if (node.path("code").asInt(0) != 0) {
+                throw new BusinessException(43001, node.path("message").asText("Prompt 预览失败"));
+            }
+            Map<String, Object> result = JsonUtil.parseMap(node.toString());
+            if (result == null) {
+                result = new LinkedHashMap<>();
+            }
+            result.remove("code");
+            return result;
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(43001, "Prompt 预览失败：" + e.getMessage());
+        }
+    }
+
     public long runStream(Map<String, Object> body, OutputStream out) {
         long defId = JsonUtil.lng(body, "defId", 0);
         Map<String, Object> definition = JsonUtil.asMap(body.get("definition"));

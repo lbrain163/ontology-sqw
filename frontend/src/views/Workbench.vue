@@ -121,7 +121,7 @@
               <!-- 试运行实时日志区：接收 SSE 推送的 start / delta / tool / end / error 事件并追加展示 -->
               <div class="run-log" ref="runLogEl" style="max-height: 200px">
                 <div v-if="!runLogs.length" class="muted">运行日志将在此实时输出（SSE：start / delta / tool / end / error）</div>
-                <div v-for="(l, i) in runLogs" :key="i" :class="l.type === 'err' ? 'log-err' : l.type === 'delta' ? 'log-delta' : l.type === 'warn' ? 'log-warn' : ''">{{ l.text }}</div>
+                <div v-for="(l, i) in runLogs" :key="i" :class="l.type === 'err' ? 'log-err' : l.type === 'delta' ? 'log-delta' : l.type === 'reasoning' ? 'log-reasoning' : l.type === 'warn' ? 'log-warn' : ''">{{ l.text }}</div>
               </div>
             </div>
 
@@ -169,8 +169,43 @@
                     <textarea v-model="selectedNode.data.config.userPrompt" class="txt" rows="4" placeholder="用户输入模板"></textarea>
                   </div>
                   <div class="field mb12">
-                    <label>模型（留空使用默认模型）</label>
-                    <input v-model="selectedNode.data.config.model" class="txt" placeholder="如 deepseek-chat" />
+                    <label>上下文装配（来自画布上游连线）</label>
+                    <div style="border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px">
+                      <template v-if="llmContextSources(selectedNode).length">
+                        <label
+                          v-for="src in llmContextSources(selectedNode)"
+                          :key="src.id"
+                          style="display: flex; align-items: flex-start; gap: 6px; font-size: 12px; cursor: pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            :checked="isContextSourceEnabled(selectedNode, src.id)"
+                            @change="toggleContextSource(selectedNode, src.id, $event)"
+                            style="margin-top: 2px"
+                          />
+                          <span>
+                            <span style="font-weight: 500; color: var(--text)">{{ src.label }}（{{ src.id }}）</span>
+                            <span class="muted"> · {{ src.kindLabel }}</span>
+                            <div class="fs12 muted">{{ src.summary }}</div>
+                          </span>
+                        </label>
+                      </template>
+                      <div v-else class="fs12 muted">未检测到上游本体匹配 / 知识检索 / Skill 节点，请先在画布上连线</div>
+                    </div>
+                  </div>
+                  <div class="field mb12">
+                    <label>模型（留空使用智能体绑定 / 全局默认）</label>
+                    <select v-model="selectedNode.data.config.model" class="txt">
+                      <option value="">默认（智能体绑定 / 全局配置）</option>
+                      <option
+                        v-if="selectedNode.data.config.model && !models.some((m) => m.name === selectedNode.data.config.model)"
+                        :value="selectedNode.data.config.model"
+                      >
+                        {{ selectedNode.data.config.model }}（自定义）
+                      </option>
+                      <option v-for="m in models" :key="m.id" :value="m.name">{{ m.name }}（{{ m.provider || '模型' }}）</option>
+                    </select>
+                    <div class="fs12 muted" style="margin-top: 4px">实际解析到的模型与配置来源可在下方「预览最终 Prompt」中查看</div>
                   </div>
                   <div class="row mb12">
                     <div class="field grow">
@@ -181,6 +216,10 @@
                       <label>Max Tokens</label>
                       <input v-model="selectedNode.data.config.maxTokens" class="txt" placeholder="1024" />
                     </div>
+                  </div>
+                  <div class="row mb12" style="gap: 8px; align-items: center">
+                    <button class="btn btn-sm btn-primary" @click="openPromptPreview">预览最终 Prompt</button>
+                    <span class="fs12 muted">查看模型最终收到的 System / User 消息与模型解析信息</span>
                   </div>
                   <div class="field mb12">
                     <label>说明</label>
@@ -204,8 +243,22 @@
                     </div>
                   </div>
                   <div class="field mb12">
-                    <label>空间 ID（可选，逗号分隔）</label>
-                    <input v-model="selectedNode.data.config.spaceIdsText" class="txt" placeholder="留空检索全部空间" />
+                    <label>指定知识库（可多选，不选默认使用智能体绑定的知识库/全部）</label>
+                    <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px">
+                      <label
+                        v-for="s in kbSpaces"
+                        :key="s.id"
+                        :title="s.desc || s.description || ''"
+                        style="display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 0; cursor: pointer"
+                      >
+                        <input type="checkbox" :value="s.id" v-model="selectedNode.data.config.spaceIds" />
+                        {{ s.name }} <span class="muted">(ID {{ s.id }})</span>
+                      </label>
+                      <div v-if="!kbSpaces.length" class="fs12 muted">暂无知识库</div>
+                    </div>
+                    <div v-if="selectedNode.data.config.spaceIds?.length" class="fs12 muted" style="margin-top: 4px">
+                      已选 {{ selectedNode.data.config.spaceIds.length }} 个知识库
+                    </div>
                   </div>
                   <div class="field mb12">
                     <label>说明</label>
@@ -215,9 +268,43 @@
 
                 <template v-else-if="selectedNode.data.kind === 'ontology'">
                   <div class="field mb12">
-                    <label>SPARQL 查询（只读）</label>
-                    <textarea v-model="selectedNode.data.config.sparql" class="txt mono" rows="6" placeholder="SELECT ?s ?p ?o WHERE { ... }"></textarea>
+                    <label>匹配方式</label>
+                    <select v-model="selectedNode.data.config.mode" class="txt">
+                      <option value="match">按本体匹配（选择本体对象类型 + 关键词）</option>
+                      <option value="sparql">自定义 SPARQL（只读）</option>
+                    </select>
                   </div>
+                  <template v-if="selectedNode.data.config.mode !== 'sparql'">
+                    <div class="field mb12">
+                      <label>本体对象类型（不选表示匹配全部对象类型）</label>
+                      <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px">
+                        <label
+                          v-for="o in ontologyObjects"
+                          :key="o.code"
+                          style="display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 0; cursor: pointer"
+                        >
+                          <input type="checkbox" :value="o.code" v-model="selectedNode.data.config.objectTypes" />
+                          {{ o.name || o.code }} <span class="muted">({{ o.code }})</span>
+                        </label>
+                        <div v-if="!ontologyObjects.length" class="fs12 muted">暂无本体对象类型</div>
+                      </div>
+                    </div>
+                    <div class="field mb12">
+                      <label>匹配关键词模板（用于匹配图谱实例节点）</label>
+                      <input v-model="selectedNode.data.config.keyword" class="txt" placeholder="{{question}}" />
+                      <div class="fs12 muted" v-pre>支持模板变量，如 {{question}}、{{a1.question}}；留空默认取 {{question}}</div>
+                    </div>
+                    <div class="field mb12">
+                      <label>返回条数（1~50）</label>
+                      <input v-model.number="selectedNode.data.config.limit" class="txt" type="number" min="1" max="50" />
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div class="field mb12">
+                      <label>SPARQL 查询（只读）</label>
+                      <textarea v-model="selectedNode.data.config.sparql" class="txt mono" rows="6" placeholder="SELECT ?s ?p ?o WHERE { ... }"></textarea>
+                    </div>
+                  </template>
                   <div class="field mb12">
                     <label>说明</label>
                     <input v-model="selectedNode.data.config.description" class="txt" />
@@ -993,6 +1080,63 @@
       </template>
     </Modal>
 
+    <!-- Prompt 预览弹窗：展示 LLM 节点最终发给模型的 System / User 消息与模型解析信息 -->
+    <Modal v-model="promptPreviewModal" title="模型最终收到（Prompt 预览）" width="wide">
+      <div class="row mb12" style="gap: 8px; align-items: flex-end">
+        <div class="field grow">
+          <label>预览问题</label>
+          <input v-model="promptPreviewQuestion" class="txt" placeholder="输入用于预览的问题" @keyup.enter="runPromptPreview" />
+        </div>
+        <button class="btn btn-primary" :disabled="promptPreviewLoading" @click="runPromptPreview">
+          {{ promptPreviewLoading ? '生成中…' : '重新生成预览' }}
+        </button>
+      </div>
+      <div v-if="promptPreviewResult">
+        <div class="row mb12" style="gap: 8px; flex-wrap: wrap">
+          <button class="btn btn-sm" :class="promptPreviewTab === 'user' ? 'btn-primary' : ''" @click="promptPreviewTab = 'user'">User 消息</button>
+          <button class="btn btn-sm" :class="promptPreviewTab === 'system' ? 'btn-primary' : ''" @click="promptPreviewTab = 'system'">System 消息</button>
+          <button class="btn btn-sm" :class="promptPreviewTab === 'model' ? 'btn-primary' : ''" @click="promptPreviewTab = 'model'">模型信息</button>
+        </div>
+        <div v-if="promptPreviewTab === 'user'" class="prompt-preview-box">{{ promptPreviewResult.user }}</div>
+        <div v-else-if="promptPreviewTab === 'system'" class="prompt-preview-box">{{ promptPreviewResult.system }}</div>
+        <div v-else class="table-wrap">
+          <table>
+            <tbody>
+              <tr><th style="width: 140px">实际模型</th><td class="mono">{{ promptPreviewResult.model }}</td></tr>
+              <tr>
+                <th>模型来源</th>
+                <td>{{ promptPreviewModelSource(promptPreviewResult.modelSource) }}</td>
+              </tr>
+              <tr><th>模型配置</th><td>{{ promptPreviewResult.modelConfigResolved ? '已解析并透传' : '未解析到对应模型配置（将回退环境变量/默认）' }}</td></tr>
+              <tr><th>Temperature / Max Tokens</th><td class="mono">{{ promptPreviewResult.temperature ?? '默认' }} / {{ promptPreviewResult.maxTokens ?? '默认' }}</td></tr>
+              <tr>
+                <th>上下文来源</th>
+                <td class="fs12">
+                  <template v-if="promptPreviewResult.contextSources?.length">
+                    <span v-for="s in promptPreviewResult.contextSources" :key="s.nodeId + s.nodeType" class="tag" style="margin-right: 4px">
+                      {{ s.label }}（{{ s.nodeType }} · {{ s.enabled ? '注入 ' + s.count : '未启用' }}）
+                    </span>
+                  </template>
+                  <span v-else>无</span>
+                </td>
+              </tr>
+              <tr>
+                <th>注入规模</th>
+                <td>本体 {{ promptPreviewResult.contextCounts?.ontology ?? 0 }} 条 · 知识片段 {{ promptPreviewResult.contextCounts?.kb ?? 0 }} 条 · Skill {{ promptPreviewResult.contextCounts?.skill ?? 0 }} 个</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="promptPreviewResult.warnings?.length" class="fs12" style="color: var(--warning, #d48806); margin-top: 8px">
+          提示：{{ promptPreviewResult.warnings.join('；') }}
+        </div>
+      </div>
+      <div v-else-if="!promptPreviewLoading" class="empty" style="padding: 16px">点击「重新生成预览」查看模型最终输入</div>
+      <template #footer>
+        <button class="btn" @click="promptPreviewModal = false">关闭</button>
+      </template>
+    </Modal>
+
     <!-- 模型弹窗：接入/编辑模型配置（名称、角色、提供方、Endpoint、API Key、参数） -->
     <Modal v-model="modelModal" :title="modelForm.id ? '编辑模型配置' : '接入模型'" width="wide">
       <div class="form-grid">
@@ -1187,9 +1331,18 @@ function defaultNodeConfig(kind: string): any {
     case 'llm':
       return { systemPrompt: '你是能源运营领域的智能助手。', userPrompt: '请处理以下输入：{{input}}', model: '', temperature: '', maxTokens: '', description: '调用大模型生成内容' }
     case 'kb':
-      return { query: '{{question}}', topK: 5, threshold: 0, spaceIdsText: '', description: '召回知识库片段' }
+      // 指定知识库：spaceIds 存储选中的知识空间 ID 数组，空数组表示使用智能体绑定/全部知识库
+      return { query: '{{question}}', topK: 5, threshold: 0, spaceIds: [], description: '召回知识库片段' }
     case 'ontology':
-      return { sparql: 'SELECT ?s ?p ?o WHERE { GRAPH <urn:ontology:schema> { ?s ?p ?o } } LIMIT 20', description: '查询本体图谱' }
+      // 默认使用「按本体匹配」模式：选择本体对象类型 + 关键词模板；sparql 字段保留用于自定义 SPARQL 模式
+      return {
+        mode: 'match',
+        objectTypes: [],
+        keyword: '{{question}}',
+        limit: 20,
+        sparql: 'SELECT ?s ?p ?o WHERE { GRAPH <urn:ontology:schema> { ?s ?p ?o } } LIMIT 20',
+        description: '匹配本体对象类型与图谱实例',
+      }
     case 'skill':
       return { prompt: '', description: '按触发条件匹配智能体绑定的 Skills 并注入提示词' }
     case 'agent_auto':
@@ -1218,8 +1371,30 @@ function normalizeNode(raw: any, idx: number) {
   if (kind === 'condition' && !Array.isArray(config.branches)) {
     config.branches = [{ condition: '', target: '' }]
   }
+  // 知识检索节点兼容旧工作流：旧配置用 spaceIdsText 存逗号分隔 ID，这里统一转换为 spaceIds 数字数组
+  if (kind === 'kb') {
+    if ((!Array.isArray(config.spaceIds) || !config.spaceIds.length) && typeof raw?.config?.spaceIdsText === 'string' && raw.config.spaceIdsText.trim()) {
+      config.spaceIds = raw.config.spaceIdsText
+        .split(/[,，]/)
+        .map((s: string) => Number(s.trim()))
+        .filter((n: number) => !Number.isNaN(n) && n > 0)
+    }
+    if (typeof config.spaceIds === 'string') {
+      config.spaceIds = config.spaceIds
+        .split(/[,，]/)
+        .map((s: string) => Number(s.trim()))
+        .filter((n: number) => !Number.isNaN(n) && n > 0)
+    }
+    if (!Array.isArray(config.spaceIds)) config.spaceIds = []
+  }
   if (kind === 'http' && config.headers && typeof config.headers !== 'string' && !config.headersText) {
     config.headersText = JSON.stringify(config.headers, null, 2)
+  }
+  // 本体节点兼容旧工作流：旧配置只有 sparql、没有 mode/objectTypes/keyword，推断为 sparql 模式避免行为变化；
+  // 配置了 objectTypes 或 keyword 的按本体匹配模式处理
+  if (kind === 'ontology' && raw?.config && raw.config.mode === undefined) {
+    const hasMatchConfig = (Array.isArray(raw.config.objectTypes) && raw.config.objectTypes.length > 0) || !!raw.config.keyword
+    config.mode = hasMatchConfig ? 'match' : 'sparql'
   }
   return {
     id: String(raw?.id || `n_${idx}_${Date.now()}`),
@@ -1263,13 +1438,33 @@ function cleanConfig(kind: string, cfg: any) {
   if (kind === 'kb') {
     copy.topK = Number(copy.topK) || 5
     copy.threshold = Number(copy.threshold) || 0
-    if (typeof cfg.spaceIdsText === 'string' && cfg.spaceIdsText.trim()) {
+    // 兼容旧字段 spaceIdsText；最终统一保存为数字数组 spaceIds
+    if ((!Array.isArray(cfg.spaceIds) || !cfg.spaceIds.length) && typeof cfg.spaceIdsText === 'string' && cfg.spaceIdsText.trim()) {
       copy.spaceIds = cfg.spaceIdsText.split(/[,，]/).map((s: string) => Number(s.trim())).filter((n: number) => !Number.isNaN(n) && n > 0)
     }
+    if (!Array.isArray(copy.spaceIds)) copy.spaceIds = []
+    copy.spaceIds = copy.spaceIds
+      .map((n: any) => Number(n))
+      .filter((n: number) => !Number.isNaN(n) && n > 0)
   }
   if (kind === 'llm') {
+    // 模型名去除首尾空白；空字符串表示使用智能体绑定 / 全局默认模型
+    if (copy.model !== undefined && copy.model !== null) copy.model = String(copy.model).trim()
     if (copy.temperature !== '' && copy.temperature !== undefined) copy.temperature = Number(copy.temperature)
     if (copy.maxTokens !== '' && copy.maxTokens !== undefined) copy.maxTokens = Number(copy.maxTokens)
+    // 上下文来源：仅保存显式数组（空数组表示全部关闭）；未配置时删除字段以走默认“自动注入全部上游”
+    if (Array.isArray(copy.contextSources)) copy.contextSources = copy.contextSources.map((s: any) => String(s))
+    else delete copy.contextSources
+  }
+  // 本体节点：规范化匹配模式、对象类型列表与返回条数（1~50）
+  if (kind === 'ontology') {
+    copy.mode = copy.mode === 'sparql' ? 'sparql' : 'match'
+    if (typeof copy.objectTypes === 'string') {
+      copy.objectTypes = copy.objectTypes.split(/[,，\s]+/).map((s: string) => s.trim()).filter(Boolean)
+    }
+    if (!Array.isArray(copy.objectTypes)) copy.objectTypes = []
+    copy.limit = Math.min(Math.max(Number(copy.limit) || 20, 1), 50)
+    if (copy.keyword === undefined || copy.keyword === null) copy.keyword = '{{question}}'
   }
   return copy
 }
@@ -1751,6 +1946,129 @@ function loadVersionGraph(v: any) {
 const validateModal = ref(false)
 const validateResult = ref<any>(null)
 
+// ==================== LLM 节点上下文装配与 Prompt 预览 ====================
+// 收集指定 LLM 节点上游（祖先节点）中的知识检索 / 本体匹配 / Skill 节点，供配置面板展示
+function llmContextSources(node: any) {
+  if (!node) return []
+  // 1. 构建入边映射并反向 BFS 找出全部祖先节点
+  const incoming: Record<string, string[]> = {}
+  edges.value.forEach((e: any) => {
+    const src = String(e.source || '')
+    const tgt = String(e.target || '')
+    if (src && tgt) (incoming[tgt] ||= []).push(src)
+  })
+  const visited = new Set<string>()
+  const stack = [String(node.id)]
+  while (stack.length) {
+    const cur = stack.pop() as string
+    for (const p of incoming[cur] || []) {
+      if (!visited.has(p)) {
+        visited.add(p)
+        stack.push(p)
+      }
+    }
+  }
+  const order = nodes.value.map((n: any) => n.id)
+  const ids = Array.from(visited).sort((a, b) => order.indexOf(a) - order.indexOf(b))
+  // 2. 过滤出可注入上下文的三类节点，并生成配置摘要
+  const result: any[] = []
+  for (const id of ids) {
+    const n = nodes.value.find((x: any) => x.id === id)
+    const kind = String(n?.data?.kind || '')
+    if (!['kb', 'ontology', 'skill'].includes(kind)) continue
+    const cfg = n?.data?.config || {}
+    let kindLabel = kind === 'kb' ? '知识检索' : kind === 'ontology' ? '本体匹配' : 'Skill 注入'
+    let summary = ''
+    if (kind === 'kb') {
+      const spaceIds: number[] = Array.isArray(cfg.spaceIds) ? cfg.spaceIds : []
+      const names = spaceIds.map((sid) => kbSpaces.value.find((s: any) => Number(s.id) === Number(sid))?.name || `ID ${sid}`)
+      summary = `知识库：${names.length ? names.join('、') : '智能体绑定 / 全部'} · TopK ${cfg.topK ?? 5} · 阈值 ${cfg.threshold ?? 0}`
+    } else if (kind === 'ontology') {
+      if (cfg.mode === 'sparql') {
+        summary = '自定义 SPARQL 查询结果将自动转为上下文'
+      } else {
+        const codes: string[] = Array.isArray(cfg.objectTypes) ? cfg.objectTypes : []
+        const names = codes.map((c) => ontologyObjects.value.find((o: any) => o.code === c)?.name || c)
+        summary = `对象类型：${names.length ? names.join('、') : '全部对象类型'} · 关键词模板 ${cfg.keyword || '{{question}}'}`
+      }
+    } else {
+      summary = '命中 Skill 的提示词将追加到 System Prompt'
+    }
+    result.push({ id, kind, kindLabel, label: n?.data?.label || kindLabel, summary })
+  }
+  return result
+}
+
+// 判断某个上游上下文节点是否启用注入：未配置 contextSources 时默认全部启用
+function isContextSourceEnabled(node: any, sourceId: string) {
+  const cfg = node?.data?.config || {}
+  if (Array.isArray(cfg.contextSources)) return cfg.contextSources.includes(sourceId)
+  return true
+}
+
+// 勾选/取消上游上下文节点：首次操作时把“默认全部启用”固化为显式 ID 数组
+function toggleContextSource(node: any, sourceId: string, ev: any) {
+  if (!node) return
+  const cfg = node.data.config
+  const allIds = llmContextSources(node).map((s) => s.id)
+  const current = Array.isArray(cfg.contextSources) ? [...cfg.contextSources] : [...allIds]
+  const checked = !!ev?.target?.checked
+  const next = checked ? Array.from(new Set([...current, sourceId])) : current.filter((x) => x !== sourceId)
+  // 按画布上游顺序保存，避免数组顺序抖动
+  cfg.contextSources = allIds.filter((id) => next.includes(id))
+}
+
+// Prompt 预览弹窗状态
+const promptPreviewModal = ref(false)
+const promptPreviewLoading = ref(false)
+const promptPreviewQuestion = ref('储能柜 PCS 变流器过温，请判断等级并派单。')
+const promptPreviewTab = ref<'user' | 'system' | 'model'>('user')
+const promptPreviewResult = ref<any>(null)
+
+// 打开 Prompt 预览弹窗：优先取试运行输入中的 question，随后立即请求预览接口
+function openPromptPreview() {
+  if (!selectedNode.value) return
+  promptPreviewTab.value = 'user'
+  promptPreviewResult.value = null
+  try {
+    const parsed = runInputsText.value.trim() ? JSON.parse(runInputsText.value) : null
+    if (parsed?.question) promptPreviewQuestion.value = String(parsed.question)
+  } catch {
+    // 试运行输入不是合法 JSON 时忽略，沿用默认示例问题
+  }
+  promptPreviewModal.value = true
+  runPromptPreview()
+}
+
+// 调用后端预览接口：按当前画布定义执行上游只读节点并返回模型最终输入
+async function runPromptPreview() {
+  if (!selectedNode.value) return
+  promptPreviewLoading.value = true
+  try {
+    const enabledSkills = skills.value.filter((s: any) => s.on)
+    const res = await http.post('/api/workflow/preview', {
+      definition: buildGraph(),
+      nodeId: selectedNode.value.id,
+      inputs: {
+        question: promptPreviewQuestion.value || '请分析当前告警并给出处置建议',
+        skills: enabledSkills,
+      },
+    })
+    promptPreviewResult.value = res
+  } catch (e: any) {
+    ElMessage.error(e?.message || 'Prompt 预览失败')
+  } finally {
+    promptPreviewLoading.value = false
+  }
+}
+
+// 模型来源枚举转中文说明
+function promptPreviewModelSource(source: string) {
+  if (source === 'node') return '节点单独指定'
+  if (source === 'agent') return '智能体 / 请求指定'
+  return '全局默认'
+}
+
 // ==================== 试运行 ====================
 // 试运行弹窗状态、输入 JSON 文本、流式运行标记、实时日志列表与日志容器引用
 const runModal = ref(false)
@@ -1857,6 +2175,15 @@ async function consumeStream(url: string, body: any, target: 'run' | 'resume', s
           const last = arr[arr.length - 1]
           if (last && last.type === 'delta') last.text += content
           else arr.push({ text: content, type: 'delta' })
+          if (target === 'run') scrollRunLog()
+        } else if (event === 'reasoning') {
+          // 模型思考过程增量：单独累积为 reasoning 日志，与正文区分展示
+          const content = data?.content || ''
+          if (!content) return
+          const arr = logsRef(target).value
+          const last = arr[arr.length - 1]
+          if (last && last.type === 'reasoning') last.text += content
+          else arr.push({ text: '思考过程：' + content, type: 'reasoning' })
           if (target === 'run') scrollRunLog()
         } else if (event === 'tool') {
           handleToolEvent(data, target)
@@ -2030,20 +2357,28 @@ const tools = ref<any[]>([])
 const mcps = ref<any[]>([])
 const skills = ref<any[]>([])
 const models = ref<any[]>([])
+// 本体对象类型列表：供“本体匹配”节点勾选要匹配的本体对象（code/name）
+const ontologyObjects = ref<any[]>([])
+// 知识库空间列表：供“知识检索”节点勾选要检索的知识库（id/name）
+const kbSpaces = ref<any[]>([])
 const testingId = ref('')
 
-// 并行加载智能体相关的四类元数据（工具、MCP、Skills、模型），单项失败不影响其他项
+// 并行加载智能体相关元数据（工具、MCP、Skills、模型）、本体对象类型与知识库列表，单项失败不影响其他项
 async function loadAgentMeta() {
-  const [t, m, s, mo] = await Promise.allSettled([
+  const [t, m, s, mo, oo, ks] = await Promise.allSettled([
     http.get('/api/agent/tools'),
     (JSON.parse(localStorage.getItem('ontology_user') || '{}')?.roleCode === 'readonly' ? Promise.resolve([]) : http.get('/api/agent/mcps')),
     http.get('/api/agent/skills'),
     (JSON.parse(localStorage.getItem('ontology_user') || '{}')?.roleCode === 'readonly' ? Promise.resolve([]) : http.get('/api/agent/models')),
+    http.get('/api/ontology/objects'),
+    http.get('/api/kb/spaces'),
   ])
   if (t.status === 'fulfilled') tools.value = t.value || []
   if (m.status === 'fulfilled') mcps.value = m.value || []
   if (s.status === 'fulfilled') skills.value = s.value || []
   if (mo.status === 'fulfilled') models.value = mo.value || []
+  if (oo.status === 'fulfilled') ontologyObjects.value = oo.value || []
+  if (ks.status === 'fulfilled') kbSpaces.value = ks.value || []
 }
 
 // 工具
@@ -2365,7 +2700,23 @@ onMounted(async () => {
 .log-warn {
   color: #ffd08a;
 }
+.log-reasoning {
+  color: #8a8f9c;
+  font-style: italic;
+}
 :deep(.vue-flow__edge-path) {
   stroke: #b9b2d9;
+}
+.prompt-preview-box {
+  white-space: pre-wrap;
+  background: var(--surface-muted, #f7f7fb);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  max-height: 360px;
+  overflow: auto;
+  color: var(--text);
 }
 </style>

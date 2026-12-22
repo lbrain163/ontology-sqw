@@ -1025,6 +1025,7 @@ public class AgentService {
             m.put("sessionId", r.get("session_id"));
             m.put("role", r.get("role"));
             m.put("content", r.get("content") == null ? "" : r.get("content"));
+            m.put("reasoning", r.get("reasoning") == null ? "" : r.get("reasoning"));
             m.put("toolCalls", JsonUtil.parseMapList(String.valueOf(r.get("tool_calls_json") == null ? "" : r.get("tool_calls_json"))));
             m.put("skills", JsonUtil.parseMapList(String.valueOf(r.get("skills_json") == null ? "" : r.get("skills_json"))));
             m.put("model", r.get("model"));
@@ -1085,18 +1086,19 @@ public class AgentService {
      *
      * @param id        消息 ID
      * @param content   最终回答内容
+     * @param reasoning 模型思考过程（可为 null/空串）
      * @param toolCalls 工具调用汇总列表
      * @param skills    技能命中汇总列表
      * @param model     模型名
      * @param traceId   链路追踪 ID
      * @param error     错误信息（正常为空串）
      */
-    private void updateAssistantMessage(long id, String content, List<Map<String, Object>> toolCalls,
+    private void updateAssistantMessage(long id, String content, String reasoning, List<Map<String, Object>> toolCalls,
                                         List<Map<String, Object>> skills, String model, String traceId, String error) {
         String toolsJson = toolCalls == null || toolCalls.isEmpty() ? null : JsonUtil.toJson(toolCalls);
         String skillsJson = skills == null || skills.isEmpty() ? null : JsonUtil.toJson(skills);
-        jdbc.update("UPDATE agent_message SET content=?, tool_calls_json=?, skills_json=?, model=?, trace_id=?, error_msg=? WHERE id=?",
-                content == null ? "" : content, toolsJson, skillsJson, model == null ? "" : model,
+        jdbc.update("UPDATE agent_message SET content=?, reasoning=?, tool_calls_json=?, skills_json=?, model=?, trace_id=?, error_msg=? WHERE id=?",
+                content == null ? "" : content, reasoning == null ? "" : reasoning, toolsJson, skillsJson, model == null ? "" : model,
                 traceId == null ? "" : traceId, truncate(error, 1000), id);
     }
 
@@ -1473,6 +1475,8 @@ public class AgentService {
         payload.put("trace_id", traceId);
 
         StringBuilder assistantContent = new StringBuilder();
+        // 模型思考过程（reasoning 事件累积），用于落库与 end 事件返回
+        StringBuilder assistantReasoning = new StringBuilder();
         List<Map<String, Object>> toolSummary = Collections.synchronizedList(new ArrayList<>());
         Map<String, Integer> toolIndex = new ConcurrentHashMap<>();
         Map<String, Long> toolDbIds = new ConcurrentHashMap<>();
@@ -1505,6 +1509,12 @@ public class AgentService {
                     case "delta": {
                         String c = obj.get("content") == null ? "" : String.valueOf(obj.get("content"));
                         assistantContent.append(c);
+                        return data;
+                    }
+                    // 思考过程事件：累积模型 reasoning 内容，原样透传给前端
+                    case "reasoning": {
+                        String r = obj.get("content") == null ? "" : String.valueOf(obj.get("content"));
+                        assistantReasoning.append(r);
                         return data;
                     }
                     // 技能事件：汇总命中的 Skill 并写入 agent_skill_hit 表
@@ -1546,18 +1556,21 @@ public class AgentService {
                         }
                         List<Map<String, Object>> skills = skillsSummary.isEmpty()
                                 ? JsonUtil.listOfMaps(obj.get("skills")) : new ArrayList<>(skillsSummary);
-                        updateAssistantMessage(aid, content, toolSummary, skills, finalModel, finalTraceId, "");
+                        String reasoning = obj.get("reasoning") == null
+                                ? assistantReasoning.toString() : String.valueOf(obj.get("reasoning"));
+                        updateAssistantMessage(aid, content, reasoning, toolSummary, skills, finalModel, finalTraceId, "");
                         endHandled.set(true);
                         obj.put("sessionId", sid);
                         obj.put("messageId", aid);
                         obj.put("agentId", finalAgentId);
                         obj.put("agentType", finalAgentType);
+                        obj.put("reasoning", reasoning);
                         return JsonUtil.toJson(obj);
                     }
                     // 错误事件：将错误信息回填到 assistant 消息
                     case "error": {
                         String msg = JsonUtil.str(obj, "message", "智能体调用失败");
-                        updateAssistantMessage(aid, assistantContent.toString(), toolSummary,
+                        updateAssistantMessage(aid, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                                 new ArrayList<>(skillsSummary), finalModel, finalTraceId, msg);
                         errorHandled.set(true);
                         obj.put("sessionId", sid);
@@ -1576,7 +1589,7 @@ public class AgentService {
         aiClient.streamSse("/api/ai/agent/chat", payload, out, handler);
         // 兜底：流结束但未收到 end/error 事件时，用已累积内容更新占位 assistant 消息
         if (!endHandled.get() && !errorHandled.get()) {
-            updateAssistantMessage(assistantMsgId, assistantContent.toString(), toolSummary,
+            updateAssistantMessage(assistantMsgId, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                     new ArrayList<>(skillsSummary), model, traceId, "");
         }
         // 刷新会话更新时间并写入对话审计日志
@@ -1684,6 +1697,8 @@ public class AgentService {
         payload.put("trace_id", traceId);
 
         StringBuilder assistantContent = new StringBuilder();
+        // 模型思考过程（reasoning 事件累积），用于落库与 end 事件返回
+        StringBuilder assistantReasoning = new StringBuilder();
         List<Map<String, Object>> toolSummary = Collections.synchronizedList(new ArrayList<>());
         Map<String, Integer> toolIndex = new ConcurrentHashMap<>();
         Map<String, Long> toolDbIds = new ConcurrentHashMap<>();
@@ -1724,6 +1739,12 @@ public class AgentService {
                     case "delta": {
                         String c = obj.get("content") == null ? "" : String.valueOf(obj.get("content"));
                         assistantContent.append(c);
+                        return data;
+                    }
+                    // 思考过程事件：累积模型 reasoning 内容，原样透传给前端
+                    case "reasoning": {
+                        String r = obj.get("content") == null ? "" : String.valueOf(obj.get("content"));
+                        assistantReasoning.append(r);
                         return data;
                     }
                     // 技能事件：汇总命中的 Skill 并写入 agent_skill_hit 表
@@ -1802,7 +1823,7 @@ public class AgentService {
                         if (content.isBlank() && "pending_approval".equals(status)) {
                             content = "编排流程已暂停，等待人工审核。";
                         }
-                        updateAssistantMessage(aid, content, toolSummary,
+                        updateAssistantMessage(aid, content, assistantReasoning.toString(), toolSummary,
                                 new ArrayList<>(skillsSummary), finalModel, finalTraceId, "");
                         long elapsed = System.currentTimeMillis() - startMs;
                         // 按结束状态更新 wf_run：待审核 or 成功
@@ -1821,12 +1842,13 @@ public class AgentService {
                         obj.put("runId", finalRunId);
                         obj.put("runCode", finalRunCode);
                         obj.put("workflowDefId", finalWorkflowDefId);
+                        obj.put("reasoning", assistantReasoning.toString());
                         return JsonUtil.toJson(obj);
                     }
                     // 错误事件：回填错误到消息并将运行置为失败
                     case "error": {
                         String msg = JsonUtil.str(obj, "message", "编排智能体调用失败");
-                        updateAssistantMessage(aid, assistantContent.toString(), toolSummary,
+                        updateAssistantMessage(aid, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                                 new ArrayList<>(skillsSummary), finalModel, finalTraceId, msg);
                         jdbc.update("UPDATE wf_run SET status = '失败', error_msg = ?, elapsed_ms = ?, finished_at = NOW() WHERE id = ?",
                                 truncate(msg, 900), System.currentTimeMillis() - startMs, finalRunId);
@@ -1848,7 +1870,7 @@ public class AgentService {
         // 兜底：流结束但未收到 end/error 事件，按连接中断失败处理
         if (!endHandled.get() && !errorHandled.get()) {
             String msg = "编排未返回结束事件，可能 AI 服务连接中断";
-            updateAssistantMessage(assistantMsgId, assistantContent.toString(), toolSummary,
+            updateAssistantMessage(assistantMsgId, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                     new ArrayList<>(skillsSummary), model, traceId, msg);
             jdbc.update("UPDATE wf_run SET status = '失败', error_msg = ?, elapsed_ms = ?, finished_at = NOW() WHERE id = ?",
                     msg, System.currentTimeMillis() - startMs, runId);

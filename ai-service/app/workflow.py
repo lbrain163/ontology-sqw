@@ -47,7 +47,7 @@ from .errors import (
     ERR_MODEL_CALL_FAILED,
     ERR_WORKFLOW_FAILED,
 )
-from .llm import embed_texts, embedding_available, stream_chat
+from .llm import embed_texts, embedding_available, stream_chat_events
 from .sse import error_event, sse_event
 from .agent_runtime import match_skills, run_agent_stream
 from .mcp_client import MCPClient
@@ -348,6 +348,357 @@ class WorkflowRunner:
             except Exception:  # noqa: BLE001
                 return {"text": resp.text}
 
+    def _ancestor_ids(self, node_id: str) -> List[str]:
+        """返回指定节点的全部上游祖先节点 ID（按拓扑序排列，越靠近开始节点越靠前）。
+
+        用于 LLM 节点自动装配上下文时，只收集当前节点真正依赖的上游节点输出，
+        避免把无关分支的知识库/本体结果串进提示词。
+
+        参数：
+            node_id: 目标节点 ID。
+
+        返回：
+            祖先节点 ID 列表（不含 node_id 自身），按拓扑序排列。
+        """
+        incoming: Dict[str, List[str]] = {}
+        for edge in self.edges:
+            src = str(edge.get("source") or "")
+            tgt = str(edge.get("target") or "")
+            if src in self.node_map and tgt in self.node_map:
+                incoming.setdefault(tgt, []).append(src)
+        # 反向 BFS 收集全部祖先
+        visited = set()
+        stack = [node_id]
+        while stack:
+            cur = stack.pop()
+            for parent in incoming.get(cur, []):
+                if parent not in visited:
+                    visited.add(parent)
+                    stack.append(parent)
+        if not visited:
+            return []
+        # 对祖先子图做 Kahn 拓扑排序，保证输出按上游到下游顺序合并
+        order_index = {str(n.get("id")): i for i, n in enumerate(self.nodes)}
+        indeg = {nid: 0 for nid in visited}
+        children: Dict[str, List[str]] = {nid: [] for nid in visited}
+        for edge in self.edges:
+            src = str(edge.get("source") or "")
+            tgt = str(edge.get("target") or "")
+            if src in visited and tgt in visited:
+                children[src].append(tgt)
+                indeg[tgt] += 1
+        queue = sorted([nid for nid in visited if indeg[nid] == 0], key=lambda x: order_index.get(x, 0))
+        ordered: List[str] = []
+        while queue:
+            cur = queue.pop(0)
+            ordered.append(cur)
+            for child in children.get(cur, []):
+                indeg[child] -= 1
+                if indeg[child] == 0:
+                    queue.append(child)
+                    queue.sort(key=lambda x: order_index.get(x, 0))
+        # 存在环时兜底追加未排序节点
+        for nid in visited:
+            if nid not in ordered:
+                ordered.append(nid)
+        return ordered
+
+    @staticmethod
+    def _format_ontology_block(out: Dict[str, Any]) -> Tuple[str, int]:
+        """把本体节点输出转成紧凑文本块，供 LLM 提示词引用。
+
+        参数：
+            out: 本体节点输出字典（objectTypes / nodes）。
+
+        返回：
+            (文本, 命中条数)，文本最多列出 5 个对象类型与 5 个实例。
+        """
+        lines: List[str] = []
+        count = 0
+        object_types = out.get("objectTypes") if isinstance(out, dict) else []
+        nodes = out.get("nodes") if isinstance(out, dict) else []
+        for obj in (object_types or [])[:5]:
+            if not isinstance(obj, dict):
+                continue
+            name = obj.get("name") or obj.get("code") or ""
+            code = obj.get("code") or ""
+            parts = [f"对象：{name}（{code}）"]
+            attrs = obj.get("attributes") or []
+            attr_names = [str(a.get("name") or a.get("attr_key") or "") for a in attrs if isinstance(a, dict)]
+            if attr_names:
+                parts.append("属性：" + "、".join(attr_names[:6]))
+            rels = obj.get("relations") or []
+            rel_parts = [
+                f"{r.get('subject_type', '')}→{r.get('object_type', '')}（{r.get('name') or r.get('relation_key') or ''}）"
+                for r in rels[:4]
+                if isinstance(r, dict)
+            ]
+            if rel_parts:
+                parts.append("关系：" + "；".join(rel_parts))
+            rules = obj.get("rules") or []
+            rule_names = [str(x.get("name") or x.get("expression") or "") for x in rules[:3] if isinstance(x, dict)]
+            if rule_names:
+                parts.append("规则：" + "；".join(rule_names))
+            lines.append("；".join(parts))
+            count += 1
+        for node in (nodes or [])[:5]:
+            if isinstance(node, dict):
+                lines.append(f"实例：{node.get('label') or node.get('nodeUri')}（{node.get('nodeType') or ''}）")
+                count += 1
+        return "\n".join(lines), count
+
+    def _collect_context_sources(
+        self,
+        node_id: str,
+        state: WFState,
+        config: Dict[str, Any],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+        """收集当前节点的上游上下文来源并生成注入文本块。
+
+        规则：
+        - 遍历上游祖先中的 kb / ontology 节点，读取其节点输出；
+        - ``config.contextSources`` 为数组时只注入数组内的节点 ID（空数组表示不注入）；
+          未配置时默认注入全部上游 kb / ontology 节点；
+        - ``config.contextMode=manual`` 时关闭自动注入（仅保留模板变量手动引用）；
+        - 兼容旧逻辑：没有上游 kb 节点但 state.context 非空时，仍取前 8 条上下文；
+        - Skill 提示词仍由 LLM 节点追加到 system prompt，不在此生成块。
+
+        返回：
+            (blocks, sources_meta, warnings)：
+            - blocks：注入文本块列表（title/text/nodeId/count）；
+            - sources_meta：全部上游来源元信息（含未启用项，enabled=false）；
+            - warnings：上下文采集告警。
+        """
+        inputs = state.get("inputs") or {}
+        variables = state.get("variables") or {}
+        warnings: List[str] = []
+        context_mode = str(config.get("contextMode") or config.get("context_mode") or "auto").strip().lower()
+        explicit_sources = config.get("contextSources")
+        if not isinstance(explicit_sources, list):
+            explicit_sources = None
+
+        blocks: List[Dict[str, Any]] = []
+        sources_meta: List[Dict[str, Any]] = []
+        used_kb = False
+
+        for aid in self._ancestor_ids(node_id):
+            anode = self.node_map.get(aid) or {}
+            atype = str(anode.get("type") or "").lower()
+            label = str(anode.get("label") or aid)
+            out = variables.get(aid) if isinstance(variables.get(aid), dict) else {}
+            if atype in ("kb", "knowledge", "retrieval"):
+                enabled = context_mode != "manual" and (explicit_sources is None or aid in explicit_sources)
+                hits = out.get("hits") or []
+                sources_meta.append(
+                    {"nodeId": aid, "nodeType": "kb", "label": label, "count": len(hits), "enabled": enabled}
+                )
+                if not enabled or not hits:
+                    continue
+                used_kb = True
+                lines: List[str] = []
+                for i, hit in enumerate(hits[:8], 1):
+                    if isinstance(hit, dict):
+                        content = str(hit.get("content") or hit.get("snippet") or "")
+                        doc = str(hit.get("docName") or hit.get("title") or "")
+                        lines.append((f"[{i}] {doc} " if doc else f"[{i}] ") + content)
+                    else:
+                        lines.append(f"[{i}] {hit}")
+                blocks.append(
+                    {
+                        "nodeId": aid,
+                        "nodeType": "kb",
+                        "label": label,
+                        "title": "【知识库参考资料】",
+                        "text": "\n".join(lines),
+                        "count": len(hits),
+                    }
+                )
+            elif atype in ("ontology", "sparql"):
+                enabled = context_mode != "manual" and (explicit_sources is None or aid in explicit_sources)
+                text, count = self._format_ontology_block(out)
+                sources_meta.append(
+                    {"nodeId": aid, "nodeType": "ontology", "label": label, "count": count, "enabled": enabled}
+                )
+                if enabled and text:
+                    blocks.append(
+                        {
+                            "nodeId": aid,
+                            "nodeType": "ontology",
+                            "label": label,
+                            "title": "【本体匹配结果】",
+                            "text": text,
+                            "count": count,
+                        }
+                    )
+
+        # 兼容旧逻辑：未找到上游 kb 节点但 state.context 非空时，仍取前 8 条作为参考资料
+        if not used_kb and context_mode != "manual" and explicit_sources is None:
+            context_list = state.get("context") or []
+            if context_list:
+                lines = []
+                for i, item in enumerate(context_list[:8], 1):
+                    if isinstance(item, dict):
+                        doc = str(item.get("docName") or item.get("title") or "")
+                        content = str(item.get("content") or item)
+                    else:
+                        doc, content = "", str(item)
+                    lines.append((f"[{i}] {doc} " if doc else f"[{i}] ") + content)
+                blocks.append(
+                    {
+                        "nodeId": "",
+                        "nodeType": "kb",
+                        "label": "工作流上下文",
+                        "title": "【知识库参考资料】",
+                        "text": "\n".join(lines),
+                        "count": len(context_list[:8]),
+                    }
+                )
+                sources_meta.append(
+                    {"nodeId": "", "nodeType": "kb", "label": "工作流上下文", "count": len(context_list[:8]), "enabled": True}
+                )
+        return blocks, sources_meta, warnings
+
+    def _build_llm_request(self, node: Dict[str, Any], state: WFState) -> Dict[str, Any]:
+        """装配 LLM 节点的最终 messages、上下文来源与模型解析信息。
+
+        LLM 节点执行与 Prompt 预览接口共用该方法，保证“预览看到的内容”与“实际发给模型的内容”一致。
+
+        参数：
+            node: LLM 节点定义。
+            state: 当前工作流状态（含 inputs/variables/context）。
+
+        返回：
+            包含 system/user/messages、blocks、contextSources、warnings、模型解析字段的字典。
+        """
+        node_id = str(node.get("id"))
+        config = node.get("config") or {}
+        inputs = state.get("inputs") or {}
+        variables = dict(state.get("variables") or {})
+        ctx: Dict[str, Any] = {**inputs, **variables, "input": inputs}
+        ctx.setdefault("question", inputs.get("question") or inputs.get("query") or inputs.get("prompt") or "")
+
+        # 1. 自动装配上游知识库 / 本体上下文块
+        blocks, sources_meta, warnings = self._collect_context_sources(node_id, state, config)
+
+        # 2. System Prompt：基础提示词 + 已命中 Skills
+        system_prompt = (
+            config.get("systemPrompt")
+            or config.get("system_prompt")
+            or inputs.get("systemPrompt")
+            or "你是能源运营领域的智能助手。"
+        )
+        system_text = _render_template(system_prompt, ctx)
+        skill_prompt = variables.get("skill_prompt")
+        if isinstance(skill_prompt, str) and skill_prompt.strip():
+            # 找到最近的 Skill 祖先节点；contextSources 显式勾选时，未勾选的 Skill 节点不注入
+            skill_ancestor = next(
+                (
+                    aid
+                    for aid in reversed(self._ancestor_ids(node_id))
+                    if str((self.node_map.get(aid) or {}).get("type") or "").lower() in ("skill", "skills")
+                ),
+                "",
+            )
+            context_mode = str(config.get("contextMode") or config.get("context_mode") or "auto").strip().lower()
+            explicit_sources = config.get("contextSources")
+            if not isinstance(explicit_sources, list):
+                explicit_sources = None
+            skill_enabled = (
+                context_mode != "manual"
+                and (explicit_sources is None or not skill_ancestor or skill_ancestor in explicit_sources)
+            )
+            if skill_enabled:
+                system_text = f"{system_text}\n\n【已命中 Skills】\n{skill_prompt}"
+            skill_label = str((self.node_map.get(skill_ancestor) or {}).get("label") or "已命中 Skills")
+            matched_skills = variables.get("matched_skills")
+            sources_meta.append(
+                {
+                    "nodeId": skill_ancestor,
+                    "nodeType": "skill",
+                    "label": skill_label,
+                    "count": len(matched_skills) if isinstance(matched_skills, list) else 1,
+                    "enabled": skill_enabled,
+                }
+            )
+
+        # 3. User Prompt：上下文块前置 + 渲染后的用户模板
+        prompt = (
+            config.get("userPrompt")
+            or config.get("user_prompt")
+            or config.get("prompt")
+            or config.get("desc")
+            or "请处理以下输入：{{input}}"
+        )
+        user_text = _render_template(prompt, ctx)
+        if not user_text.strip():
+            user_text = json.dumps(inputs, ensure_ascii=False)
+        if blocks:
+            block_text = "\n\n".join(f"{b['title']}\n{b['text']}" for b in blocks)
+            user_text = f"{block_text}\n\n{user_text}"
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_text}]
+        history = inputs.get("history")
+        if isinstance(history, list):
+            for item in history[-10:]:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("role") or "")
+                content = item.get("content")
+                if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                    messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_text})
+
+        # 4. 模型解析：节点指定 > 智能体/请求指定 > 全局默认
+        node_model_cfg = config.get("model")
+        input_model = inputs.get("model")
+        if (
+            isinstance(node_model_cfg, str)
+            and node_model_cfg.strip()
+            and node_model_cfg.strip() not in ("默认", "default", "auto")
+        ):
+            model: Optional[str] = node_model_cfg.strip()
+            model_source = "node"
+        elif (
+            isinstance(input_model, str)
+            and input_model.strip()
+            and input_model.strip() not in ("默认", "default", "auto")
+        ):
+            model = input_model.strip()
+            model_source = "agent"
+        else:
+            model = None
+            model_source = "default"
+        use_input_model_config = (
+            not node_model_cfg
+            or not input_model
+            or str(node_model_cfg).strip() == str(input_model).strip()
+        )
+        model_config = inputs.get("model_config") if use_input_model_config else None
+        model_configs = inputs.get("model_configs") if isinstance(inputs.get("model_configs"), dict) else None
+        resolved_model = model or settings.llm_model
+        model_config_resolved = bool(model_config) or bool(
+            isinstance(model_configs, dict) and resolved_model in model_configs
+        )
+        return {
+            "nodeId": node_id,
+            "nodeLabel": str(node.get("label") or node_id),
+            "config": config,
+            "system": system_text,
+            "user": user_text,
+            "messages": messages,
+            "blocks": blocks,
+            "contextSources": sources_meta,
+            "warnings": warnings,
+            "model": model,
+            "resolvedModel": resolved_model,
+            "modelSource": model_source,
+            "modelConfig": model_config,
+            "modelConfigs": model_configs,
+            "modelConfigResolved": model_config_resolved,
+            "temperature": config.get("temperature"),
+            "maxTokens": config.get("maxTokens") or config.get("max_tokens"),
+        }
+
     async def _execute_node(self, node: Dict[str, Any], state: WFState) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """返回 (输出, 状态增量)。
 
@@ -551,74 +902,37 @@ class WorkflowRunner:
                 "model": node_model or settings.llm_model,
             }
         elif node_type in ("llm", "agent", "chatflow"):
-            # 普通 LLM 节点：渲染用户提示词与系统提示词，流式调用模型
-            prompt = (
-                config.get("userPrompt")
-                or config.get("user_prompt")
-                or config.get("prompt")
-                or config.get("desc")
-                or "请处理以下输入：{{input}}"
-            )
-            system_prompt = (
-                config.get("systemPrompt")
-                or config.get("system_prompt")
-                or inputs.get("systemPrompt")
-                or "你是能源运营领域的智能助手。"
-            )
-            user_text = _render_template(prompt, ctx)
-            # 渲染结果为空时回退为输入的 JSON 文本
-            if not user_text.strip():
-                user_text = json.dumps(inputs, ensure_ascii=False)
-            # 若上游 kb 节点提供了检索上下文，则拼接最多 8 条作为参考资料前置到用户消息
-            if context_list:
-                context_text = "\n".join(
-                    str(item.get("content", item)) if isinstance(item, dict) else str(item)
-                    for item in context_list[:8]
-                )
-                user_text = f"参考资料：\n{context_text}\n\n{user_text}"
-            system_text = _render_template(system_prompt, ctx)
-            # 若工作流前置匹配了 Skills（variables.skill_prompt），注入到系统提示词
-            skill_prompt = variables.get("skill_prompt")
-            if isinstance(skill_prompt, str) and skill_prompt.strip():
-                system_text = f"{system_text}\n\n【已命中 Skills】\n{skill_prompt}"
-            messages: List[Dict[str, Any]] = [{"role": "system", "content": system_text}]
-            # 注入最近 10 条有效的 user/assistant 历史消息
-            history = inputs.get("history")
-            if isinstance(history, list):
-                for item in history[-10:]:
-                    if not isinstance(item, dict):
-                        continue
-                    role = str(item.get("role") or "")
-                    content = item.get("content")
-                    if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-                        messages.append({"role": role, "content": content})
-            messages.append({"role": "user", "content": user_text})
-            # 解析节点模型：空或占位值（默认/default）时不指定模型
-            model_cfg = config.get("model") or inputs.get("model")
-            if isinstance(model_cfg, str) and model_cfg.strip() and model_cfg.strip() not in ("默认", "default"):
-                model = model_cfg.strip()
-            else:
-                model = None
-            input_model = inputs.get("model")
-            # 同自动智能体节点：仅在模型一致或未指定节点模型时透传请求的模型配置
-            use_input_model_config = (
-                not config.get("model")
-                or not input_model
-                or str(config.get("model")).strip() == str(input_model).strip()
-            )
+            # 普通 LLM 节点：由 _build_llm_request 统一装配上下文（上游本体/知识库/Skill）与模型解析
+            req = self._build_llm_request(node, state)
             full: List[str] = []
-            async for delta in stream_chat(
-                messages,
-                temperature=config.get("temperature"),
-                max_tokens=config.get("maxTokens") or config.get("max_tokens"),
-                model=model,
-                model_config=inputs.get("model_config") if use_input_model_config else None,
-                model_configs=inputs.get("model_configs") if isinstance(inputs.get("model_configs"), dict) else None,
+            reasoning_parts: List[str] = []
+            async for ev in stream_chat_events(
+                req["messages"],
+                temperature=req["temperature"],
+                max_tokens=req["maxTokens"],
+                model=req["model"],
+                model_config=req["modelConfig"],
+                model_configs=req["modelConfigs"],
             ):
+                if ev.get("type") == "reasoning":
+                    # 模型思考过程增量：以 reasoning 事件推送（含 node_id）
+                    reasoning_delta = ev.get("content") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        await self.emit("reasoning", {"node_id": node_id, "content": reasoning_delta})
+                    continue
+                delta = ev.get("content") or ""
                 full.append(delta)
                 # 每个文本增量以带 node_id 的 delta 事件推送
                 await self.emit("delta", {"node_id": node_id, "content": delta})
-            output = {"content": "".join(full), "model": model or settings.llm_model}
+            output = {
+                "content": "".join(full),
+                "model": req["resolvedModel"],
+                "modelSource": req["modelSource"],
+                "contextSources": req["contextSources"],
+            }
+            if reasoning_parts:
+                output["reasoning"] = "".join(reasoning_parts)
         elif node_type in ("skill", "skills"):
             # Skills 匹配节点：根据问题匹配 Skills 并生成拼接提示词与工具键，供后续节点使用
             skills = config.get("skills") or inputs.get("skills") or []
@@ -684,28 +998,93 @@ class WorkflowRunner:
             context_list.extend(hits)
             updates["context"] = context_list
         elif node_type in ("ontology", "sparql"):
-            # 本体查询节点：调用后端 SPARQL 接口；未配置查询时使用默认 ABox 全量查询
-            query = config.get("sparql") or config.get("query")
-            if not query:
-                query = (
-                    "SELECT ?s ?p ?o WHERE { GRAPH <urn:ontology:abox:default> "
-                    "{ ?s ?p ?o } } LIMIT 50"
-                )
+            # 本体节点支持两种模式：
+            # 1) match（按本体匹配）：选择本体对象类型 + 关键词模板，调用内部结构化查询接口，
+            #    返回选中对象类型的属性/关系/规则 + 匹配到的图谱实例节点；
+            # 2) sparql（自定义 SPARQL）：保留原有只读 SPARQL 查询方式。
             tenant = str(inputs.get("tenantId") or inputs.get("tenant_id") or "default")
-            query = _render_template(query, ctx)
-            try:
-                data = await self._call_backend(
-                    "POST",
-                    "/api/graph/sparql",
-                    json={"query": query, "tenantId": tenant},
-                    headers={"X-Tenant-Id": tenant},
-                )
-                rows = data.get("rows") if isinstance(data, dict) else data
-                output = {"rows": rows or [], "count": len(rows or []), "sparql": query}
-            except Exception as exc:  # noqa: BLE001
-                # 本体查询失败降级为空结果并附带 warning，不中断工作流
-                logger.warning("ontology node query failed: %s", exc)
-                output = {"rows": [], "count": 0, "sparql": query, "warning": f"本体查询失败：{exc}"}
+            # 解析本体对象类型列表：支持数组或逗号/空格分隔字符串
+            raw_types = config.get("objectTypes") or config.get("object_types") or []
+            if isinstance(raw_types, str):
+                selected_types = [t.strip() for t in re.split(r"[,，\s]+", raw_types) if t.strip()]
+            elif isinstance(raw_types, list):
+                selected_types = [str(t).strip() for t in raw_types if str(t).strip()]
+            else:
+                selected_types = []
+            # 未显式配置 mode 时做兼容推断：
+            # 旧工作流只有 sparql → 继续走 sparql；配置了 objectTypes/keyword → 走 match
+            mode = str(config.get("mode") or config.get("matchMode") or "").strip().lower()
+            if not mode:
+                mode = "match" if (selected_types or config.get("keyword")) else "sparql"
+
+            if mode in ("match", "structured", "object"):
+                # 关键词模板默认取工作流问题，支持 {{question}} / {{nodeId.field}} 变量
+                keyword = _render_template(str(config.get("keyword") or "{{question}}"), ctx).strip()
+                try:
+                    limit = int(config.get("limit") or 20)
+                except (TypeError, ValueError):
+                    limit = 20
+                limit = min(max(limit, 1), 50)
+                try:
+                    data = await self._call_backend(
+                        "POST",
+                        "/api/internal/ontology/query",
+                        json={"objectTypes": selected_types, "keyword": keyword, "limit": limit},
+                        headers={"X-Tenant-Id": tenant},
+                    )
+                    object_types = (data.get("objectTypes") if isinstance(data, dict) else None) or []
+                    nodes = (data.get("nodes") if isinstance(data, dict) else None) or []
+                    output = {
+                        "mode": "match",
+                        "keyword": keyword,
+                        "selectedObjectTypes": selected_types,
+                        "objectTypes": object_types,
+                        "nodes": nodes,
+                        # rows 兼容旧模板 {{nodeId.rows}} 引用，返回匹配到的图谱实例节点
+                        "rows": nodes,
+                        "count": len(object_types) + len(nodes),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    # 本体匹配失败降级为空结果并附带 warning，不中断工作流
+                    logger.warning("ontology node match failed: %s", exc)
+                    output = {
+                        "mode": "match",
+                        "keyword": keyword,
+                        "selectedObjectTypes": selected_types,
+                        "objectTypes": [],
+                        "nodes": [],
+                        "rows": [],
+                        "count": 0,
+                        "warning": f"本体匹配失败：{exc}",
+                    }
+            else:
+                # 自定义 SPARQL 模式：调用后端只读 SPARQL 接口；未配置查询时使用默认 ABox 全量查询
+                query = config.get("sparql") or config.get("query")
+                if not query:
+                    query = (
+                        "SELECT ?s ?p ?o WHERE { GRAPH <urn:ontology:abox:default> "
+                        "{ ?s ?p ?o } } LIMIT 50"
+                    )
+                query = _render_template(query, ctx)
+                try:
+                    data = await self._call_backend(
+                        "POST",
+                        "/api/graph/sparql",
+                        json={"query": query, "tenantId": tenant},
+                        headers={"X-Tenant-Id": tenant},
+                    )
+                    rows = data.get("rows") if isinstance(data, dict) else data
+                    output = {"mode": "sparql", "rows": rows or [], "count": len(rows or []), "sparql": query}
+                except Exception as exc:  # noqa: BLE001
+                    # 本体查询失败降级为空结果并附带 warning，不中断工作流
+                    logger.warning("ontology node query failed: %s", exc)
+                    output = {
+                        "mode": "sparql",
+                        "rows": [],
+                        "count": 0,
+                        "sparql": query,
+                        "warning": f"本体查询失败：{exc}",
+                    }
         elif node_type == "tool":
             # 工具节点：内置工具（知识检索/本体查询/工单/通知）、MCP 工具或自定义工具
             output = await self._execute_tool(config, ctx, inputs, state)
@@ -1551,6 +1930,143 @@ async def workflow_stream(
         yield sse_event(event, data)
     # 等待后台任务结束，确保异常已被消费
     await task
+
+
+async def _noop_emit(event: str, data: Dict[str, Any]) -> None:
+    """预览模式下的事件发射占位回调：忽略所有事件。"""
+    return None
+
+
+async def preview_llm_node(
+    definition: Dict[str, Any],
+    node_id: str,
+    inputs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """预览指定 LLM 节点的最终输入（不调用大模型、不产生外部写操作）。
+
+    处理流程：
+    1. 校验目标节点存在且为 LLM 节点（llm / agent / chatflow）；
+    2. 复现 execute 的初始变量与全局 Skills 匹配；
+    3. 按拓扑序执行目标节点的只读上游节点（start / kb / ontology / skill / condition），
+       得到真实的知识库召回、本体匹配与 Skill 注入结果；其他类型上游节点跳过并写入 warnings；
+    4. 复用 ``_build_llm_request`` 生成与真实执行一致的 messages、上下文来源与模型解析信息。
+
+    参数：
+        definition: 工作流定义（nodes / edges）。
+        node_id: 目标 LLM 节点 ID。
+        inputs: 预览输入（至少包含 question，可带 model / skills / embedding_config 等）。
+
+    返回：
+        包含 system / user / messages / model / modelSource / modelConfigResolved /
+        contextSources / contextCounts / warnings 的预览结果。
+
+    异常：
+        AIError: 节点不存在或不是 LLM 节点（60005）。
+    """
+    runner = WorkflowRunner(definition, _noop_emit)
+    target = runner.node_map.get(str(node_id))
+    if not target:
+        raise AIError(ERR_WORKFLOW_FAILED, f"节点不存在：{node_id}")
+    target_type = str(target.get("type") or "").lower()
+    if target_type not in ("llm", "agent", "chatflow"):
+        raise AIError(ERR_WORKFLOW_FAILED, "Prompt 预览仅支持大模型（llm）节点")
+
+    input_map = dict(inputs or {})
+    variables = dict(input_map)
+    warnings: List[str] = []
+    # 全局 Skills 匹配（与 execute 保持一致，但不推送事件）
+    skills = input_map.get("skills")
+    if isinstance(skills, list) and skills:
+        question = str(input_map.get("question") or input_map.get("query") or "")
+        matched = match_skills(question, skills)
+        if matched:
+            prompt = "\n\n".join(f"【{m.get('name')}】\n{m.get('prompt')}" for m in matched if m.get("prompt"))
+            variables["skill_prompt"] = prompt
+            variables["matched_skills"] = [
+                {
+                    k: m.get(k)
+                    for k in (
+                        "id",
+                        "name",
+                        "trigger",
+                        "tools",
+                        "promptPreview",
+                        "effect",
+                        "score",
+                        "rank",
+                        "matchedBy",
+                    )
+                }
+                for m in matched
+            ]
+    state: WFState = {
+        "inputs": input_map,
+        "variables": variables,
+        "context": [],
+        "output": {},
+        "node_runs": [],
+        "branch_target": "",
+        "error_routes": {},
+    }
+
+    # 仅执行只读、无副作用的上游节点，用于得到真实的上下文数据
+    executable = {
+        "start",
+        "kb",
+        "knowledge",
+        "retrieval",
+        "ontology",
+        "sparql",
+        "skill",
+        "skills",
+        "condition",
+        "branch",
+    }
+    for aid in runner._ancestor_ids(str(node_id)):
+        anode = runner.node_map.get(aid) or {}
+        atype = str(anode.get("type") or "").lower()
+        if atype not in executable:
+            warnings.append(f"上游节点「{anode.get('label') or aid}」（{atype}）未在预览中执行")
+            continue
+        try:
+            output, updates = await runner._execute_node(anode, state)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"上游节点「{anode.get('label') or aid}」执行失败：{exc}")
+            continue
+        # 与 _wrap_node 保持一致的变量合并规则
+        cur_vars = dict(state.get("variables") or {})
+        cur_vars[aid] = output
+        if isinstance(output, dict):
+            for key, value in output.items():
+                if key not in cur_vars or key in ("skill_prompt", "matched_skills"):
+                    cur_vars[key] = value
+        state["variables"] = cur_vars
+        if "context" in updates:
+            state["context"] = updates.get("context") or []
+
+    req = runner._build_llm_request(target, state)
+    ontology_count = sum(b.get("count", 0) for b in req["blocks"] if b.get("nodeType") == "ontology")
+    kb_count = sum(b.get("count", 0) for b in req["blocks"] if b.get("nodeType") == "kb")
+    skill_count = sum(
+        s.get("count", 0)
+        for s in req["contextSources"]
+        if s.get("nodeType") == "skill" and s.get("enabled")
+    )
+    return {
+        "nodeId": req["nodeId"],
+        "nodeLabel": req["nodeLabel"],
+        "system": req["system"],
+        "user": req["user"],
+        "messages": req["messages"],
+        "model": req["resolvedModel"],
+        "modelSource": req["modelSource"],
+        "modelConfigResolved": req["modelConfigResolved"],
+        "temperature": req["temperature"],
+        "maxTokens": req["maxTokens"],
+        "contextSources": req["contextSources"],
+        "contextCounts": {"ontology": ontology_count, "kb": kb_count, "skill": skill_count},
+        "warnings": warnings + req["warnings"],
+    }
 
 
 def workflow_sse_response(**kwargs: Any) -> EventSourceResponse:

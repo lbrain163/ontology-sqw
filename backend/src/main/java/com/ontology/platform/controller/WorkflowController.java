@@ -228,6 +228,19 @@ public class WorkflowController {
     }
 
     /**
+     * 预览指定 LLM 节点最终发给模型的输入（不调用大模型）。
+     *
+     * <p>接口：{@code POST /api/workflow/preview}。</p>
+     *
+     * @param body 预览请求体：definition/graph 或 defId、nodeId、inputs
+     * @return 包含 system、user、messages、model、modelSource、contextSources、contextCounts 等字段的预览结果
+     */
+    @PostMapping("/preview")
+    public ApiResponse<Map<String, Object>> preview(@RequestBody Map<String, Object> body) {
+        return ApiResponse.ok(workflowService.previewPrompt(body));
+    }
+
+    /**
      * 查询审批列表。
      *
      * <p>接口：{@code GET /api/workflow/approvals}。</p>

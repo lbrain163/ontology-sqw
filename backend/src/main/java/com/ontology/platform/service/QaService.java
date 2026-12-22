@@ -161,7 +161,7 @@ public class QaService {
      */
     public List<Map<String, Object>> getMessages(long sessionId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id, session_id, role, content, citations_json, model, trace_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at " +
+                "SELECT id, session_id, role, content, reasoning, citations_json, model, trace_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at " +
                         "FROM qa_message WHERE session_id = ? ORDER BY id", sessionId);
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
@@ -170,6 +170,7 @@ public class QaService {
             m.put("sessionId", r.get("session_id"));
             m.put("role", r.get("role"));
             m.put("content", r.get("content"));
+            m.put("reasoning", r.get("reasoning") == null ? "" : r.get("reasoning"));
             // 引用信息以 JSON 数组存储，解析为列表返回
             m.put("citations", JsonUtil.parseList(String.valueOf(r.get("citations_json") == null ? "" : r.get("citations_json"))));
             m.put("model", r.get("model"));
@@ -266,8 +267,20 @@ public class QaService {
         payload.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
 
         StringBuilder answerBuf = new StringBuilder();
+        // 模型思考过程累积（reasoning 事件），用于落库与 end 事件回填
+        StringBuilder reasoningBuf = new StringBuilder();
         final Map<String, Object> sessionInfo = sessionById(actualSessionId);
         aiClient.streamSse("/api/ai/rag/ask", payload, out, (event, data) -> {
+            if ("reasoning".equals(event)) {
+                // reasoning：累积模型思考过程增量并原样透传给前端
+                try {
+                    JsonNode node = MAPPER.readTree(data);
+                    reasoningBuf.append(node.path("content").asText(""));
+                } catch (Exception ignored) {
+                    // ignore parse error
+                }
+                return data;
+            }
             if ("delta".equals(event)) {
                 // delta：累积模型增量输出，用于在 end 事件缺少 content 时兜底
                 try {
@@ -308,26 +321,31 @@ public class QaService {
                     KeyHolder kh = new GeneratedKeyHolder();
                     String citationsJson = MAPPER.writeValueAsString(citations);
                     String model = node.path("model").asText("");
-                    // 持久化 assistant 回答（含引用 JSON、模型名、traceId），返回自增消息 ID
+                    // 思考过程优先取服务端 end 事件字段，缺失时使用累积的 reasoning 事件内容
+                    String reasoning = node.has("reasoning")
+                            ? node.path("reasoning").asText(reasoningBuf.toString()) : reasoningBuf.toString();
+                    // 持久化 assistant 回答（含思考过程、引用 JSON、模型名、traceId），返回自增消息 ID
                     jdbc.update(con -> {
                         PreparedStatement ps = con.prepareStatement(
-                                "INSERT INTO qa_message (session_id, role, content, citations_json, model, trace_id) VALUES (?,?,?,?,?,?)",
+                                "INSERT INTO qa_message (session_id, role, content, reasoning, citations_json, model, trace_id) VALUES (?,?,?,?,?,?,?)",
                                 Statement.RETURN_GENERATED_KEYS);
                         ps.setLong(1, actualSessionId);
                         ps.setString(2, "assistant");
                         ps.setString(3, content);
-                        ps.setString(4, citationsJson);
-                        ps.setString(5, model);
-                        ps.setString(6, ContextUtil.traceId());
+                        ps.setString(4, reasoning);
+                        ps.setString(5, citationsJson);
+                        ps.setString(6, model);
+                        ps.setString(7, ContextUtil.traceId());
                         return ps;
                     }, kh);
                     long messageId = kh.getKey() == null ? 0 : kh.getKey().longValue();
                     // 刷新会话更新时间
                     jdbc.update("UPDATE qa_session SET updated_at = NOW() WHERE id = ?", actualSessionId);
-                    // 在结束事件中回填前端需要的会话与消息标识
+                    // 在结束事件中回填前端需要的会话与消息标识与思考过程
                     node.put("sessionId", actualSessionId);
                     node.put("messageId", messageId);
                     node.put("sessionKey", String.valueOf(sessionInfo.getOrDefault("session_key", "")));
+                    node.put("reasoning", reasoning);
                     return MAPPER.writeValueAsString(node);
                 } catch (Exception e) {
                     log.warn("handle qa end event failed: {}", e.getMessage());

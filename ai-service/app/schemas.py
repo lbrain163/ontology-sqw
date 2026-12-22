@@ -189,6 +189,22 @@ class WorkflowRunRequest(BaseModel):
     trace_id: Optional[str] = None
 
 
+class WorkflowPreviewRequest(BaseModel):
+    """工作流 LLM 节点 Prompt 预览请求体。
+
+    字段：
+        definition: 工作流定义（包含 nodes 与 edges）。
+        node_id: 目标 LLM 节点 ID。
+        inputs: 预览输入（至少包含 question，可带 model / skills / embedding_config 等）。
+        trace_id: 链路追踪 ID，可选。
+    """
+
+    definition: Dict[str, Any]
+    node_id: str
+    inputs: Dict[str, Any] = Field(default_factory=dict)
+    trace_id: Optional[str] = None
+
+
 class WorkflowResumeRequest(BaseModel):
     """工作流恢复（人工审核）请求体。
 
