@@ -1,0 +1,5 @@
+{
+  "name":"dsh-profile-energy-ontology","private":true,
+  "dependencies":{"energy-restricted":"1.0.0"},
+  "dsh":{"profile":{"bundles":[]}}
+}

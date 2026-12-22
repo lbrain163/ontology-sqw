@@ -56,7 +56,8 @@
             <i class="ai-dot" :class="{ down: !healthOk }"></i>
             {{ healthOk ? 'Agent 服务正常' : '部分服务异常' }}
           </div>
-          <span v-if="guest" style="font-size:12px;color:#64748b">访客 · 只读</span><button v-else class="btn btn-sm" @click="router.push('/qa')">✦ 立即问答</button>
+          <button v-if="auth.canVisit('/qa')" class="btn btn-sm" @click="router.push('/qa')">✦ 立即问答</button>
+          <span v-else style="font-size:12px;color:#64748b">访客 · 只读</span>
           <!-- 用户头像：点击切换下拉菜单 -->
           <div class="avatar" @click="menuOpen = !menuOpen">{{ avatarText }}</div>
           <!-- 用户下拉菜单：展示用户信息与系统管理、操作审计、退出登录入口 -->
@@ -65,8 +66,8 @@
               <div class="am-name">{{ auth.displayName }}</div>
               <div class="am-role">{{ auth.roleName }} · {{ auth.user?.org || '能源运营' }}</div>
             </div>
-            <div v-if="!guest" class="am-item" @click="go('/system')">系统管理</div>
-            <div v-if="!guest" class="am-item" @click="go('/audit')">操作审计</div>
+            <div v-if="auth.canVisit('/system')" class="am-item" @click="go('/system')">系统管理</div>
+            <div v-if="auth.canVisit('/audit')" class="am-item" @click="go('/audit')">操作审计</div>
             <div class="am-item" style="color: var(--red)" @click="logout">退出登录</div>
           </div>
         </div>
@@ -147,12 +148,14 @@ const navGroups = [
   },
 ]
 
+const visibleGroups = computed(() => navGroups
+  .map(group => ({ ...group, items: group.items.filter(item => auth.canVisit(item.path)) }))
+  .filter(group => group.items.length))
+
 /**
  * 判断导航项是否处于激活状态（与当前路由路径完全匹配）。
  * @param path 导航项目标路径
  */
-const guest = computed(() => auth.user?.roleCode === 'readonly' || auth.user?.username === 'demo')
-const visibleGroups = computed(() => !guest.value ? navGroups : navGroups.map(g => ({...g, items:g.items.filter(i => !['/system','/audit','/datasource','/qa'].includes(i.path))})).filter(g => g.items.length))
 function isActive(path: string) {
   return route.path === path
 }

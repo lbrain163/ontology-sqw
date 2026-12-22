@@ -3,7 +3,8 @@
 
 import argparse
 from html.parser import HTMLParser
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPSConnection, HTTPException
+import ssl
 from pathlib import Path
 import re
 import socket
@@ -29,9 +30,9 @@ class LoginPage(HTMLParser):
 
 def demo_address(markdown):
     section = markdown.partition("## 在线演示\n")[2].partition("\n## ")[0]
-    links = set(re.findall(r"http://[0-9.]+:\d+/login(?=[`\])>\s|]|$)", section))
+    links = set(re.findall(r"https://[0-9.]+:\d+/login(?=[`\])>\s|]|$)", section))
     if len(links) != 1:
-        raise ValueError("README 在线演示章节缺少唯一的 HTTP 登录地址")
+        raise ValueError("README 在线演示章节缺少唯一的 HTTPS 登录地址")
     address = urlsplit(links.pop())
     # 只验收本项目的云主机，避免误发请求到其他地址。
     if address.hostname != "82.157.60.170" or address.port != 18080:
@@ -41,7 +42,9 @@ def demo_address(markdown):
 
 def get(address, path, expected=200):
     # 直接建立 TCP 连接，不读取系统代理、不携带 Cookie、不跟随重定向。
-    conn = HTTPConnection(address.hostname, address.port, timeout=8)
+    certificate = Path(__file__).resolve().parents[1] / "docs" / "demo.crt"
+    context = ssl.create_default_context(cafile=str(certificate))
+    conn = HTTPSConnection(address.hostname, address.port, timeout=10, context=context)
     try:
         conn.request("GET", path, headers={"Cache-Control": "no-cache"})
         response = conn.getresponse()
@@ -69,6 +72,8 @@ def check(address, revision):
     mime, html = get(address, address.path)
     page = LoginPage()
     page.feed(html.decode("utf-8", errors="replace"))
+    if b"/public.js" in html:
+        raise ValueError("入口仍在注入旧的访客限制")
     if mime != "text/html" or not page.mounted or not re.fullmatch(
         r"/assets/[A-Za-z0-9_.-]+\.js", page.entry
     ):
@@ -81,6 +86,8 @@ def check(address, revision):
     if mime not in ("application/javascript", "text/javascript") or not js.strip() or js.lstrip().startswith(b"<"):
         raise ValueError("未取得有效的 JavaScript，检查静态资源和前端回退规则")
     get(address, "/api/overview", expected=401)
+    get(address, "/api/system/users", expected=401)
+    get(address, "/ai/health", expected=404)
     print(f"公网直连验收通过，运行版本 {page.revision}")
 
 

@@ -42,7 +42,7 @@ public class InternalController {
     private static final Set<String> SQL_WHITELIST = Set.of(
             "biz_work_order", "biz_agent", "app_def", "kb_space", "kb_doc",
             "ont_object_type", "ont_relation", "ont_rule", "agent_tool",
-            "agent_skill", "agent_mcp", "graph_node_meta");
+            "agent_skill", "graph_node_meta"); // 不开放含连接密钥的 MCP 配置表
     /** 用于从 SQL 中提取 FROM/JOIN 后表名的正则（忽略大小写，兼容反引号包裹）。 */
     private static final Pattern TABLE_PATTERN =
             Pattern.compile("(?i)\\b(?:from|join)\\s+`?([a-zA-Z0-9_]+)`?");

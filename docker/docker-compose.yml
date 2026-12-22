@@ -154,6 +154,7 @@ services:
     container_name: ontology-ai
     restart: unless-stopped
     environment:
+      SQW_PUBLIC_SANDBOX: "${SQW_PUBLIC_SANDBOX:-false}"
       TZ: ${TZ:-Asia/Shanghai}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -198,6 +199,8 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       SPRING_PROFILES_ACTIVE: docker
+      SQW_PUBLIC_SANDBOX: "${SQW_PUBLIC_SANDBOX:-false}"
+      SQW_ALLOWED_LOGINS: "${SQW_ALLOWED_LOGINS:-}"
       # MySQL 初始化探针表会使数据库非空，基线 0 保证仍执行 V1。
       SPRING_FLYWAY_BASELINE_VERSION: "0"
       DB_HOST: mysql

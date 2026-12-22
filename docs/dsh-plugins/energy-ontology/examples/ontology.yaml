@@ -1,0 +1,2 @@
+version: fixture-v1
+sites: [SITE-A, SITE-B]

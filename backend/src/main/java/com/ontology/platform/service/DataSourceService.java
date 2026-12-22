@@ -11,6 +11,7 @@ import io.minio.GetObjectResponse;
 import io.minio.MinioClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -67,6 +68,7 @@ public class DataSourceService {
 
     /** 平台元数据库访问模板 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
     /** 图谱服务，用于将同步后的数据节点写入 Fuseki */
     private final GraphService graphService;
     /** 审计日志服务 */
@@ -82,8 +84,9 @@ public class DataSourceService {
      * @param auditService  审计日志服务
      * @param appProperties 应用配置
      */
-    public DataSourceService(JdbcTemplate jdbc, GraphService graphService, AuditService auditService, AppProperties appProperties) {
+    public DataSourceService(JdbcTemplate jdbc, GraphService graphService, AuditService auditService, AppProperties appProperties, PublicSandbox sandbox) {
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
         this.graphService = graphService;
         this.auditService = auditService;
         this.appProperties = appProperties;
@@ -117,7 +120,7 @@ public class DataSourceService {
     /**
      * 新增或更新数据源配置。
      *
-     * <p>更新时若密码留空，则通过 COALESCE(NULLIF(?, ''), password) 保留原密码；
+     * <p>更新时仅在连接地址不变且密码留空时保留原密码；
      * 新增时默认状态为「在线」。写入后记录审计日志。
      *
      * @param id   数据源主键，大于 0 表示更新，否则新增
@@ -137,9 +140,10 @@ public class DataSourceService {
         String password = JsonUtil.str(body, "password", JsonUtil.str(body, "pass", ""));
         String desc = JsonUtil.str(body, "desc", JsonUtil.str(body, "description", ""));
         if (id > 0) {
-            // 更新：密码为空时保留原密码，避免编辑时误清空凭证
-            jdbc.update("UPDATE ds_datasource SET name=?, type=?, connection_url=?, username=?, password=COALESCE(NULLIF(?, ''), password), description=? WHERE id=?",
-                    name, type, url, user, password, desc, id);
+            // 比对旧地址后再赋值，换地址时不要复用已保存的凭证。
+            jdbc.update("UPDATE ds_datasource SET name=?, type=?, " +
+                            "password=IF(BINARY connection_url=BINARY ?, COALESCE(NULLIF(?, ''), password), ?), connection_url=?, username=?, description=? WHERE id=?",
+                    name, type, url, password, password, url, user, desc, id);
         } else {
             // 新增：默认状态置为「在线」
             jdbc.update("INSERT INTO ds_datasource (name, type, connection_url, username, password, status, description) VALUES (?,?,?,?,?,?,?)",
@@ -173,6 +177,7 @@ public class DataSourceService {
      * @throws BusinessException 数据源不存在时抛出 45001
      */
     public Map<String, Object> testDatasource(long id) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ds_datasource WHERE id = ?", id);
         if (rows.isEmpty()) {
             throw new BusinessException(45001, "数据源不存在");
@@ -213,6 +218,7 @@ public class DataSourceService {
      * @return 包含 ok（布尔）与 message（说明）的结果 Map；不抛异常，失败信息写入 message
      */
     public Map<String, Object> testConnection(Map<String, Object> ds) {
+        sandbox.requireCustomConnection();
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
         String user = str(ds.get("username"));
@@ -289,6 +295,7 @@ public class DataSourceService {
      * @throws BusinessException 数据源不存在（45001）或读取失败（45032）
      */
     public List<String> listTables(long id) {
+        sandbox.requireCustomConnection();
         Map<String, Object> ds = requireDatasource(id);
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
@@ -370,6 +377,7 @@ public class DataSourceService {
      * @return 包含 columns（列名列表）、rows（数据行列表）、count（行数）的 Map
      */
     public Map<String, Object> preview(long id, String table, int limit) {
+        sandbox.requireCustomConnection();
         Map<String, Object> ds = requireDatasource(id);
         // 预览场景限制最多 50 行
         List<Map<String, Object>> rows = queryRows(ds, table == null ? "" : table, Math.min(Math.max(limit, 1), 50), new LinkedHashMap<>());
@@ -396,6 +404,7 @@ public class DataSourceService {
      * @throws BusinessException 参数缺失/非法（45033/45034/45035）、类型不支持（45031/45036）或读取失败（45037）
      */
     public List<Map<String, Object>> queryRows(Map<String, Object> ds, String table, int limit, Map<String, Object> config) {
+        sandbox.requireCustomConnection();
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
         String user = str(ds.get("username"));
@@ -985,7 +994,7 @@ public class DataSourceService {
     }
 
     /**
-     * 构建 MinIO 客户端；用户名/密码为空时回退使用应用配置中的默认 accessKey/secretKey。
+     * 构建 MinIO 客户端；仅服务器配置的同一端点可以使用内部默认凭证。
      *
      * @param url      MinIO 端点地址
      * @param user     数据源配置的 accessKey
@@ -993,6 +1002,9 @@ public class DataSourceService {
      * @return MinioClient 实例
      */
     private MinioClient minioClient(String url, String user, String password) {
+        if ((user.isBlank() || password.isBlank()) && !url.equals(appProperties.getMinio().getEndpoint())) {
+            throw new BusinessException(45000, "外部 MinIO 服务需要填写访问凭证");
+        }
         String access = user.isBlank() ? appProperties.getMinio().getAccessKey() : user;
         String secret = password.isBlank() ? appProperties.getMinio().getSecretKey() : password;
         return MinioClient.builder().endpoint(url).credentials(access, secret).build();
@@ -1293,6 +1305,7 @@ public class DataSourceService {
      * @throws BusinessException 任务不存在时抛出 45021
      */
     public Map<String, Object> runSync(long taskId) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ds_sync_task WHERE id = ?", taskId);
         if (rows.isEmpty()) {
             throw new BusinessException(45021, "同步任务不存在");

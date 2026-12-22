@@ -49,7 +49,7 @@
       >
         <div class="row-between">
           <div class="row" style="min-width: 0">
-            <span class="space-dot" :style="{ background: s.color || '#7C5CFC' }"></span>
+            <span class="space-dot" :style="{ backgroundColor: s.color || '#7C5CFC' }"></span>
             <span class="bold ellipsis" style="color: var(--text)">{{ s.name }}</span>
           </div>
           <div class="row" @click.stop>

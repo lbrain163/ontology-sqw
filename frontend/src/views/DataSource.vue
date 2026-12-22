@@ -212,7 +212,7 @@
           <div class="fs12 muted" style="margin-top: 4px">MySQL 填 jdbc:mysql://...；TDengine 填 REST 地址 http://host:6041；MQTT 填 mqtt://host:1883；MinIO 填 http://host:9000；文件系统填目录或文件绝对路径。</div>
         </div>
         <div class="field"><label>账号</label><input v-model="dsForm.user" class="txt" /></div>
-        <div class="field"><label>密码 / 密钥</label><input v-model="dsForm.password" class="txt" type="password" placeholder="编辑时留空保持原密码不变" /></div>
+        <div class="field"><label>密码 / 密钥</label><input v-model="dsForm.password" class="txt" type="password" placeholder="连接地址不变时，留空保留原密码" /></div>
         <div class="field full"><label>说明</label><input v-model="dsForm.desc" class="txt" /></div>
       </div>
       <template #footer>
@@ -441,7 +441,7 @@ async function loadAll() {
 // 数据源
 /** 数据源弹窗显隐状态 */
 const dsModal = ref(false)
-/** 数据源表单：id=0 表示新增，非 0 表示编辑；编辑时密码留空表示保持原密码 */
+/** 数据源表单：id=0 表示新增，非 0 表示编辑。 */
 const dsForm = reactive<any>({ id: 0, name: '', type: 'MySQL', url: '', user: '', password: '', desc: '' })
 
 /**

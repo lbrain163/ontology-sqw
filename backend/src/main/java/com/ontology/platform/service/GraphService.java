@@ -4,6 +4,7 @@ import com.ontology.platform.client.FusekiClient;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -69,6 +70,7 @@ public class GraphService {
     private final FusekiClient fuseki;
     /** 平台元数据库访问模板 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
 
     /**
      * 构造注入依赖。
@@ -76,9 +78,10 @@ public class GraphService {
      * @param fuseki Fuseki 客户端
      * @param jdbc   平台元数据库 JdbcTemplate
      */
-    public GraphService(FusekiClient fuseki, JdbcTemplate jdbc) {
+    public GraphService(FusekiClient fuseki, JdbcTemplate jdbc, PublicSandbox sandbox) {
         this.fuseki = fuseki;
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
     }
 
     /**
@@ -994,7 +997,11 @@ public class GraphService {
         if (query == null || query.isBlank()) {
             throw new BusinessException(41000, "SPARQL 查询语句不能为空");
         }
-        String upper = query.toUpperCase();
+        String upper = query.toUpperCase(java.util.Locale.ROOT);
+        // 公共实例只允许使用本地图库，禁止 SPARQL 联邦查询或加载外部数据集。
+        if (Pattern.compile("\\b(SERVICE|FROM)\\b").matcher(upper).find()) {
+            sandbox.requireCustomConnection();
+        }
         // 只读校验：拦截任何写操作关键字
         if (Pattern.compile("\\b(INSERT|DELETE|LOAD|CLEAR|DROP|CREATE|MOVE|COPY|ADD|WITH)\\b").matcher(upper).find()) {
             throw new BusinessException(41004, "仅允许执行只读 SPARQL 查询");

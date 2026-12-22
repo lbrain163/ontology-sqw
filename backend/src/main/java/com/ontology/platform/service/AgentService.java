@@ -8,6 +8,7 @@ import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
@@ -64,6 +65,7 @@ public class AgentService {
     private static final Logger log = LoggerFactory.getLogger(AgentService.class);
     /** JDBC 模板，用于读写智能体配置、会话、消息、工具调用、技能命中、工作流运行与工单表。 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
     /** AI 服务客户端，用于调用智能体对话、工作流执行、MCP 测试与模型测试接口。 */
     private final AiServiceClient aiClient;
     /** 审计服务，用于记录工具/MCP/Skill/模型/对话/工单等操作日志。 */
@@ -83,8 +85,9 @@ public class AgentService {
      * @param modelConfigService 模型配置服务
      */
     public AgentService(JdbcTemplate jdbc, AiServiceClient aiClient, AuditService auditService,
-                        WorkflowService workflowService, ModelConfigService modelConfigService) {
+                        WorkflowService workflowService, ModelConfigService modelConfigService, PublicSandbox sandbox) {
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
         this.aiClient = aiClient;
         this.auditService = auditService;
         this.workflowService = workflowService;
@@ -237,7 +240,7 @@ public class AgentService {
      * 新建或更新 MCP 服务配置。
      * <p>
      * 校验名称非空；transport 默认 SSE、auth 默认“无需鉴权”；更新时 secret 使用
-     * {@code COALESCE(NULLIF(?, ''), secret)}，即未传新密钥时保留原值；新建时状态初始化为 disconnected。
+     * 新密钥；沿用原地址且未传密钥时保留原值。新建时状态初始化为 disconnected。
      * 副作用：写入/更新 {@code agent_mcp}，记录审计日志“新增/更新 MCP 服务”。
      * 异常：{@link BusinessException}——43201（MCP 服务名称为空）。
      *
@@ -257,8 +260,10 @@ public class AgentService {
         String secret = JsonUtil.str(body, "secret");
         String tools = JsonUtil.str(body, "tools");
         if (id > 0) {
-            jdbc.update("UPDATE agent_mcp SET name=?, description=?, transport=?, endpoint=?, auth_type=?, secret=COALESCE(NULLIF(?, ''), secret), tools=? WHERE id=?",
-                    name, desc, trans, endpoint, auth, secret, tools, id);
+            // 先比对旧地址再更新，防止已保存的密钥被转发到新的服务。
+            jdbc.update("UPDATE agent_mcp SET name=?, description=?, transport=?, " +
+                            "secret=IF(BINARY endpoint=BINARY ?, COALESCE(NULLIF(?, ''), secret), ?), endpoint=?, auth_type=?, tools=? WHERE id=?",
+                    name, desc, trans, endpoint, secret, secret, endpoint, auth, tools, id);
         } else {
             jdbc.update("INSERT INTO agent_mcp (name, description, transport, endpoint, auth_type, secret, tools, status) VALUES (?,?,?,?,?,?,?,?)",
                     name, desc, trans, endpoint, auth, secret, tools, "disconnected");
@@ -299,6 +304,7 @@ public class AgentService {
      * @return 包含 ok、status、message、protocol、tools、elapsedMs 的测试结果
      */
     public Map<String, Object> testMcp(long id) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_mcp WHERE id = ?", id);
         if (rows.isEmpty()) {
             throw new BusinessException(43202, "MCP 服务不存在");
@@ -556,13 +562,13 @@ public class AgentService {
      * 查询模型配置列表。
      * <p>
      * 读取 {@code agent_model} 按 id 升序，映射字段：id、name、desc、role（role_type）、provider、endpoint、
-     * key（api_key）、temp（temperature）、ctx（context_len）、on（enabled 是否等于 1）。
+     * temp（temperature）、ctx（context_len）、on（enabled 是否等于 1）。不向浏览器返回密钥。
      * 只读操作，无副作用。
      *
      * @return 模型配置列表
      */
     public List<Map<String, Object>> listModels() {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_model ORDER BY id");
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, name, description, role_type, provider, endpoint, temperature, context_len, enabled FROM agent_model ORDER BY id");
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -572,7 +578,6 @@ public class AgentService {
             m.put("role", r.get("role_type"));
             m.put("provider", r.get("provider"));
             m.put("endpoint", r.get("endpoint"));
-            m.put("key", r.get("api_key"));
             m.put("temp", r.get("temperature"));
             m.put("ctx", r.get("context_len"));
             m.put("on", ((Number) r.get("enabled")).intValue() == 1);
@@ -585,7 +590,7 @@ public class AgentService {
      * 新建或更新模型配置。
      * <p>
      * 校验名称非空；若角色设为“默认”，先将其他记录的 role_type 从“默认”降级为“备用”，保证默认模型唯一；
-     * 更新时 api_key 使用 {@code COALESCE(NULLIF(?, ''), api_key)}，未传新密钥则保留原值；新建时默认启用。
+     * 仅沿用原地址且未传密钥时保留原值；新建时默认启用。
      * 副作用：可能批量更新其他模型的角色、写入/更新 {@code agent_model}，记录审计日志“接入模型/更新模型配置”。
      * 异常：{@link BusinessException}——43204（模型名称为空）。
      *
@@ -609,8 +614,9 @@ public class AgentService {
             jdbc.update("UPDATE agent_model SET role_type = '备用' WHERE role_type = '默认'");
         }
         if (id > 0) {
-            jdbc.update("UPDATE agent_model SET name=?, description=?, role_type=?, provider=?, endpoint=?, api_key=COALESCE(NULLIF(?, ''), api_key), temperature=?, context_len=? WHERE id=?",
-                    name, desc, role, provider, endpoint, key, temp, ctx, id);
+            jdbc.update("UPDATE agent_model SET name=?, description=?, role_type=?, provider=?, " +
+                            "api_key=IF(BINARY endpoint=BINARY ?, COALESCE(NULLIF(?, ''), api_key), ?), endpoint=?, temperature=?, context_len=? WHERE id=?",
+                    name, desc, role, provider, endpoint, key, key, endpoint, temp, ctx, id);
         } else {
             jdbc.update("INSERT INTO agent_model (name, description, role_type, provider, endpoint, api_key, temperature, context_len, enabled) VALUES (?,?,?,?,?,?,?,?,1)",
                     name, desc, role, provider, endpoint, key, temp, ctx);
@@ -650,6 +656,7 @@ public class AgentService {
      * @return 包含 ok、message、可能包含 latencyMs 的测试结果
      */
     public Map<String, Object> testModel(long id) {
+        sandbox.requireCustomConnection();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_model WHERE id = ?", id);
         if (rows.isEmpty()) {
             throw new BusinessException(43205, "模型配置不存在");
@@ -1313,7 +1320,7 @@ public class AgentService {
             m.put("name", r.get("name"));
             m.put("cat", r.get("category"));
             m.put("desc", r.get("description"));
-            m.put("conn", r.get("connection"));
+            m.put("conn", sandbox.enabled() ? "" : r.get("connection"));
             m.put("perms", r.get("permission"));
             m.put("limit", r.get("quota"));
             toolPayload.add(m);
@@ -1347,7 +1354,7 @@ public class AgentService {
         }
 
         // MCP 服务
-        List<Long> mcpIds = parseLongList(runtimeConfig.get("mcpIds"));
+        List<Long> mcpIds = sandbox.enabled() ? List.of() : parseLongList(runtimeConfig.get("mcpIds"));
         List<Map<String, Object>> mcpPayload = new ArrayList<>();
         for (Long mcpId : mcpIds) {
             List<Map<String, Object>> mcpRows = jdbc.queryForList("SELECT * FROM agent_mcp WHERE id = ?", mcpId);

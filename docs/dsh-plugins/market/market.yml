@@ -1,0 +1,5 @@
+- id: dsh-market
+  config:
+    allowRestart: false
+    findPluginCommand: false
+    policy: /etc/dsh-market/policy.json

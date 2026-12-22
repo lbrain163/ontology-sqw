@@ -1,0 +1,84 @@
+.dockerignore: OK
+Dockerfile: OK
+defend.tgz: OK
+energy: OK
+extension/audit.mjs: OK
+extension/cli.mjs: OK
+extension/dag/dag.json: OK
+extension/dag/dag.mjs: OK
+extension/index.mjs: OK
+extension/mcp/bridge.mjs: OK
+extension/package.json: OK
+extension/replay.mjs: OK
+extension/security.mjs: OK
+extension/state/store.mjs: OK
+profile/cordis.patch.yml: OK
+profile/cordis.yml: OK
+profile/package.json: OK
+profile/policy.json: OK
+tests/dag/dag.test.mjs: OK
+tests/dag/fixtures/catalog.json: OK
+tests/integration.py: OK
+tests/knowledge/metrics.yaml: OK
+tests/knowledge/ontology.yaml: OK
+tests/knowledge/rules.md: OK
+tests/mcp/bridge.test.mjs: OK
+tests/mock.mjs: OK
+tests/security.test.mjs: OK
+tests/state/store.test.mjs: OK
+verify: OK
+✔ fixed six-stage graph, ordered roles, timeout caps and no extra callbacks (5.209956ms)
+✔ only approved catalog keys and unambiguous aliases are accepted (1.382247ms)
+✔ approved single-source route doris (5.185013ms)
+✔ approved single-source route neo4j (3.193684ms)
+✔ approved single-source route mysql (5.987628ms)
+✔ question-first date and strict matching of explicit metrics and sites (3.995782ms)
+✔ absence of catalog, approval and transport is fail closed (1.373875ms)
+✔ mismatched, ambiguous and malformed results never reach summarization (6.119518ms)
+✔ only explicitly transient MCP errors are retried, once (2.958411ms)
+✔ deadline aborts the query signal before bounded retry (26.268093ms)
+✔ caller cancellation interrupts a query without retry (1.549675ms)
+✔ audit write failure stops dispatch and hides implementation errors (0.887819ms)
+✔ overlapping runs do not share context or trusted catalog changes (6.156355ms)
+✔ Each source uses its own endpoint and sends only bound read_metric arguments (38.248963ms)
+✔ Negotiated version and session apply only to that attempt, including best-effort cleanup (3.519994ms)
+✔ Blocked request fields and malformed parameters fail before any I/O (1.750065ms)
+✔ Unset server, URL or token is unconfigured, invalid administrator settings fail closed (1.394537ms)
+✔ HTTP redirect, denial and transient errors never follow redirects or trigger internal retries (6.203255ms)
+✔ Cancellation propagates to fetch and sanitized errors do not leak the abort reason (0.652437ms)
+✔ Incompatible handshakes and notification responses never reach tools/call (2.323216ms)
+✔ Bound the streamed bytes even without content-length, reject SSE and malformed UTF-8/JSON (5.203692ms)
+✔ Invalid envelopes, injected text, tool errors and mismatched rows never reach the caller (27.963517ms)
+✔ defend detector and local business policy reject untrusted input (17.955304ms)
+✔ secret and PII output are refused before persistence (6.807012ms)
+✔ no extra fields, paths or arbitrary scope input (2.249822ms)
+✔ only read-only, bounded approved files are consumed and revision changes isolate memory (50.932029ms)
+✔ budget reservations persist, settle exactly once and alert privately (7.232567ms)
+✔ scope isolation, last validated result only, invalid inputs denied (3.818754ms)
+✔ concurrent processes cannot overdraw (590.899564ms)
+ℹ tests 29
+ℹ suites 0
+ℹ pass 29
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1229.480003
+PASS DSH headless, registry, guard and hook counts OK
+PASS Reject duplicate observer HOOK_CONFLICT
+PASS No files KNOWLEDGE_MISSING
+PASS No endpoint MCP_UNCONFIGURED
+PASS Input guard INPUT_DENIED
+PASS No tool selection REQUEST_INVALID
+PASS Unknown site SITE_DENIED
+PASS doris SITE-A 2026-12-20 发电量为 42 kWh。
+PASS neo4j SITE-B 2026-12-20 告警数为 42 次。
+PASS mysql SITE-B 2026-12-20 完结工单数为 42 张。
+PASS Repeat approved scoped query SITE-B 2026-12-20 完结工单数为 42 张。
+PASS Isolate session MEMORY_EMPTY
+PASS Isolate workspace MEMORY_EMPTY
+PASS Isolate user MEMORY_EMPTY
+PASS Isolate tenant MEMORY_EMPTY
+PASS Budget session BUDGET_SESSION
+PASS Budget global BUDGET_GLOBAL
+PASS replay, callback and no raw credentials or denied prompt in persistent storage

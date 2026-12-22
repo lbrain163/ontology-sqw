@@ -7,7 +7,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -24,9 +26,9 @@ import java.util.Map;
  * <ul>
  *   <li>所有 {@code OPTIONS} 预检请求直接放行。</li>
  *   <li>非 {@code /api/} 路径（如静态资源）直接放行。</li>
- *   <li>登录接口 {@code /api/auth/login}、健康检查 {@code /api/health} 直接放行。</li>
+ *   <li>登录接口和容器内部健康检查直接放行，前端健康检查和图谱查询需要用户登录。</li>
  *   <li>内部接口：{@code /api/graph/sparql}、{@code /api/workflow/tools/workorder}、{@code /api/internal/**}
- *       直接放行，但会写入系统身份属性（租户优先取请求头 {@code X-Tenant-Id}）。</li>
+ *       只允许来自内部的调用，写入系统身份属性。系统管理接口仅允许 system 角色。</li>
  *   <li>Actuator、OpenAPI 文档（{@code /v3/api-docs}、{@code /swagger-ui}）直接放行。</li>
  * </ul>
  *
@@ -64,7 +66,8 @@ public class AuthFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
-        String path = request.getRequestURI();
+        // 按应用内路径鉴权，避免路径参数、重复斜线和编码导致与控制器匹配结果不一致。
+        String path = StringUtils.cleanPath(UrlPathHelper.defaultInstance.getPathWithinApplication(request));
         String method = request.getMethod();
         // 1. 预检请求（OPTIONS）直接放行，避免跨域预检被鉴权拦截
         if ("OPTIONS".equalsIgnoreCase(method)) {
@@ -73,15 +76,16 @@ public class AuthFilter extends OncePerRequestFilter {
         }
         // 2. 判断是否为 /api/ 接口路径
         boolean isApi = path.startsWith("/api/");
-        // 3. 识别内部接口（供 ai-service 智能体运行时等内部调用，无需登录令牌）
-        boolean internal = (path.equals("/api/graph/sparql") && request.getHeader("X-Public-Request") == null)
-                || path.equals("/api/workflow/tools/workorder")
-                || path.startsWith("/api/internal/");
-        // 4. 汇总免鉴权路径：登录、健康检查、内部接口、Actuator、OpenAPI/Swagger
-        boolean open = path.equals("/api/auth/login") || (path.equals("/api/health") && request.getHeader("X-Public-Request") == null) || internal
-                || path.startsWith("/actuator/") || path.startsWith("/v3/api-docs") || path.startsWith("/swagger-ui");
+        boolean frontend = request.getHeader("X-Public-Request") != null;
+        boolean callback = path.equals("/api/workflow/tools/workorder") || path.startsWith("/api/internal/");
+        if (frontend && callback) {
+            writeForbidden(response, "内部接口不对外开放");
+            return;
+        }
+        boolean internal = !frontend && (callback || path.equals("/api/graph/sparql"));
+        boolean open = path.equals("/api/auth/login") || (path.equals("/api/health") && !frontend) || internal;
 
-        // 5. 非 API 路径或命中放行规则：直接放行；内部接口额外注入系统身份上下文
+        // 内部回调单独注入系统上下文。
         if (!isApi || open) {
             if (internal) {
                 request.setAttribute("tenantId", headerOr(request, "X-Tenant-Id", "default"));
@@ -106,11 +110,19 @@ public class AuthFilter extends OncePerRequestFilter {
             writeUnauthorized(response, "访问令牌无效或已过期");
             return;
         }
-        // 8. 从请求头或令牌声明中解析上下文信息（请求头优先，便于内部透传/切换）
+        // 按签名令牌里的角色授权。变更 demo 账号角色不会提升已发放的只读令牌。
+        Object role = claims.get("roleCode");
+        if (!(role instanceof String code) || code.isBlank()) {
+            writeUnauthorized(response, "访问令牌缺少角色信息");
+            return;
+        }
+        if ((path.equals("/api/system") || path.startsWith("/api/system/")) && !"system".equals(code)) {
+            writeForbidden(response, "系统管理需要管理员权限");
+            return;
+        }
         // 只读账号仅放行浏览和图谱展开。
-        if ("readonly".equals(claims.get("roleCode")) || "demo".equals(claims.get("username"))) {
+        if ("readonly".equals(code)) {
             boolean permitted = ("GET".equals(method)
-                  && !path.startsWith("/api/system/")
                   && !path.startsWith("/api/datasource/")
                   && !path.startsWith("/api/audit/")
                   && !path.contains("/sessions")
@@ -118,22 +130,23 @@ public class AuthFilter extends OncePerRequestFilter {
                   && !path.startsWith("/api/agent/models"))
                   || ("POST".equals(method) && path.equals("/api/graph/expand"));
             if (!permitted) {
-                response.setStatus(403);
-                response.setContentType("application/json;charset=UTF-8");
-                response.getWriter().write(MAPPER.writeValueAsString(ApiResponse.error(40300, "演示访客仅可浏览，当前操作需要管理员权限")));
+                writeForbidden(response, "当前账号仅有浏览权限");
                 return;
             }
         }
-        String tenant = headerOr(request, "X-Tenant-Id", String.valueOf(claims.getOrDefault("tenantId", "default")));
-        String dataScope = headerOr(request, "X-Data-Scope", String.valueOf(claims.getOrDefault("dataScope", "全部数据")));
-        // 9. 将上下文写入请求属性，供 ContextUtil 读取
-        request.setAttribute("tenantId", tenant);
+        // 终端用户的租户和数据范围只取自签名声明，不能通过附加请求头扩大权限。
+        request.setAttribute("tenantId", String.valueOf(claims.getOrDefault("tenantId", "default")));
+        request.setAttribute("dataScope", String.valueOf(claims.getOrDefault("dataScope", "全部数据")));
         request.setAttribute("userId", String.valueOf(claims.getOrDefault("userId", "0")));
         request.setAttribute("username", String.valueOf(claims.getOrDefault("username", "用户")));
-        request.setAttribute("roleCode", String.valueOf(claims.getOrDefault("roleCode", "biz_user")));
-        request.setAttribute("dataScope", dataScope);
-        // 10. 鉴权通过，继续执行后续过滤器与业务逻辑
+        request.setAttribute("roleCode", code);
         filterChain.doFilter(request, response);
+    }
+
+    private void writeForbidden(HttpServletResponse response, String message) throws IOException {
+        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        response.setContentType("application/json;charset=UTF-8");
+        response.getWriter().write(MAPPER.writeValueAsString(ApiResponse.error(40300, message)));
     }
 
     /**

@@ -1,6 +1,6 @@
 # DeepSeek Harness 接入评估
 
-[项目首页](../README.md) · [现行架构](architecture.md)
+[项目首页](../README.md) · [现行架构](architecture.md) · [腾讯云 DSH 部署与访问](dsh.md)
 
 > **状态 · 历史独立实验，尚未接入共享 Demo。** 2026 年 12 月 19 日的实验使用临时合成台账，独立运行 DeepSeek Harness（下称 dsh）和项目的 MCP 客户端。仓库当前的业务请求不经过 dsh。
 

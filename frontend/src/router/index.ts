@@ -14,6 +14,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import MainLayout from '../layout/MainLayout.vue'
 import Login from '../views/Login.vue'
+import { useAuthStore } from '../stores/auth'
 
 /** 路由表定义 */
 const routes = [
@@ -71,23 +72,21 @@ const router = createRouter({
  * 全局前置守卫：登录态校验与页面标题设置。
  *
  * 逻辑：
- * 1. 目标路由非公开（!meta.public）且本地无 Token → 重定向到 /login，并携带 redirect 参数记录原目标地址；
- * 2. 已登录用户访问 /login → 重定向到 /overview；
+ * 1. 访问受保护页面时检查登录态，缺失则跳转登录页，并保留原目标地址；
+ * 2. 已登录用户访问登录页或无权限的页面时，返回总览；
  * 3. 放行时设置浏览器标题为「页面标题 · 能源 Ontology 智能平台」。
  *
  * @param to 即将进入的目标路由
  * @returns  true 放行，或返回重定向目标对象
  */
 router.beforeEach((to) => {
-  const token = localStorage.getItem('ontology_token')
-  if (!to.meta.public && !token) {
+  const auth = useAuthStore()
+  if (!to.meta.public && !auth.isLogin) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
-  if (token && ['/system','/audit','/datasource','/qa'].includes(to.path)) {
-    const u = JSON.parse(localStorage.getItem('ontology_user') || '{}')
-    if (u?.roleCode === 'readonly' || u?.username === 'demo') return { path: '/overview' }
-  }
-  if (to.path === '/login' && token) {
+  // 使用匹配记录的规范路径，确保大小写、结尾斜线等不同写法应用同一规则。
+  const path = to.matched[to.matched.length - 1]?.path || to.path
+  if (auth.isLogin && (to.name === 'login' || !auth.canVisit(path))) {
     return { path: '/overview' }
   }
   document.title = `${to.meta.title || '能源 Ontology 智能平台'} · 能源 Ontology 智能平台`

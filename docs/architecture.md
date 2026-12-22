@@ -21,7 +21,7 @@ flowchart LR
     AI -.-> Models["对话与向量模型"]
 ```
 
-共享演示在 Nginx 前增加了独立的只读入口。该入口只接受访客登录和演示所需的查询，具体访问方式见[在线演示](../README.md#在线演示)。
+共享演示通过独立网关转发前端和业务 API。前端按角色显示菜单，后端独立校验权限。系统管理只对系统管理员开放，具体访问方式见[在线演示](../README.md#在线演示)。
 
 默认启动 9 个常驻服务。图中省略了 Redis，后端目前会对它执行健康探测。`minio-init` 是一次性建桶任务，正常结束后会退出。EMQX、Kafka 和 Keycloak 分别属于 `iot`、`mq`、`auth` 扩展配置，默认关闭。
 
@@ -57,6 +57,6 @@ flowchart LR
 
 ## 接口约定与调试
 
-- 业务页面通过 [http.ts](../frontend/src/utils/http.ts) 发送请求。登录后受保护接口使用 Bearer JWT。[AuthFilter](../backend/src/main/java/com/ontology/platform/common/AuthFilter.java) 校验身份和访客权限。常规 JSON 响应包含 `code`、`message`、`data`，业务成功时 `code` 为 `0`。
+- 业务页面通过 [http.ts](../frontend/src/utils/http.ts) 发送请求。登录后受保护接口使用 Bearer JWT。[AuthFilter](../backend/src/main/java/com/ontology/platform/common/AuthFilter.java) 校验身份、系统管理权限和只读限制。常规 JSON 响应包含 `code`、`message`、`data`，业务成功时 `code` 为 `0`。
 - 对照响应头 `X-Trace-Id` 查找后端和 AI 服务的请求日志。后端 `GET /api/health` 汇总七项依赖检查。AI 服务 `GET /health` 中的 `llm_configured` 与 `embedding_configured` 仅表示配置状态，实际可用性需单独调用验证。
-- 自托管配置默认只允许从宿主机访问已映射的端口。[Nginx 配置](../frontend/nginx.conf) 还提供直达 AI 服务的开发代理，该路径不经过 Java 鉴权。对外部署时应限制开发代理、内部接口和数据服务的访问范围。
+- 自托管配置默认只允许从宿主机访问已映射的端口。[Nginx 配置](../frontend/nginx.conf) 阻止直接访问原生 AI 服务和内部回调路径。对外部署时应限制开发代理、内部接口和数据服务的访问范围。

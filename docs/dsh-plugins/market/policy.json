@@ -1,0 +1,16 @@
+{
+  "publicCatalog": false,
+  "userCatalogs": false,
+  "catalogs": [
+    {
+      "id": "community-snapshot",
+      "label": {"zh": "社区目录 · 2026-12-19", "en": "Community catalog · 2026-12-19"},
+      "file": "/etc/dsh-market/plugins.json"
+    }
+  ],
+  "telemetry": false,
+  "selfUpdate": false,
+  "comments": false,
+  "externalImages": false,
+  "sponsors": false
+}

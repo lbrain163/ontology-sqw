@@ -4,12 +4,16 @@ import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import com.ontology.platform.common.JwtUtil;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * 认证服务：处理用户登录校验、JWT 签发以及当前登录用户信息查询。
@@ -35,6 +39,7 @@ public class AuthService {
     private final JwtUtil jwtUtil;
     /** 审计服务，用于记录登录成功等操作日志。 */
     private final AuditService auditService;
+    private final Set<String> allowedLogins;
 
     /**
      * 构造认证服务。
@@ -42,11 +47,15 @@ public class AuthService {
      * @param jdbc         JDBC 模板
      * @param jwtUtil      JWT 工具
      * @param auditService 审计服务
+     * @param allowedLogins 共享部署允许登录的账号，逗号分隔。空值沿用数据库账号设置。
      */
-    public AuthService(JdbcTemplate jdbc, JwtUtil jwtUtil, AuditService auditService) {
+    public AuthService(JdbcTemplate jdbc, JwtUtil jwtUtil, AuditService auditService,
+                       @Value("${SQW_ALLOWED_LOGINS:}") String allowedLogins) {
         this.jdbc = jdbc;
         this.jwtUtil = jwtUtil;
         this.auditService = auditService;
+        this.allowedLogins = Arrays.stream(allowedLogins.split(","))
+                .map(String::trim).filter(name -> !name.isEmpty()).collect(Collectors.toUnmodifiableSet());
     }
 
     /**
@@ -76,9 +85,12 @@ public class AuthService {
         if (username.isEmpty() || password.isEmpty()) {
             throw new BusinessException(40101, "请输入账号和密码");
         }
+        if (!allowedLogins.isEmpty() && !allowedLogins.contains(username)) {
+            throw new BusinessException(40102, "账号或密码错误", 401);
+        }
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id, username, password_hash, name, org, role_code, data_scope, status FROM sys_user WHERE username = ?", username);
-        if (rows.isEmpty()) {
+        if (rows.isEmpty() || (!allowedLogins.isEmpty() && !username.equals(rows.get(0).get("username")))) {
             // 账号不存在时与密码错误返回相同提示，避免账号枚举
             throw new BusinessException(40102, "账号或密码错误", 401);
         }
@@ -92,6 +104,8 @@ public class AuthService {
         if (!hash.equals(String.valueOf(user.get("password_hash")))) {
             throw new BusinessException(40102, "账号或密码错误", 401);
         }
+        // 令牌及用户信息使用数据库中规范化的账号名。
+        username = String.valueOf(user.get("username"));
         String roleCode = String.valueOf(user.get("role_code"));
         String roleName = roleCode;
         // 查询角色中文名称，查不到则直接使用角色编码

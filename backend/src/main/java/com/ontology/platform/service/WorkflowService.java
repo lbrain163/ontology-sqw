@@ -9,6 +9,7 @@ import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
@@ -80,6 +81,7 @@ public class WorkflowService {
 
     /** JDBC 模板，用于访问工作流定义、版本、运行、节点运行、审核与智能体表。 */
     private final JdbcTemplate jdbc;
+    private final PublicSandbox sandbox;
     /** AI 服务客户端，用于以 SSE 方式调用工作流执行/恢复接口。 */
     private final AiServiceClient aiClient;
     /** 审计服务，用于记录工作流相关操作日志。 */
@@ -106,8 +108,9 @@ public class WorkflowService {
      * @param modelConfigService 模型配置服务
      */
     public WorkflowService(JdbcTemplate jdbc, AiServiceClient aiClient, AuditService auditService,
-                           ModelConfigService modelConfigService) {
+                           ModelConfigService modelConfigService, PublicSandbox sandbox) {
         this.jdbc = jdbc;
+        this.sandbox = sandbox;
         this.aiClient = aiClient;
         this.auditService = auditService;
         this.modelConfigService = modelConfigService;
@@ -889,7 +892,9 @@ public class WorkflowService {
         Map<String, Object> r = rows.get(0);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("run", runMap(r));
-        result.put("input", JsonUtil.parseMap(String.valueOf(r.get("input_json") == null ? "" : r.get("input_json"))));
+        Map<String, Object> input = JsonUtil.parseMap(String.valueOf(r.get("input_json") == null ? "" : r.get("input_json")));
+        sandbox.removeRuntimeConnections(input);
+        result.put("input", input);
         result.put("output", JsonUtil.parseMap(String.valueOf(r.get("output_json") == null ? "" : r.get("output_json"))));
         result.put("nodeRuns", nodeRuns(runId));
         result.put("approvals", approvalsByRun(runId));
@@ -1051,7 +1056,8 @@ public class WorkflowService {
         if (inputs == null) {
             inputs = new LinkedHashMap<>();
         }
-        // 注入模型配置：调用方已显式提供时不覆盖
+        sandbox.removeRuntimeConnections(inputs);
+        // 自托管时保留调用方显式提供的模型配置。
         if (!inputs.containsKey("model_config")) {
             inputs.put("model_config", modelConfigService.resolveForAgent(JsonUtil.str(inputs, "model")));
         }

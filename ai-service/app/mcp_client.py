@@ -32,6 +32,8 @@ from urllib.parse import urljoin
 
 import httpx
 
+from .config import settings
+
 logger = logging.getLogger("ai-service.mcp")
 
 # 客户端声明的 MCP 协议版本，握手时随 initialize 请求发送
@@ -42,6 +44,12 @@ class MCPError(Exception):
     """MCP 客户端异常：连接失败、协议错误、超时、JSON-RPC 错误等统一抛出本异常。"""
 
     pass
+
+
+def _require_mcp_enabled() -> None:
+    # 连接测试、工具发现和工作流共用此限制。HTTP RPC 还支持延迟创建客户端。
+    if settings.sqw_public_sandbox:
+        raise MCPError("公开演示环境未开放 MCP 连接和本地命令执行")
 
 
 def _sanitize_tool_name(name: str) -> str:
@@ -164,6 +172,7 @@ class MCPClient:
         异常：
             MCPError: endpoint 为空、连接失败、SSE 握手超时或协议握手失败。
         """
+        _require_mcp_enabled()
         if not self.endpoint:
             raise MCPError("MCP Endpoint 不能为空")
         if self._is_stdio():
@@ -328,6 +337,7 @@ class MCPClient:
     # ---------- JSON-RPC 请求 ----------
     async def _request(self, method: str, params: Dict[str, Any]) -> Any:
         """发送需要响应的 JSON-RPC 请求，按传输方式分发到对应实现。"""
+        _require_mcp_enabled()
         if self._is_stdio():
             return await self._stdio_rpc(method, params, notification=False)
         if self._is_sse_legacy():
@@ -336,6 +346,7 @@ class MCPClient:
 
     async def _notify(self, method: str, params: Dict[str, Any]) -> None:
         """发送无需响应的 JSON-RPC 通知（不携带 id，不等待结果）。"""
+        _require_mcp_enabled()
         if self._is_stdio():
             await self._stdio_rpc(method, params, notification=True)
         elif self._is_sse_legacy():
