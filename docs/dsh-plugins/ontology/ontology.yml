@@ -1,0 +1,6 @@
+- id: dsh-onto-backend
+  isolate: {tools: true, skills: true}
+- id: dsh-ontology-host
+  config:
+    enablePrompt: false
+    maxSearchResults: 20

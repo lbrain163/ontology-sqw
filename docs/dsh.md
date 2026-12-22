@@ -2,11 +2,13 @@
 
 [项目首页](../README.md) · [文档中心](README.md) · [插件清单与配置](dsh-plugins/README.md) · [接入评估](harness-evaluation.md)
 
-**2026-12-22 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上使用 DeepSeek Harness `0.3.0-rc.4`。先按用途选择配置。
+**2026-12-23 实机核对**　腾讯云北京的[演示服务器](../README.md#腾讯云服务器)上使用 DeepSeek Harness `0.3.0-rc.4`。先按用途选择配置。
 
 | 用途 | 配置与主机目录 | 入口和边界 |
 | --- | --- | --- |
 | 浏览器协作、模型对话、处理文档 | `web` · `/opt/deepseek-harness/deploy` | HTTPS 网关或 SSH 隧道，使用共享的 `/workspace`。下文的账号、模型、端口和维护命令均适用于 Web |
+| Web 本体建模与图谱 | [MonSp 和 zbb233](dsh-plugins/ontology/README.md) · Web 共享配置 | 侧栏打开 **dsh-onto** 与 **本体图谱** |
+| Java 研究工作区 | [独立 Java 服务](dsh-plugins/ontology/README.md#java-access) · `/opt/deepseek-harness/java-ontology` | 通过 SSH 隧道访问，独立登录，不发布端口 |
 | 本体查询流程与审计 | [`energy-ontology`](dsh-plugins/energy-ontology/README.md) · `/opt/deepseek-harness/energy-ontology` | 服务器上执行 `./energy check`。独立的 Headless 容器按次启动，无网络和 Web 入口。已通过模拟数据验收，尚未连接真实数据源与模型 |
 
 DSH Web 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `demo` 分支不会安装或更新 DSH。
@@ -65,6 +67,8 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 
 ## Web 已安装的插件
 
+**本体工具**　登录后从侧栏打开 **dsh-onto** 管理建模包，或打开 **本体图谱** 浏览合成数据。入口收起时查看 **更多**。独立 Java 服务没有公网端口，访问方式、版本和限制见[本体插件与独立 Java 服务](dsh-plugins/ontology/README.md)。
+
 打开 **插件 → 插件市场**，可使用 [dshmarket 1.88.8](dsh-plugins/market/README.md) 浏览和搜索离线目录、查看已安装的插件及其兼容性。Web 保留内网隔离，不支持直接从公网下载插件。
 
 刷新页面后，新建标准会话即可使用 [插件清单中的示例](dsh-plugins/README.md)。Web 已安装 JSON 规范化、CSV 转换和 Markdown 表格复制，另启用了随 DSH 提供的时间线和统计视图。使用 `/office` 可加载内置 Office 技能，服务端已配好 Python 文档库和中文字体。
@@ -75,7 +79,7 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
 | --- | --- |
 | 主机 | Ubuntu Server 24.04.4 LTS，x86-64 |
 | Compose 项目 | `deepseek-harness`，配置文件为 `/opt/deepseek-harness/deploy/compose.yaml` |
-| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r3` |
+| Web 服务 `harness` | npm 包 `@deepseek-ai/dsh@0.3.0-rc.4`，Node.js `v24.24.0`，使用 `web` 配置，镜像为 `sqw-dsh:0.3.0-rc.4-r4` |
 | 容器内安装位置 | `/opt/harness/node_modules/@deepseek-ai/dsh`，命令入口为 `/opt/harness/node_modules/.bin/dsh` |
 | 内部网络 | Web 监听 `172.29.83.10:3080`，模型转发服务 `router` 使用 `python:3.11-slim`，监听 `172.29.83.11:8081`。均未向宿主机发布端口 |
 | HTTPS 入口 | `deploy/web-edge/` 下的独立 Compose 项目 `dsh-edge` 将宿主机 TCP `3080` 映射至网关 `8443` |
@@ -88,7 +92,9 @@ DSH 在服务器上的目录均位于 `/opt/deepseek-harness/` 下。
 | `deploy/` | Compose 配置、`access`、转发程序 `gateway.py`、检查脚本和运维手册 `README.md` |
 | `deploy/build/` | 构建基础镜像 `r1` 的 Dockerfile、包清单和依赖锁文件 |
 | `deploy/extensions/20261222-r2/` | 原有 [Web 插件与 Office 依赖](dsh-plugins/README.md)的离线构建文件和测试 |
-| `deploy/extensions/20261222-r3/` | [市场安装包、目录与策略](dsh-plugins/market/README.md)、校验值、验收脚本及本次回退入口 |
+| `deploy/extensions/20261222-r3/` | [市场安装包、目录与策略](dsh-plugins/market/README.md)、校验值与历史脚本 |
+| `deploy/extensions/20261223-r4/` | [本体插件与验收](dsh-plugins/ontology/README.md)、当前 Web 回退入口 |
+| `java-ontology/` | 独立 DSH-Java 宿主、本体应用和专用 MySQL。与 Web 分开运维 |
 | `workspace/` | 挂载到容器 `/workspace`，供 DSH 读写。获授权的 `dsh-work` 组成员可直接编辑 |
 | `shared/` | `dsh-share` 组的文件交换区，未挂入容器。这里的文件不会自动出现在 Web 工作区 |
 | `deploy/state/` | 挂载到容器 `/home/node/.dsh`，持久化会话、凭据和偏好。Web 配置在 `profiles/web/cordis.patch.yml` |
@@ -109,7 +115,7 @@ cd /opt/deepseek-harness/deploy
 docker compose ps
 docker compose exec -T harness dsh --version
 docker compose exec -T harness node --version
-./extensions/20261222-r3/check-market
+./extensions/20261223-r4/check-market
 ./access --check
 ./check-routing
 docker compose -f web-edge/compose.yaml ps
