@@ -624,34 +624,40 @@ class WorkflowRunner:
         )
         system_text = _render_template(system_prompt, ctx)
         skill_prompt = variables.get("skill_prompt")
-        if isinstance(skill_prompt, str) and skill_prompt.strip():
-            # 找到最近的 Skill 祖先节点；contextSources 显式勾选时，未勾选的 Skill 节点不注入
-            skill_ancestor = next(
-                (
-                    aid
-                    for aid in reversed(self._ancestor_ids(node_id))
-                    if str((self.node_map.get(aid) or {}).get("type") or "").lower() in ("skill", "skills")
-                ),
-                "",
-            )
-            context_mode = str(config.get("contextMode") or config.get("context_mode") or "auto").strip().lower()
-            explicit_sources = config.get("contextSources")
-            if not isinstance(explicit_sources, list):
-                explicit_sources = None
-            skill_enabled = (
-                context_mode != "manual"
-                and (explicit_sources is None or not skill_ancestor or skill_ancestor in explicit_sources)
-            )
-            if skill_enabled:
-                system_text = f"{system_text}\n\n【已命中 Skills】\n{skill_prompt}"
+        has_skill_prompt = isinstance(skill_prompt, str) and bool(skill_prompt.strip())
+        # 找到最近的 Skill 祖先节点；contextSources 显式勾选时，未勾选的 Skill 节点不注入
+        skill_ancestor = next(
+            (
+                aid
+                for aid in reversed(self._ancestor_ids(node_id))
+                if str((self.node_map.get(aid) or {}).get("type") or "").lower() in ("skill", "skills")
+            ),
+            "",
+        )
+        context_mode = str(config.get("contextMode") or config.get("context_mode") or "auto").strip().lower()
+        explicit_sources = config.get("contextSources")
+        if not isinstance(explicit_sources, list):
+            explicit_sources = None
+        skill_enabled = (
+            context_mode != "manual"
+            and (explicit_sources is None or not skill_ancestor or skill_ancestor in explicit_sources)
+        )
+        if has_skill_prompt and skill_enabled:
+            system_text = f"{system_text}\n\n【已命中 Skills】\n{skill_prompt}"
+        # 存在 Skill 祖先节点或入口全局注入时都记录上下文来源，便于预览展示命中数量（包括 0 命中）
+        if skill_ancestor or has_skill_prompt:
             skill_label = str((self.node_map.get(skill_ancestor) or {}).get("label") or "已命中 Skills")
             matched_skills = variables.get("matched_skills")
+            if isinstance(matched_skills, list):
+                skill_count = len(matched_skills)
+            else:
+                skill_count = 1 if has_skill_prompt else 0
             sources_meta.append(
                 {
                     "nodeId": skill_ancestor,
                     "nodeType": "skill",
                     "label": skill_label,
-                    "count": len(matched_skills) if isinstance(matched_skills, list) else 1,
+                    "count": skill_count,
                     "enabled": skill_enabled,
                 }
             )
@@ -1008,6 +1014,8 @@ class WorkflowRunner:
             tool_keys = sorted({k for m in matched for k in (m.get("toolKeys") or [])})
             output = {
                 "matched": public_matched,
+                # 同时输出 matched_skills，供 LLM 节点上下文来源统计与变量覆盖（兼容旧字段 matched）
+                "matched_skills": public_matched,
                 "count": len(public_matched),
                 "skill_prompt": prompt,
                 "tool_keys": tool_keys,

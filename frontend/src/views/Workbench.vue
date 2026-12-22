@@ -321,6 +321,21 @@
                     <textarea v-model="selectedNode.data.config.userPrompt" class="txt" rows="3" placeholder="{{question}}"></textarea>
                   </div>
                   <div class="field mb12">
+                    <label>绑定 Skills（可选，可多选，留空不使用 Skill）</label>
+                    <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px">
+                      <label
+                        v-for="s in skills"
+                        :key="s.id"
+                        :title="s.trigger ? '触发条件：' + s.trigger : ''"
+                        style="display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 0; cursor: pointer"
+                      >
+                        <input type="checkbox" :value="s.id" v-model="selectedNode.data.config.skillIds" />
+                        {{ s.name }} <span class="muted">（{{ s.on ? '已启用' : '已停用' }}）</span>
+                      </label>
+                      <div v-if="!skills.length" class="fs12 muted">暂无 Skill，请先在「工具与模型 → Skills」中创建</div>
+                    </div>
+                  </div>
+                  <div class="field mb12">
                     <label>限定工具（可选，逗号分隔，留空使用智能体绑定工具）</label>
                     <input v-model="selectedNode.data.config.tools" class="txt" placeholder="如 kb_search, ontology_query, create_workorder" />
                   </div>
@@ -333,10 +348,30 @@
 
                 <template v-else-if="selectedNode.data.kind === 'skill'">
                   <div class="field mb12">
-                    <label>补充 Prompt（可选）</label>
-                    <textarea v-model="selectedNode.data.config.prompt" class="txt" rows="4" placeholder="在命中智能体绑定的 Skills 提示词基础上追加约束"></textarea>
+                    <label>绑定 Skills（可多选，仅匹配并注入勾选的 Skill）</label>
+                    <div style="max-height: 180px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px">
+                      <label
+                        v-for="s in skills"
+                        :key="s.id"
+                        :title="s.trigger ? '触发条件：' + s.trigger : ''"
+                        style="display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 0; cursor: pointer"
+                      >
+                        <input type="checkbox" :value="s.id" v-model="selectedNode.data.config.skillIds" />
+                        {{ s.name }}
+                        <span class="muted">（{{ s.on ? '已启用' : '已停用' }}）</span>
+                        <span v-if="s.trigger" class="muted" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">触发：{{ s.trigger }}</span>
+                      </label>
+                      <div v-if="!skills.length" class="fs12 muted">暂无 Skill，请先在「工具与模型 → Skills」中创建</div>
+                    </div>
+                    <div class="fs12 muted" style="margin-top: 4px">
+                      仅使用此处勾选的 Skill 定义，不会自动引入全局 Skills；未勾选则不注入 Skills。
+                    </div>
                   </div>
-                  <div class="note" style="margin-top: 0">对话智能体会自动按触发条件匹配已绑定的 Skills，并将命中提示词注入大模型节点；该节点可用于显式标记 Skill 生效位置或追加约束。</div>
+                  <div class="field mb12">
+                    <label>补充 Prompt（可选）</label>
+                    <textarea v-model="selectedNode.data.config.prompt" class="txt" rows="4" placeholder="在命中 Skill 提示词基础上追加约束"></textarea>
+                  </div>
+                  <div class="note" style="margin-top: 0">勾选的 Skills 会按触发条件匹配问题，命中后将提示词注入下游 LLM 节点；未命中时不会注入。</div>
                   <div class="field mb12">
                     <label>说明</label>
                     <input v-model="selectedNode.data.config.description" class="txt" />
@@ -1344,9 +1379,9 @@ function defaultNodeConfig(kind: string): any {
         description: '匹配本体对象类型与图谱实例',
       }
     case 'skill':
-      return { prompt: '', description: '按触发条件匹配智能体绑定的 Skills 并注入提示词' }
+      return { skillIds: [], prompt: '', description: '仅匹配并注入勾选的 Skills 提示词' }
     case 'agent_auto':
-      return { systemPrompt: '你是能源运营业务智能体，请根据用户问题自主调用工具获取真实数据并给出可执行建议。', userPrompt: '{{question}}', tools: '', model: '', description: '自主 Function Calling / MCP 工具调用' }
+      return { systemPrompt: '你是能源运营业务智能体，请根据用户问题自主调用工具获取真实数据并给出可执行建议。', userPrompt: '{{question}}', skillIds: [], tools: '', model: '', description: '自主 Function Calling / MCP 工具调用' }
     case 'tool':
       return { tool: 'create_workorder', priority: '高', assignee: '工程师甲', description: '调用工具并回写结果' }
     case 'condition':
@@ -1395,6 +1430,14 @@ function normalizeNode(raw: any, idx: number) {
   if (kind === 'ontology' && raw?.config && raw.config.mode === undefined) {
     const hasMatchConfig = (Array.isArray(raw.config.objectTypes) && raw.config.objectTypes.length > 0) || !!raw.config.keyword
     config.mode = hasMatchConfig ? 'match' : 'sparql'
+  }
+  // Skill 注入 / 自主智能体节点：统一 skillIds 数组，兼容旧配置 config.skills（对象数组或 ID 数组）
+  if (kind === 'skill' || kind === 'agent_auto') {
+    let ids: any[] = Array.isArray(config.skillIds) ? config.skillIds : []
+    if (!ids.length && Array.isArray(raw?.config?.skills)) {
+      ids = raw.config.skills.map((x: any) => (x && typeof x === 'object' ? x.id : x))
+    }
+    config.skillIds = Array.from(new Set(ids.map((n: any) => Number(n)).filter((n: number) => !Number.isNaN(n) && n > 0)))
   }
   return {
     id: String(raw?.id || `n_${idx}_${Date.now()}`),
@@ -1465,6 +1508,19 @@ function cleanConfig(kind: string, cfg: any) {
     if (!Array.isArray(copy.objectTypes)) copy.objectTypes = []
     copy.limit = Math.min(Math.max(Number(copy.limit) || 20, 1), 50)
     if (copy.keyword === undefined || copy.keyword === null) copy.keyword = '{{question}}'
+  }
+  // Skill 注入 / 自主智能体节点：规范化 skillIds；已绑定 ID 时移除旧 skills 快照，由后端按最新 Skill 定义解析
+  if (kind === 'skill' || kind === 'agent_auto') {
+    let ids: any[] = Array.isArray(copy.skillIds) ? copy.skillIds : []
+    if (!ids.length && Array.isArray(copy.skills)) {
+      ids = copy.skills.map((x: any) => (x && typeof x === 'object' ? x.id : x))
+    }
+    copy.skillIds = Array.from(new Set(ids.map((n: any) => Number(n)).filter((n: number) => !Number.isNaN(n) && n > 0)))
+    if (copy.skillIds.length) {
+      delete copy.skills
+    } else if (!(Array.isArray(copy.skills) && copy.skills.every((x: any) => x && typeof x === 'object' && x.id))) {
+      delete copy.skills
+    }
   }
   return copy
 }
@@ -2045,13 +2101,12 @@ async function runPromptPreview() {
   if (!selectedNode.value) return
   promptPreviewLoading.value = true
   try {
-    const enabledSkills = skills.value.filter((s: any) => s.on)
+    // 不再把全局启用 Skills 全部塞进 inputs，工作流仅通过 Skill 节点绑定的 skillIds 精确匹配
     const res = await http.post('/api/workflow/preview', {
       definition: buildGraph(),
       nodeId: selectedNode.value.id,
       inputs: {
         question: promptPreviewQuestion.value || '请分析当前告警并给出处置建议',
-        skills: enabledSkills,
       },
     })
     promptPreviewResult.value = res
