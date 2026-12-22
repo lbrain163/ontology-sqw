@@ -8,6 +8,7 @@
   - RAG 知识库问答（``/rag/ask``，SSE）；
   - 本体建模建议（``/ontology/suggest``）、知识抽取（``/extract``）；
   - 业务智能体对话（``/agent/chat``，SSE，委托 agent_runtime）；
+  - Skill 触发匹配测试（``/skills/test-match``）；
   - MCP 连接测试与工具发现（``/mcp/test``、``/mcp/tools``）；
   - 模型市场连通性测试（``/models/test``）；
   - 设备告警智能研判（``/alarm/judge``）。
@@ -55,7 +56,9 @@ from ..schemas import (
     OntologySuggestRequest,
     RagAskRequest,
     RecallRequest,
+    SkillTestRequest,
 )
+from ..skill_matcher import evaluate_skills
 from ..sse import error_event, sse_event
 from .. import vector_store
 
@@ -555,6 +558,78 @@ async def agent_chat(req: AgentChatRequest):
     """
     payload = req.model_dump(by_alias=True)
     return EventSourceResponse(run_agent_stream(payload), ping=15)
+
+
+@router.post("/skills/test-match")
+async def skills_test_match(req: SkillTestRequest):
+    """Skill 触发匹配测试接口（不调用大模型，仅执行规则匹配与打分）。
+
+    用于「AI 工作台」的 Skill 测试面板：输入问题与候选 Skill 列表，
+    返回最终命中的 Skill（含分数、排名、命中证据）以及每个 Skill 的诊断明细
+    （未命中原因：disabled / none / all / no_evidence / threshold / topk）。
+
+    参数：
+        req: 测试请求体（question、skills、可选 max_hits / min_score / trace_id）。
+
+    返回：
+        包含 code=0、question、matched、details、trace_id 的结果字典；
+        matched / details 中不返回完整 prompt 正文，仅返回 promptPreview。
+    """
+    result = evaluate_skills(
+        req.question,
+        req.skills,
+        max_hits=req.max_hits,
+        min_score=req.min_score,
+    )
+
+    def _public(skill: Dict[str, Any]) -> Dict[str, Any]:
+        """提取 Skill 的公开摘要字段，避免把完整 prompt 返回给前端。"""
+        trigger = str(skill.get("trigger") or skill.get("triggerCond") or skill.get("trigger_cond") or "")
+        prompt = str(skill.get("prompt") or "")
+        return {
+            "id": skill.get("id") or 0,
+            "name": str(skill.get("name") or "未命名 Skill"),
+            "trigger": trigger,
+            "promptPreview": prompt[:120],
+        }
+
+    matched = []
+    for item in result["matched"]:
+        entry = _public(item["skill"])
+        entry.update(
+            {
+                "score": item["score"],
+                "rank": item["rank"],
+                "priority": item.get("priority", 0),
+                "matchedBy": item["matchedBy"],
+            }
+        )
+        matched.append(entry)
+
+    details = []
+    for item in result["details"]:
+        entry = _public(item["skill"])
+        entry.update(
+            {
+                "score": item["score"],
+                "threshold": item["threshold"],
+                "matched": item["matched"],
+                "reason": item["reason"],
+                "priority": item.get("priority", 0),
+                "matchedBy": item["matchedBy"],
+            }
+        )
+        if item.get("rank") is not None:
+            entry["rank"] = item["rank"]
+        details.append(entry)
+
+    return {
+        "code": 0,
+        "question": req.question,
+        "matched": matched,
+        "details": details,
+        "trace_id": req.trace_id or "",
+    }
 
 
 @router.post("/mcp/test")

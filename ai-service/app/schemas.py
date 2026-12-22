@@ -245,6 +245,25 @@ class AgentChatRequest(BaseModel):
     trace_id: Optional[str] = None
 
 
+class SkillTestRequest(BaseModel):
+    """Skill 匹配测试请求体（工作台“测试匹配”调试面板使用）。
+
+    字段：
+        question: 待测试的用户问题。
+        skills: Skill 配置列表（与 AgentChatRequest.skills 结构一致，含 id/name/trigger/prompt/tools/
+            enabled/priority/min_score 等）。
+        max_hits: 可选，覆盖默认 TopK 数量（<=0 表示不限制）。
+        min_score: 可选，覆盖默认最低命中分数。
+        trace_id: 链路追踪 ID，可选。
+    """
+
+    question: str
+    skills: List[Dict[str, Any]] = Field(default_factory=list)
+    max_hits: Optional[int] = None
+    min_score: Optional[float] = None
+    trace_id: Optional[str] = None
+
+
 class McpTestRequest(BaseModel):
     """MCP 服务连接测试 / 工具发现请求体。
 

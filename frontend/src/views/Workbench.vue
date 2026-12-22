@@ -676,7 +676,10 @@
             <div class="card" style="box-shadow: none">
               <div class="card-title">
                 <span>Skills（{{ skills.length }}）</span>
-                <button class="btn btn-sm btn-primary" @click="openSkillModal()">＋ 新增 Skill</button>
+                <div class="row" style="gap: 8px">
+                  <button class="btn btn-sm" @click="openSkillTest()">测试匹配</button>
+                  <button class="btn btn-sm btn-primary" @click="openSkillModal()">＋ 新增 Skill</button>
+                </div>
               </div>
               <div class="table-wrap">
                 <table>
@@ -685,6 +688,7 @@
                       <th>名称</th>
                       <th>触发条件</th>
                       <th>关联工具</th>
+                      <th>优先级/阈值</th>
                       <th>状态</th>
                       <th style="width: 130px">操作</th>
                     </tr>
@@ -694,6 +698,7 @@
                       <td class="bold" style="color: var(--text)">{{ s.name }}</td>
                       <td class="fs12">{{ s.trigger || '—' }}</td>
                       <td class="fs12">{{ s.tools || '—' }}</td>
+                      <td class="fs12">P{{ s.priority ?? 0 }} / 阈值 {{ s.minScore ?? '默认' }}</td>
                       <td><button class="btn btn-xs" :class="s.on ? 'btn-green' : ''" @click="toggleSkill(s)">{{ s.on ? '已启用' : '已停用' }}</button></td>
                       <td>
                         <div class="actions">
@@ -702,7 +707,7 @@
                         </div>
                       </td>
                     </tr>
-                    <tr v-if="!skills.length"><td colspan="5"><div class="empty">暂无 Skill</div></td></tr>
+                    <tr v-if="!skills.length"><td colspan="6"><div class="empty">暂无 Skill</div></td></tr>
                   </tbody>
                 </table>
               </div>
@@ -890,19 +895,101 @@
       </template>
     </Modal>
 
-    <!-- Skill 弹窗：新增/编辑 Skill（名称、触发条件、Prompt、关联工具、启用状态） -->
+    <!-- Skill 弹窗：新增/编辑 Skill（名称、触发条件、Prompt、关联工具、优先级/阈值、启用状态） -->
     <Modal v-model="skillModal" :title="skillForm.id ? '编辑 Skill' : '新增 Skill'" width="wide">
       <div class="form-grid">
         <div class="field"><label>名称 *</label><input v-model="skillForm.name" class="txt" /></div>
-        <div class="field"><label>触发条件</label><input v-model="skillForm.trigger" class="txt" placeholder="如 当用户询问设备告警时" /></div>
+        <div class="field">
+          <label>触发条件</label>
+          <input
+            v-model="skillForm.trigger"
+            class="txt"
+            placeholder='如 当用户询问设备告警时 或 {"any":["诊断"],"all":["储能"],"none":["预测"],"regex":["告警编号\\d+"]}'
+          />
+        </div>
         <div class="field full"><label>说明</label><input v-model="skillForm.desc" class="txt" /></div>
         <div class="field full"><label>Prompt</label><textarea v-model="skillForm.prompt" class="txt" rows="3"></textarea></div>
         <div class="field"><label>关联工具</label><input v-model="skillForm.tools" class="txt" placeholder="逗号分隔" /></div>
+        <div class="field"><label>优先级（同分时高优先级优先）</label><input v-model="skillForm.priority" class="txt" type="number" min="0" /></div>
+        <div class="field"><label>最低命中分（留空使用默认 1.2）</label><input v-model="skillForm.minScore" class="txt" type="number" step="0.1" placeholder="如 1.2" /></div>
         <div class="field"><label>启用</label><label class="row" style="height: 32px"><input v-model="skillForm.on" type="checkbox" class="checkbox" /> 启用该 Skill</label></div>
       </div>
       <template #footer>
         <button class="btn" @click="skillModal = false">取消</button>
         <button class="btn btn-primary" :disabled="busy" @click="submitSkill">保存</button>
+      </template>
+    </Modal>
+
+    <!-- Skill 匹配测试弹窗：输入问题并选择候选 Skill，查看命中分数/证据与逐 Skill 诊断明细 -->
+    <Modal v-model="skillTestModal" title="Skill 匹配测试" width="wide">
+      <div class="form-grid">
+        <div class="field full">
+          <label>测试问题 *</label>
+          <input v-model="skillTestForm.question" class="txt" placeholder="输入用户问题，如：储能柜有哪些告警？" @keyup.enter="runSkillTest" />
+        </div>
+        <div class="field full">
+          <label>候选 Skill（不选默认全部已启用 Skill）</label>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 4px 0">
+            <label
+              v-for="s in skills"
+              :key="s.id"
+              :title="s.trigger"
+              style="display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer"
+            >
+              <input type="checkbox" :value="s.id" v-model="skillTestForm.skillIds" />
+              {{ s.name }}{{ s.on ? '' : '（已停用）' }}
+            </label>
+          </div>
+        </div>
+        <div class="field"><label>TopK（留空使用默认 2）</label><input v-model="skillTestForm.maxHits" class="txt" type="number" min="0" /></div>
+        <div class="field"><label>最低分覆盖（留空使用默认/技能配置）</label><input v-model="skillTestForm.minScore" class="txt" type="number" step="0.1" /></div>
+      </div>
+      <div v-if="skillTestResult" style="margin-top: 12px">
+        <div class="card-title"><span>命中结果（{{ skillTestResult.matched?.length || 0 }}）</span></div>
+        <div v-if="skillTestResult.matched?.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>排名</th><th>Skill</th><th>分数</th><th>命中证据</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in skillTestResult.matched" :key="m.id">
+                <td>#{{ m.rank }}</td>
+                <td class="bold" style="color: var(--text)">{{ m.name }}<div class="fs12 muted">{{ m.trigger }}</div></td>
+                <td>{{ m.score }}</td>
+                <td class="fs12">
+                  <span v-for="(e, i) in (m.matchedBy || [])" :key="i" class="tag" style="margin-right: 4px">
+                    {{ e.type }}: {{ e.term }}<template v-if="e.via"> → {{ e.via }}</template>（{{ e.weight }}）
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty" style="padding: 12px">没有 Skill 命中当前问题</div>
+        <div class="card-title" style="margin-top: 12px"><span>全部候选诊断（{{ skillTestResult.details?.length || 0 }}）</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Skill</th><th>分数</th><th>阈值</th><th>结果</th><th>原因 / 证据</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="d in skillTestResult.details" :key="d.id">
+                <td class="bold" style="color: var(--text)">{{ d.name }}</td>
+                <td>{{ d.score }}</td>
+                <td>{{ d.threshold }}</td>
+                <td><span class="tag" :class="d.matched ? 'green' : 'gray'">{{ d.matched ? '命中' : '未命中' }}</span></td>
+                <td class="fs12">
+                  {{ skillTestReason(d.reason) }}
+                  <template v-if="d.matchedBy?.length"> · {{ d.matchedBy.map((e) => e.type + ':' + e.term).join('，') }}</template>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="skillTestModal = false">关闭</button>
+        <button class="btn btn-primary" :disabled="skillTestBusy" @click="runSkillTest">{{ skillTestBusy ? '测试中…' : '开始测试' }}</button>
       </template>
     </Modal>
 
@@ -2065,21 +2152,36 @@ async function removeMcp(m: any) {
 }
 
 // Skill
-// Skill 弹窗状态与表单（id=0 表示新增）
+// Skill 弹窗状态与表单（id=0 表示新增；priority 为排序优先级，minScore 留空表示使用默认阈值 1.2）
 const skillModal = ref(false)
-const skillForm = reactive<any>({ id: 0, name: '', desc: '', trigger: '', prompt: '', tools: '', on: true })
+const skillForm = reactive<any>({ id: 0, name: '', desc: '', trigger: '', prompt: '', tools: '', on: true, priority: 0, minScore: '' })
 // 打开 Skill 弹窗：传入 s 为编辑，否则新增
 function openSkillModal(s?: any) {
-  Object.assign(skillForm, { id: s?.id || 0, name: s?.name || '', desc: s?.desc || '', trigger: s?.trigger || '', prompt: s?.prompt || '', tools: s?.tools || '', on: s ? !!s.on : true })
+  Object.assign(skillForm, {
+    id: s?.id || 0,
+    name: s?.name || '',
+    desc: s?.desc || '',
+    trigger: s?.trigger || '',
+    prompt: s?.prompt || '',
+    tools: s?.tools || '',
+    on: s ? !!s.on : true,
+    priority: s?.priority ?? 0,
+    minScore: s?.minScore ?? '',
+  })
   skillModal.value = true
 }
-// 保存 Skill：有 id 走 PUT 更新，否则 POST 新增
+// 保存 Skill：有 id 走 PUT 更新，否则 POST 新增；minScore 空值转为 null 交由后端使用默认阈值
 async function submitSkill() {
   if (!skillForm.name.trim()) return ElMessage.warning('请填写 Skill 名称')
   busy.value = true
   try {
-    if (skillForm.id) await http.put(`/api/agent/skills/${skillForm.id}`, { ...skillForm })
-    else await http.post('/api/agent/skills', { ...skillForm })
+    const payload = {
+      ...skillForm,
+      priority: Number(skillForm.priority) || 0,
+      minScore: skillForm.minScore === '' || skillForm.minScore === null ? null : Number(skillForm.minScore),
+    }
+    if (skillForm.id) await http.put(`/api/agent/skills/${skillForm.id}`, payload)
+    else await http.post('/api/agent/skills', payload)
     ElMessage.success('Skill 已保存')
     skillModal.value = false
     await loadAgentMeta()
@@ -2087,6 +2189,47 @@ async function submitSkill() {
     ElMessage.error(e?.message || '保存失败')
   } finally {
     busy.value = false
+  }
+}
+// Skill 匹配测试弹窗：输入问题并选择候选 Skill，查看命中结果与逐 Skill 诊断明细
+const skillTestModal = ref(false)
+const skillTestBusy = ref(false)
+const skillTestForm = reactive<any>({ question: '', skillIds: [], maxHits: '', minScore: '' })
+const skillTestResult = ref<any>(null)
+// 打开测试弹窗：重置表单与上次结果
+function openSkillTest() {
+  Object.assign(skillTestForm, { question: '', skillIds: [], maxHits: '', minScore: '' })
+  skillTestResult.value = null
+  skillTestModal.value = true
+}
+// 未命中原因码转中文说明，便于在诊断表中阅读
+function skillTestReason(reason: string) {
+  const map: Record<string, string> = {
+    '': '命中',
+    disabled: 'Skill 已禁用',
+    none: '被 none 条件排除',
+    all: '缺少 all 条件',
+    no_evidence: '未命中任何触发词/正则',
+    threshold: '分数低于阈值',
+    topk: '未进入 TopK 或被冲突收敛',
+  }
+  return map[reason] || reason || '—'
+}
+// 执行匹配测试：调用后端测试接口（后端转发 ai-service 规则匹配，不调用大模型）
+async function runSkillTest() {
+  if (!skillTestForm.question.trim()) return ElMessage.warning('请输入测试问题')
+  skillTestBusy.value = true
+  try {
+    const payload: any = { question: skillTestForm.question }
+    // 未勾选 Skill 时不传 skillIds，后端默认使用全部已启用 Skill
+    if (skillTestForm.skillIds.length) payload.skillIds = skillTestForm.skillIds
+    if (skillTestForm.maxHits !== '' && skillTestForm.maxHits !== null) payload.maxHits = Number(skillTestForm.maxHits)
+    if (skillTestForm.minScore !== '' && skillTestForm.minScore !== null) payload.minScore = Number(skillTestForm.minScore)
+    skillTestResult.value = await http.post('/api/agent/skills/test-match', payload)
+  } catch (e: any) {
+    ElMessage.error(e?.message || '测试失败')
+  } finally {
+    skillTestBusy.value = false
   }
 }
 // 切换 Skill 启用/停用状态

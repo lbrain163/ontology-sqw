@@ -639,7 +639,20 @@ class WorkflowRunner:
                 prompt = f"{prompt}\n\n{extra}".strip()
             # 对外公开的命中信息（不暴露完整 prompt 正文）
             public_matched = [
-                {k: m.get(k) for k in ("id", "name", "trigger", "tools", "promptPreview", "effect")}
+                {
+                    k: m.get(k)
+                    for k in (
+                        "id",
+                        "name",
+                        "trigger",
+                        "tools",
+                        "promptPreview",
+                        "effect",
+                        "score",
+                        "rank",
+                        "matchedBy",
+                    )
+                }
                 for m in matched
             ]
             # 汇总命中的内置工具键（去重并排序）
@@ -1333,7 +1346,20 @@ class WorkflowRunner:
                 matched = match_skills(question, skills)
                 if matched:
                     public_matched = [
-                        {k: m.get(k) for k in ("id", "name", "trigger", "tools", "promptPreview", "effect")}
+                        {
+                            k: m.get(k)
+                            for k in (
+                                "id",
+                                "name",
+                                "trigger",
+                                "tools",
+                                "promptPreview",
+                                "effect",
+                                "score",
+                                "rank",
+                                "matchedBy",
+                            )
+                        }
                         for m in matched
                     ]
                     # 无自主智能体节点时由工作流入口统一推送 skill 事件；否则由智能体节点内部推送
