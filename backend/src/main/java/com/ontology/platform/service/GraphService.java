@@ -180,101 +180,99 @@ public class GraphService {
         return key.trim().replaceAll("[^A-Za-z0-9_\\-]", "_");
     }
 
-    /**
-     * 发布本体 schema 到 Fuseki：同时写入当前 schema 命名图与版本命名图。
-     *
-     * <p>步骤：由快照构建三元组 -> 清空 urn:ontology:schema 与版本命名图 ->
-     * 若三元组非空则分别执行 INSERT DATA 写入两个命名图。
-     *
-     * @param version  版本号（决定版本命名图名）
-     * @param snapshot 本体快照（含 objects、relations）
-     */
-    public void publishSchema(String version, Map<String, Object> snapshot) {
-        String versionGraph = versionGraph(version);
-        String triples = buildSchemaTriples(snapshot);
-        // 先清空两个目标命名图，保证为全量覆盖发布
-        fuseki.update("CLEAR SILENT GRAPH <" + SCHEMA_GRAPH + ">");
-        fuseki.update("CLEAR SILENT GRAPH <" + versionGraph + ">");
-        if (!triples.isBlank()) {
-            // 同一份三元组分别写入当前 schema 图与版本归档图
-            fuseki.update(PREFIXES + "INSERT DATA { GRAPH <" + SCHEMA_GRAPH + "> { " + triples + " } }");
-            fuseki.update(PREFIXES + "INSERT DATA { GRAPH <" + versionGraph + "> { " + triples + " } }");
+    /** Replace both named graphs in one Fuseki transaction, then compare every projected triple. */
+    public void publishSchema(String version, Map<String,Object> snapshot) {
+        replaceGraphs(List.of(SCHEMA_GRAPH,versionGraph(version)),snapshot);
+    }
+
+    public void syncSchema(Map<String,Object> snapshot) {
+        replaceGraphs(List.of(SCHEMA_GRAPH),snapshot);
+    }
+
+    /** Repair stale live projections after failed edits, but only seed an archive when missing. */
+    public void initializeSchema(String version, Map<String,Object> live, Map<String,Object> archived) {
+        if (!matchesGraphs(List.of(SCHEMA_GRAPH),schemaTriples(live))) syncSchema(live);
+        String archive = versionGraph(version);
+        if (!graphExists(archive)) replaceGraphs(List.of(archive),archived);
+    }
+
+    private boolean graphExists(String graph) {
+        var result = fuseki.query("ASK { GRAPH <" + graph + "> { ?s ?p ?o } }");
+        if (result.size() != 1 || !result.get(0).containsKey("boolean"))
+            throw new BusinessException(50010, "无法核对图谱状态",502);
+        return Boolean.parseBoolean(result.get(0).get("boolean"));
+    }
+
+    private record Triple(String subject, String predicate, String value, boolean iri) {
+        String sparql() {
+            String object = iri ? "<" + value + ">" : "\"" + escapeLiteral(value) + "\"";
+            return "<" + subject + "> <" + predicate + "> " + object + " .\n";
         }
     }
 
-    /**
-     * 仅同步当前 schema 命名图（不涉及版本命名图）。
-     *
-     * <p>用于本体元数据每次编辑后的增量同步：清空 urn:ontology:schema 后重写全部三元组。
-     *
-     * @param snapshot 本体快照
-     */
-    public void syncSchema(Map<String, Object> snapshot) {
-        String triples = buildSchemaTriples(snapshot);
-        fuseki.update("CLEAR SILENT GRAPH <" + SCHEMA_GRAPH + ">");
-        if (!triples.isBlank()) {
-            fuseki.update(PREFIXES + "INSERT DATA { GRAPH <" + SCHEMA_GRAPH + "> { " + triples + " } }");
+    private void replaceGraphs(List<String> graphs, Map<String,Object> snapshot) {
+        var expected = schemaTriples(snapshot);
+        StringBuilder update = new StringBuilder();
+        for (String graph : graphs) update.append("CLEAR SILENT GRAPH <").append(graph).append("> ;\n");
+        update.append("INSERT DATA {\n");
+        for (String graph : graphs) {
+            update.append("GRAPH <").append(graph).append("> {\n");
+            for (var triple : expected) update.append(triple.sparql());
+            update.append("}\n");
         }
+        fuseki.update(update.append("}").toString());
+        if (!matchesGraphs(graphs,expected)) throw mismatch();
     }
 
-    /**
-     * 将本体快照转换为 SPARQL INSERT DATA 所需的三元组片段。
-     *
-     * <p>对象类型生成 {@code a owl:Class} 及 rdfs:label、om:code/parent/source/status/description；
-     * 关系生成 {@code a owl:ObjectProperty} 及 om:relationKey/subject/object/card/reversible/reverseName/
-     * description/status，并在起终点非空时附加 om:domain / om:range 指向对应类 URI。
-     * 所有字符串字面量均经 {@link #escapeLiteral} 转义。
-     *
-     * @param snapshot 本体快照
-     * @return 三元组文本（无外层 GRAPH 包裹）
-     */
-    @SuppressWarnings("unchecked")
-    private String buildSchemaTriples(Map<String, Object> snapshot) {
-        StringBuilder sb = new StringBuilder();
-        // 1. 对象类型 -> owl:Class
-        List<Map<String, Object>> objects = JsonUtil.listOfMaps(snapshot.get("objects"));
-        for (Map<String, Object> obj : objects) {
-            String code = JsonUtil.str(obj, "code");
-            if (code.isEmpty()) {
-                continue;
-            }
-            sb.append("<").append(classUri(code)).append("> a owl:Class ; ")
-                    .append("rdfs:label \"").append(escapeLiteral(JsonUtil.str(obj, "name"))).append("\" ; ")
-                    .append("om:code \"").append(escapeLiteral(code)).append("\" ; ")
-                    .append("om:parent \"").append(escapeLiteral(JsonUtil.str(obj, "parent"))).append("\" ; ")
-                    .append("om:source \"").append(escapeLiteral(JsonUtil.str(obj, "source"))).append("\" ; ")
-                    .append("om:status \"").append(escapeLiteral(JsonUtil.str(obj, "status"))).append("\" ; ")
-                    .append("om:description \"").append(escapeLiteral(JsonUtil.str(obj, "description"))).append("\" .\n");
+    private boolean matchesGraphs(List<String> graphs, Set<Triple> expected) {
+        String values = "<" + String.join("> <",graphs) + ">";
+        var rows = fuseki.query("SELECT ?g ?s ?p ?o (isIRI(?o) AS ?iri) WHERE { VALUES ?g { " + values
+            + " } GRAPH ?g { ?s ?p ?o } }");
+        var actual = new HashMap<String,Set<Triple>>();
+        for (String graph : graphs) actual.put(graph,new HashSet<>());
+        for (var row : rows) {
+            var triples = actual.get(row.get("g"));
+            if (triples == null || row.get("iri") == null) throw mismatch();
+            triples.add(new Triple(row.get("s"),row.get("p"),row.get("o"),Boolean.parseBoolean(row.get("iri"))));
         }
-        // 2. 对象关系 -> owl:ObjectProperty，并声明定义域/值域
-        List<Map<String, Object>> relations = JsonUtil.listOfMaps(snapshot.get("relations"));
-        for (Map<String, Object> rel : relations) {
-            String key = JsonUtil.str(rel, "relationKey");
-            if (key.isEmpty()) {
-                continue;
-            }
-            String subject = JsonUtil.str(rel, "subjectType");
-            String object = JsonUtil.str(rel, "objectType");
-            sb.append("<").append(relationUri(key)).append("> a owl:ObjectProperty ; ")
-                    .append("rdfs:label \"").append(escapeLiteral(JsonUtil.str(rel, "name"))).append("\" ; ")
-                    .append("om:relationKey \"").append(escapeLiteral(key)).append("\" ; ")
-                    .append("om:subject \"").append(escapeLiteral(subject)).append("\" ; ")
-                    .append("om:object \"").append(escapeLiteral(object)).append("\" ; ")
-                    .append("om:card \"").append(escapeLiteral(JsonUtil.str(rel, "cardinality"))).append("\" ; ")
-                    .append("om:reversible \"").append(JsonUtil.bool(rel, "reversible", true)).append("\" ; ")
-                    .append("om:reverseName \"").append(escapeLiteral(JsonUtil.str(rel, "reverseName"))).append("\" ; ")
-                    .append("om:description \"").append(escapeLiteral(JsonUtil.str(rel, "description"))).append("\" ; ")
-                    .append("om:status \"").append(escapeLiteral(JsonUtil.str(rel, "status"))).append("\" .\n");
-            if (!subject.isEmpty()) {
-                // 定义域：起点类型
-                sb.append("<").append(relationUri(key)).append("> om:domain <").append(classUri(subject)).append("> .\n");
-            }
-            if (!object.isEmpty()) {
-                // 值域：终点类型
-                sb.append("<").append(relationUri(key)).append("> om:range <").append(classUri(object)).append("> .\n");
-            }
+        return actual.values().stream().allMatch(expected::equals);
+    }
+
+    private static BusinessException mismatch() {
+        return new BusinessException(50010,"图谱回读与版本快照不一致",502);
+    }
+
+    private static void resource(Set<Triple> out, String uri, String owlType, Map<String,Object> row, String... properties) {
+        out.add(new Triple(uri,"http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "http://www.w3.org/2002/07/owl#" + owlType,true));
+        out.add(new Triple(uri,"http://www.w3.org/2000/01/rdf-schema#label",JsonUtil.str(row,"name"),false));
+        for (String key : properties) out.add(new Triple(uri,"urn:ontology:meta#" + key,JsonUtil.str(row,key),false));
+    }
+
+    private static String identifier(Map<String,Object> row, String field) {
+        String identifier = JsonUtil.str(row,field);
+        if (!identifier.matches("[\\p{L}\\p{N}_.:-]+")) throw new BusinessException(42011,"请核对本体标识：" + identifier);
+        return identifier;
+    }
+
+    /** Preserve the platform TBox projection. Full attributes and rules belong to the SQL snapshot. */
+    private static Set<Triple> schemaTriples(Map<String,Object> snapshot) {
+        Set<Triple> out = new java.util.LinkedHashSet<>();
+        for (var obj : JsonUtil.listOfMaps(snapshot.get("objects"))) {
+            resource(out,classUri(identifier(obj,"code")),"Class",obj,"code","parent","source","status","description");
         }
-        return sb.toString();
+        for (var rel : JsonUtil.listOfMaps(snapshot.get("relations"))) {
+            String uri = relationUri(identifier(rel,"relationKey"));
+            String subject = identifier(rel,"subjectType"), object = identifier(rel,"objectType");
+            resource(out,uri,"ObjectProperty",rel,"relationKey","reverseName","description","status");
+            out.add(new Triple(uri,"urn:ontology:meta#subject",subject,false));
+            out.add(new Triple(uri,"urn:ontology:meta#object",object,false));
+            out.add(new Triple(uri,"urn:ontology:meta#domain",classUri(subject),true));
+            out.add(new Triple(uri,"urn:ontology:meta#range",classUri(object),true));
+            out.add(new Triple(uri,"urn:ontology:meta#card",JsonUtil.str(rel,"cardinality"),false));
+            out.add(new Triple(uri,"urn:ontology:meta#reversible",String.valueOf(JsonUtil.bool(rel,"reversible",true)),false));
+        }
+        return out;
     }
 
     /**

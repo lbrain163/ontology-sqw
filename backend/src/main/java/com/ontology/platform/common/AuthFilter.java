@@ -42,6 +42,8 @@ public class AuthFilter extends OncePerRequestFilter {
     private static final ObjectMapper MAPPER = JsonUtil.mapper();
     /** JWT 工具，用于解析与校验访问令牌。 */
     private final JwtUtil jwtUtil;
+    @org.springframework.beans.factory.annotation.Value("${AUTO_MODEL_ENABLED:false}")
+    private boolean autoModelEnabled;
 
     /**
      * 构造器注入 JWT 工具。
@@ -76,6 +78,10 @@ public class AuthFilter extends OncePerRequestFilter {
         }
         // 2. 判断是否为 /api/ 接口路径
         boolean isApi = path.startsWith("/api/");
+        if (autoModelEnabled && path.startsWith("/api/pv/m1/")) {
+            writeForbidden(response, "请在 AI 辅助建模中选择数据源和业务表");
+            return;
+        }
         boolean frontend = request.getHeader("X-Public-Request") != null;
         boolean callback = path.equals("/api/workflow/tools/workorder") || path.startsWith("/api/internal/");
         if (frontend && callback) {

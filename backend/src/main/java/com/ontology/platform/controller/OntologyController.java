@@ -3,6 +3,7 @@ package com.ontology.platform.controller;
 import com.ontology.platform.common.ApiResponse;
 import com.ontology.platform.common.JsonUtil;
 import com.ontology.platform.service.OntologyService;
+import com.ontology.platform.service.automodel.VersionOperationService;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -30,13 +31,15 @@ public class OntologyController {
 
     /** 本体业务服务。 */
     private final OntologyService ontologyService;
+    private final VersionOperationService operations;
 
     /**
      * 构造器注入本体服务。
      *
      * @param ontologyService 本体业务服务
      */
-    public OntologyController(OntologyService ontologyService) {
+    public OntologyController(OntologyService ontologyService, VersionOperationService operations) {
+        this.operations = operations;
         this.ontologyService = ontologyService;
     }
 
@@ -87,7 +90,7 @@ public class OntologyController {
      */
     @PostMapping("/versions/{id}/publish")
     public ApiResponse<Map<String, Object>> publishVersion(@PathVariable long id) {
-        return ApiResponse.ok(ontologyService.publishVersion(id));
+        return ApiResponse.ok(operations.publish(id));
     }
 
     /**
@@ -100,7 +103,7 @@ public class OntologyController {
      */
     @PostMapping("/versions/{id}/rollback")
     public ApiResponse<Map<String, Object>> rollbackVersion(@PathVariable long id) {
-        return ApiResponse.ok(ontologyService.rollbackVersion(id));
+        return ApiResponse.ok(operations.rollback(id));
     }
 
     /**

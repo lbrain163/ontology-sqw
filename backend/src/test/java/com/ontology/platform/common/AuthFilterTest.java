@@ -29,6 +29,13 @@ class AuthFilterTest {
         filter = new AuthFilter(jwt);
     }
 
+    @Test void scopedModeRejectsTheUnscopedLegacyStart() throws Exception {
+        var token = login("admin", "admin", "system");
+        org.springframework.test.util.ReflectionTestUtils.setField(filter,"autoModelEnabled",true);
+        assertEquals(403,request(token,"POST","/api/pv/m1/jobs"));
+        assertEquals(200,request(token,"POST","/api/ontology/auto/jobs"));
+    }
+
     private String login(String allowed, String username, String role) {
         String password = UUID.randomUUID().toString();
         Map<String, Object> row = Map.of("id", 1L, "username", username, "role_code", role,

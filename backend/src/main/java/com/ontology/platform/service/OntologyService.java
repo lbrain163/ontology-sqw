@@ -5,6 +5,9 @@ import com.ontology.platform.client.AiServiceClient;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
+import com.ontology.platform.service.automodel.ModelAccess;
+import com.ontology.platform.service.automodel.OntologyWriteGuard;
+import com.ontology.platform.service.automodel.SnapshotValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -12,6 +15,8 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.sql.PreparedStatement;
 import java.sql.Statement;
@@ -51,6 +56,8 @@ public class OntologyService {
     private final AiServiceClient aiClient;
     /** 审计日志服务 */
     private final AuditService auditService;
+    private final ModelAccess access;
+    private final OntologyWriteGuard guard;
 
     /**
      * 构造注入依赖。
@@ -60,7 +67,10 @@ public class OntologyService {
      * @param aiClient     AI 服务客户端
      * @param auditService 审计日志服务
      */
-    public OntologyService(JdbcTemplate jdbc, GraphService graphService, AiServiceClient aiClient, AuditService auditService) {
+    public OntologyService(JdbcTemplate jdbc, GraphService graphService, AiServiceClient aiClient, AuditService auditService,
+                           ModelAccess access, OntologyWriteGuard guard) {
+        this.access = access;
+        this.guard = guard;
         this.jdbc = jdbc;
         this.graphService = graphService;
         this.aiClient = aiClient;
@@ -85,6 +95,7 @@ public class OntologyService {
         result.put("terms", count("ont_term"));
         result.put("enums", count("ont_enum"));
         result.put("currentVersion", currentVersion());
+        result.put("autoModelEnabled", access.enabled());
         return result;
     }
 
@@ -121,9 +132,24 @@ public class OntologyService {
      * @return 版本列表，含 id、version、status、release_date、note、operator、is_current、updated_at
      */
     public List<Map<String, Object>> versions() {
-        return jdbc.queryForList(
-                "SELECT id, version, status, release_date, note, operator, is_current, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at " +
-                        "FROM ont_version ORDER BY id DESC");
+        var versions = jdbc.queryForList("""
+            SELECT v.id,v.version,v.status,v.release_date,v.note,v.operator,v.is_current,
+                DATE_FORMAT(v.updated_at,'%Y-%m-%d %H:%i:%s') AS updated_at,
+                d.version_id AS draft_id,p.operation_type AS pending_action,
+                CASE WHEN v.status IN ('已发布','已归档') AND LENGTH(TRIM(v.snapshot_json)) > 0 THEN 1 ELSE 0 END AS has_snapshot
+            FROM ont_version v LEFT JOIN ont_auto_draft d ON d.version_id=v.id
+            LEFT JOIN ont_auto_operation p ON p.version_id=v.id AND p.state='pending'
+            ORDER BY v.id DESC
+            """);
+        for (var row : versions) {
+            row.put("autoModel",row.remove("draft_id") != null);
+            row.put("canRollback",JsonUtil.bool(row,"has_snapshot",false));
+            row.remove("has_snapshot");
+            Object action = row.remove("pending_action");
+            row.put("canRecover",action != null);
+            row.put("recoveryAction",action == null ? "" : action);
+        }
+        return versions;
     }
 
     /**
@@ -135,7 +161,9 @@ public class OntologyService {
      * @return 新建后的版本视图
      * @throws BusinessException 版本号为空或已存在时抛出 42010
      */
+    @Transactional
     public Map<String, Object> createVersion(Map<String, Object> body) {
+        guard.ensureWritable();
         String version = JsonUtil.str(body, "version");
         if (version.isEmpty()) {
             throw new BusinessException(42010, "版本号不能为空");
@@ -145,168 +173,11 @@ public class OntologyService {
         if (exists != null && exists > 0) {
             throw new BusinessException(42010, "版本号已存在：" + version);
         }
+        guard.ensureUniqueGraph(version,null);
         jdbc.update("INSERT INTO ont_version (version, status, release_date, note, operator, is_current) VALUES (?,?,?,?,?,0)",
                 version, "草稿", LocalDate.now().toString(), JsonUtil.str(body, "note"), ContextUtil.username());
         auditService.log("新建本体版本", version, "成功", JsonUtil.str(body, "note"));
         return versions().stream().filter(v -> version.equals(String.valueOf(v.get("version")))).findFirst().orElse(new LinkedHashMap<>());
-    }
-
-    /**
-     * 发布指定版本：对当前本体元模型生成快照 JSON，保存到版本记录并发布到 Fuseki。
-     *
-     * <p>步骤：读取当前全部本体数据生成 snapshot -> 更新该版本为「已发布」并写入 snapshot_json ->
-     * 将其他版本 is_current 置 0、当前版本置 1 -> 调用 {@link GraphService#publishSchema} 写入
-     * schema 命名图与版本命名图（urn:ontology:schema_v{version}）-> 记录审计日志。
-     *
-     * @param id 版本记录主键
-     * @return 发布后的版本视图
-     * @throws BusinessException 版本不存在时抛出 42011
-     */
-    public Map<String, Object> publishVersion(long id) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ont_version WHERE id = ?", id);
-        if (rows.isEmpty()) {
-            throw new BusinessException(42011, "版本不存在");
-        }
-        String version = String.valueOf(rows.get(0).get("version"));
-        // 生成当前本体全量快照并序列化存储，供后续回滚
-        Map<String, Object> snapshot = snapshot();
-        String json = JsonUtil.toJson(snapshot);
-        jdbc.update("UPDATE ont_version SET status = '已发布', release_date = ?, operator = ?, snapshot_json = ? WHERE id = ?",
-                LocalDate.now().toString(), ContextUtil.username(), json, id);
-        // 重置当前版本标记，仅保留本次发布版本为当前版本
-        jdbc.update("UPDATE ont_version SET is_current = 0");
-        jdbc.update("UPDATE ont_version SET is_current = 1 WHERE id = ?", id);
-        // 将快照三元组写入 Fuseki 的 schema 与版本命名图
-        graphService.publishSchema(version, snapshot);
-        auditService.log("发布本体版本", version, "成功", "写入 Fuseki schema 与 " + GraphService.versionGraph(version));
-        return versions().stream().filter(v -> ((Number) v.get("id")).longValue() == id).findFirst().orElse(new LinkedHashMap<>());
-    }
-
-    /**
-     * 回滚到指定版本：解析该版本保存的 snapshot_json，恢复元数据库并重新发布到 Fuseki。
-     *
-     * <p>副作用：清空并重建本体元模型表（见 {@link #restoreSnapshot}）、更新 ont_version 的
-     * is_current/status、调用 {@link GraphService#publishSchema} 重写 schema 命名图、记录审计日志。
-     *
-     * @param id 版本记录主键
-     * @return 回滚后的版本视图
-     * @throws BusinessException 版本不存在或该版本没有快照时抛出 42011
-     */
-    public Map<String, Object> rollbackVersion(long id) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ont_version WHERE id = ?", id);
-        if (rows.isEmpty()) {
-            throw new BusinessException(42011, "版本不存在");
-        }
-        Map<String, Object> row = rows.get(0);
-        String snapshotJson = row.get("snapshot_json") == null ? "" : String.valueOf(row.get("snapshot_json"));
-        // 未发布过的版本没有快照，无法回滚
-        if (snapshotJson.isBlank()) {
-            throw new BusinessException(42011, "该版本没有可回滚的快照，请先发布一次");
-        }
-        Map<String, Object> snapshot = JsonUtil.parseMap(snapshotJson);
-        // 按快照恢复元数据库中的本体定义
-        restoreSnapshot(snapshot);
-        String version = String.valueOf(row.get("version"));
-        jdbc.update("UPDATE ont_version SET is_current = 0");
-        jdbc.update("UPDATE ont_version SET is_current = 1, status = '已发布' WHERE id = ?", id);
-        // 重新发布该版本快照到 Fuseki schema 与版本命名图
-        graphService.publishSchema(version, snapshot);
-        auditService.log("回滚本体版本", version, "成功", "恢复快照并重写 schema 命名图");
-        return versions().stream().filter(v -> ((Number) v.get("id")).longValue() == id).findFirst().orElse(new LinkedHashMap<>());
-    }
-
-    /**
-     * 按快照恢复本体元模型（用于版本回滚）。
-     *
-     * <p>该操作在单个数据库事务中执行：先清空 ont_attribute、ont_relation、ont_rule、ont_dtype、
-     * ont_term、ont_enum_item、ont_enum、ont_object_type 全部数据，再按快照顺序重建对象类型及属性、
-     * 关系、规则、业务数据类型、术语、枚举及枚举项。
-     *
-     * @param snapshot 版本快照，包含 objects（含 attributes）、relations、rules、dtypes、terms、enums 列表
-     */
-    @Transactional
-    public void restoreSnapshot(Map<String, Object> snapshot) {
-        // 先清空所有本体元模型表（注意删除顺序：子表在前，对象类型表在后）
-        jdbc.update("DELETE FROM ont_attribute");
-        jdbc.update("DELETE FROM ont_relation");
-        jdbc.update("DELETE FROM ont_rule");
-        jdbc.update("DELETE FROM ont_dtype");
-        jdbc.update("DELETE FROM ont_term");
-        jdbc.update("DELETE FROM ont_enum_item");
-        jdbc.update("DELETE FROM ont_enum");
-        jdbc.update("DELETE FROM ont_object_type");
-        // 重建对象类型及其属性
-        for (Map<String, Object> obj : JsonUtil.listOfMaps(snapshot.get("objects"))) {
-            String code = JsonUtil.str(obj, "code");
-            if (code.isEmpty()) {
-                continue;
-            }
-            jdbc.update("INSERT INTO ont_object_type (code, name, parent, source, status, term, description) VALUES (?,?,?,?,?,?,?)",
-                    code, JsonUtil.str(obj, "name", code), JsonUtil.str(obj, "parent", "物理对象"),
-                    JsonUtil.str(obj, "source", "本体建模"), JsonUtil.str(obj, "status", "草稿"),
-                    JsonUtil.str(obj, "term"), JsonUtil.str(obj, "description"));
-            // 回查自增主键以关联属性
-            Long objectId = jdbc.queryForObject("SELECT id FROM ont_object_type WHERE code = ?", Long.class, code);
-            List<Map<String, Object>> attrs = JsonUtil.listOfMaps(obj.get("attributes"));
-            int idx = 0;
-            for (Map<String, Object> a : attrs) {
-                jdbc.update("INSERT INTO ont_attribute (object_type_id, attr_key, name, base_type, required_flag, cardinality, rule_expr, description, dtype_name, sort_order) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        objectId, JsonUtil.str(a, "attrKey", JsonUtil.str(a, "key")), JsonUtil.str(a, "name"),
-                        JsonUtil.str(a, "baseType", "String"), JsonUtil.str(a, "requiredFlag", "否"),
-                        JsonUtil.str(a, "cardinality", "1:1"), JsonUtil.str(a, "ruleExpr", "—"),
-                        JsonUtil.str(a, "description"), JsonUtil.str(a, "dtypeName"), JsonUtil.intVal(a, "sortOrder", idx));
-                idx++;
-            }
-        }
-        // 重建对象关系
-        for (Map<String, Object> rel : JsonUtil.listOfMaps(snapshot.get("relations"))) {
-            jdbc.update("INSERT INTO ont_relation (relation_key, name, subject_type, object_type, cardinality, reversible, reverse_name, description, target, status) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    JsonUtil.str(rel, "relationKey", "rel_" + System.currentTimeMillis()),
-                    JsonUtil.str(rel, "name"), JsonUtil.str(rel, "subjectType"), JsonUtil.str(rel, "objectType"),
-                    JsonUtil.str(rel, "cardinality", "1:N"), JsonUtil.bool(rel, "reversible", true) ? 1 : 0,
-                    JsonUtil.str(rel, "reverseName"), JsonUtil.str(rel, "description"),
-                    JsonUtil.str(rel, "target"), JsonUtil.str(rel, "status", "已发布"));
-        }
-        // 重建约束规则
-        for (Map<String, Object> r : JsonUtil.listOfMaps(snapshot.get("rules"))) {
-            jdbc.update("INSERT INTO ont_rule (name, rule_type, expression, level, enabled, ax_type, domain_type, range_type, dr_cond, join_type, fail_msg, description) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    JsonUtil.str(r, "name"), JsonUtil.str(r, "ruleType", "模型公理"), JsonUtil.str(r, "expression"),
-                    JsonUtil.str(r, "level", "warn"), JsonUtil.bool(r, "enabled", true) ? 1 : 0,
-                    JsonUtil.str(r, "axType"), JsonUtil.str(r, "domainType"), JsonUtil.str(r, "rangeType"),
-                    JsonUtil.str(r, "drCond"), JsonUtil.str(r, "joinType", "AND"), JsonUtil.str(r, "failMsg"),
-                    JsonUtil.str(r, "description"));
-        }
-        // 重建业务数据类型
-        for (Map<String, Object> d : JsonUtil.listOfMaps(snapshot.get("dtypes"))) {
-            jdbc.update("INSERT INTO ont_dtype (code, name, base_type, unit, total_digits, precision_num, min_val, max_val, min_len, max_len, regex_expr, date_format, format_name, enum_type, enum_source, status, description) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    JsonUtil.str(d, "code"), JsonUtil.str(d, "name"), JsonUtil.str(d, "baseType", "String"),
-                    JsonUtil.str(d, "unit"), JsonUtil.str(d, "totalDigits"), JsonUtil.str(d, "precisionNum"),
-                    JsonUtil.str(d, "minVal"), JsonUtil.str(d, "maxVal"), JsonUtil.str(d, "minLen"),
-                    JsonUtil.str(d, "maxLen"), JsonUtil.str(d, "regexExpr"), JsonUtil.str(d, "dateFormat"),
-                    JsonUtil.str(d, "formatName", "无校验"), JsonUtil.str(d, "enumType"),
-                    JsonUtil.str(d, "enumSource", "当前项目"), JsonUtil.str(d, "status", "启用"), JsonUtil.str(d, "description"));
-        }
-        // 重建术语
-        for (Map<String, Object> t : JsonUtil.listOfMaps(snapshot.get("terms"))) {
-            jdbc.update("INSERT INTO ont_term (name, definition, synonyms, related_object) VALUES (?,?,?,?)",
-                    JsonUtil.str(t, "name"), JsonUtil.str(t, "definition"), JsonUtil.str(t, "synonyms"), JsonUtil.str(t, "relatedObject"));
-        }
-        // 重建枚举及其枚举项（枚举项通过自增主键 enum_id 关联）
-        for (Map<String, Object> e : JsonUtil.listOfMaps(snapshot.get("enums"))) {
-            KeyHolder kh = new GeneratedKeyHolder();
-            String name = JsonUtil.str(e, "name");
-            jdbc.update(con -> {
-                PreparedStatement ps = con.prepareStatement("INSERT INTO ont_enum (name, description) VALUES (?,?)", Statement.RETURN_GENERATED_KEYS);
-                ps.setString(1, name);
-                ps.setString(2, JsonUtil.str(e, "description"));
-                return ps;
-            }, kh);
-            long enumId = kh.getKey() == null ? 0 : kh.getKey().longValue();
-            int idx = 0;
-            for (Object item : JsonUtil.parseList(JsonUtil.toJson(e.get("items")))) {
-                jdbc.update("INSERT INTO ont_enum_item (enum_id, item_value, sort_order) VALUES (?,?,?)", enumId, String.valueOf(item), idx++);
-            }
-        }
     }
 
     /**
@@ -317,6 +188,7 @@ public class OntologyService {
      *
      * @return 本体快照 Map
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> snapshot() {
         Map<String, Object> snap = new LinkedHashMap<>();
         // 1. 对象类型及其属性
@@ -365,7 +237,7 @@ public class OntologyService {
             rel.put("objectType", r.get("object_type"));
             rel.put("cardinality", r.get("cardinality"));
             // 数据库以 1/0 存储，快照中转为布尔
-            rel.put("reversible", ((Number) r.get("reversible")).intValue() == 1);
+            rel.put("reversible", JsonUtil.bool(r,"reversible",false));
             rel.put("reverseName", r.get("reverse_name"));
             rel.put("description", r.get("description"));
             rel.put("target", r.get("target"));
@@ -382,7 +254,7 @@ public class OntologyService {
             rule.put("ruleType", r.get("rule_type"));
             rule.put("expression", r.get("expression"));
             rule.put("level", r.get("level"));
-            rule.put("enabled", ((Number) r.get("enabled")).intValue() == 1);
+            rule.put("enabled", JsonUtil.bool(r,"enabled",false));
             rule.put("axType", r.get("ax_type"));
             rule.put("domainType", r.get("domain_type"));
             rule.put("rangeType", r.get("range_type"));
@@ -446,35 +318,48 @@ public class OntologyService {
         return snap;
     }
 
-    /**
-     * 将当前本体快照同步到 Fuseki 的 schema 命名图；失败仅记录警告，不影响元数据保存。
-     *
-     * <p>内部调用 {@link GraphService#syncSchema}，会先清空再重建 urn:ontology:schema 命名图。
-     */
-    public void syncSchemaSafe() {
-        try {
-            graphService.syncSchema(snapshot());
-        } catch (Exception e) {
-            log.warn("同步本体 schema 到 Fuseki 失败（不影响元数据保存）：{}", e.getMessage());
+    /** Multiple writes in an AI batch register one callback. Rollback never publishes partial edits. */
+    private void syncSchemaSafe() {
+        if (TransactionSynchronizationManager.getSynchronizations().stream().noneMatch(EditSync.class::isInstance)) {
+            TransactionSynchronizationManager.registerSynchronization(new EditSync());
         }
     }
 
-    /**
-     * 启动时将当前本体发布到 Fuseki。
-     *
-     * <p>若当前版本尚未保存 snapshot_json，则先补写当前快照；随后调用 {@link GraphService#publishSchema}
-     * 同时写入 schema 命名图与版本命名图。异常仅记录警告，不阻塞应用启动。
-     */
-    public void publishCurrentToFuseki() {
+    private final class EditSync implements TransactionSynchronization {
+        @Override
+        public void afterCommit() {
+            try {
+                // Read fresh definitions under the lock; a later commit may have won the race.
+                guard.syncCommittedEdit(() -> graphService.syncSchema(snapshot()));
+            } catch (RuntimeException ex) {
+                log.warn("本体编辑已提交，生效图同步失败，将在下次启动时核对：{}",ex.getClass().getSimpleName());
+            }
+        }
+    }
+
+    /** Reconcile the live graph and seed missing archives, except during pending operations. */
+    @Transactional
+    public void initializePublishedSchema() {
+        guard.ensureWritable();
+        var current = jdbc.queryForList("""
+            SELECT id,version,snapshot_json FROM ont_version
+            WHERE is_current=1 AND status='已发布' ORDER BY id DESC LIMIT 1
+            """);
+        if (current.isEmpty()) return;
+        var row = current.get(0);
+        guard.ensureUniqueGraph(JsonUtil.str(row,"version"),((Number)row.get("id")).longValue());
+        var live = snapshot();
+        String saved = JsonUtil.str(row,"snapshot_json");
+        if (saved.isEmpty()) {
+            saved = JsonUtil.toJson(live);
+            jdbc.update("UPDATE ont_version SET snapshot_json=? WHERE id=? AND (snapshot_json IS NULL OR snapshot_json='')",
+                saved,row.get("id"));
+        }
+        var archive = SnapshotValidator.read(saved);
         try {
-            Map<String, Object> snap = snapshot();
-            String version = currentVersion();
-            // 仅对缺失快照的当前版本补齐 snapshot_json，避免覆盖已有版本快照
-            jdbc.update("UPDATE ont_version SET snapshot_json = ? WHERE is_current = 1 AND (snapshot_json IS NULL OR snapshot_json = '')",
-                    JsonUtil.toJson(snap));
-            graphService.publishSchema(version, snap);
+            graphService.initializeSchema(JsonUtil.str(row,"version"),live,archive);
         } catch (Exception e) {
-            log.warn("初始化发布本体到 Fuseki 失败：{}", e.getMessage());
+            log.warn("图谱初始化未完成，请核对图谱服务状态");
         }
     }
 
@@ -556,7 +441,9 @@ public class OntologyService {
      * @return 保存后的对象视图
      * @throws BusinessException code 或名称为空时抛出 42000
      */
+    @Transactional
     public Map<String, Object> saveObject(Map<String, Object> body) {
+        guard.ensureWritable();
         String code = JsonUtil.str(body, "code");
         if (code.isEmpty()) {
             code = JsonUtil.str(body, "id");
@@ -675,7 +562,9 @@ public class OntologyService {
      * @param code 对象类型英文标识
      * @throws BusinessException 被关系引用时抛出 42001
      */
+    @Transactional
     public void deleteObject(String code) {
+        guard.ensureWritable();
         // 校验关系引用：存在以该对象为起点或终点的关系时禁止删除
         Integer rels = jdbc.queryForObject("SELECT COUNT(*) FROM ont_relation WHERE subject_type = ? OR object_type = ?", Integer.class, code, code);
         if (rels != null && rels > 0) {
@@ -713,7 +602,7 @@ public class OntologyService {
             rel.put("subject", r.get("subject_type"));
             rel.put("object", r.get("object_type"));
             rel.put("card", r.get("cardinality"));
-            rel.put("reversible", ((Number) r.get("reversible")).intValue() == 1);
+            rel.put("reversible", JsonUtil.bool(r,"reversible",false));
             rel.put("rev", r.get("reverse_name"));
             rel.put("desc", r.get("description"));
             rel.put("description", r.get("description"));
@@ -737,7 +626,9 @@ public class OntologyService {
      * @return 保存后的关系视图
      * @throws BusinessException 名称为空（42002）、起终点为空（42002）、可逆缺反向名（42002）、对象类型不存在（42005）
      */
+    @Transactional
     public Map<String, Object> saveRelation(String existingKey, Map<String, Object> body) {
+        guard.ensureWritable();
         String subject = JsonUtil.str(body, "subject");
         if (subject.isEmpty()) {
             subject = JsonUtil.str(body, "subjectType");
@@ -806,7 +697,9 @@ public class OntologyService {
      *
      * @param key 关系标识（relation_key）
      */
+    @Transactional
     public void deleteRelation(String key) {
+        guard.ensureWritable();
         jdbc.update("DELETE FROM ont_relation WHERE relation_key = ?", key);
         syncSchemaSafe();
         auditService.log("删除对象关系", key, "成功", "");
@@ -829,7 +722,7 @@ public class OntologyService {
             rule.put("type", r.get("rule_type"));
             rule.put("expr", r.get("expression"));
             rule.put("level", r.get("level"));
-            rule.put("on", ((Number) r.get("enabled")).intValue() == 1);
+            rule.put("on", JsonUtil.bool(r,"enabled",false));
             rule.put("axType", r.get("ax_type"));
             rule.put("domain", r.get("domain_type"));
             rule.put("range", r.get("range_type"));
@@ -855,7 +748,9 @@ public class OntologyService {
      * @return 保存后的规则视图
      * @throws BusinessException 规则名称为空时抛出 42003
      */
+    @Transactional
     public Map<String, Object> saveRule(long existingId, Map<String, Object> body) {
+        guard.ensureWritable();
         String name = JsonUtil.str(body, "name");
         if (name.isEmpty()) {
             name = JsonUtil.str(body, "id");
@@ -910,7 +805,9 @@ public class OntologyService {
      *
      * @param id 规则主键
      */
+    @Transactional
     public void deleteRule(long id) {
+        guard.ensureWritable();
         jdbc.update("DELETE FROM ont_rule WHERE id = ?", id);
         auditService.log("删除约束规则", String.valueOf(id), "成功", "");
     }
@@ -922,7 +819,9 @@ public class OntologyService {
      * @param enabled 目标启用状态
      * @return 更新后的规则视图
      */
+    @Transactional
     public Map<String, Object> toggleRule(long id, boolean enabled) {
+        guard.ensureWritable();
         jdbc.update("UPDATE ont_rule SET enabled = ? WHERE id = ?", enabled ? 1 : 0, id);
         auditService.log(enabled ? "启用约束规则" : "停用约束规则", String.valueOf(id), "成功", "");
         return listRules().stream().filter(r -> ((Number) r.get("id")).longValue() == id).findFirst().orElse(new LinkedHashMap<>());
@@ -977,7 +876,9 @@ public class OntologyService {
      * @return 保存后的数据类型视图
      * @throws BusinessException 名称/精度/正则校验失败时抛出 42006
      */
+    @Transactional
     public Map<String, Object> saveDtype(long existingId, Map<String, Object> body) {
+        guard.ensureWritable();
         String name = JsonUtil.str(body, "name");
         if (name.isEmpty()) {
             throw new BusinessException(42006, "业务数据名称不能为空");
@@ -1029,7 +930,9 @@ public class OntologyService {
      * @param id 数据类型主键
      * @throws BusinessException 被属性引用时抛出 42007
      */
+    @Transactional
     public void deleteDtype(long id) {
+        guard.ensureWritable();
         List<String> names = jdbc.queryForList("SELECT name FROM ont_dtype WHERE id = ?", String.class, id);
         if (!names.isEmpty()) {
             // 按数据类型名称统计属性引用数
@@ -1063,7 +966,9 @@ public class OntologyService {
      * @return 保存后的术语视图
      * @throws BusinessException 名称为空时抛出 42008
      */
+    @Transactional
     public Map<String, Object> saveTerm(long existingId, Map<String, Object> body) {
+        guard.ensureWritable();
         String name = JsonUtil.str(body, "name");
         if (name.isEmpty()) {
             throw new BusinessException(42008, "术语名称不能为空");
@@ -1094,7 +999,9 @@ public class OntologyService {
      *
      * @param id 术语主键
      */
+    @Transactional
     public void deleteTerm(long id) {
+        guard.ensureWritable();
         jdbc.update("DELETE FROM ont_term WHERE id = ?", id);
         auditService.log("删除术语", String.valueOf(id), "成功", "");
     }
@@ -1132,7 +1039,9 @@ public class OntologyService {
      * @return 保存后的枚举视图
      * @throws BusinessException 名称为空时抛出 42009
      */
+    @Transactional
     public Map<String, Object> saveEnum(long existingId, Map<String, Object> body) {
+        guard.ensureWritable();
         String name = JsonUtil.str(body, "name");
         if (name.isEmpty()) {
             throw new BusinessException(42009, "枚举名称不能为空");
@@ -1185,7 +1094,9 @@ public class OntologyService {
      *
      * @param id 枚举主键
      */
+    @Transactional
     public void deleteEnum(long id) {
+        guard.ensureWritable();
         jdbc.update("DELETE FROM ont_enum_item WHERE enum_id = ?", id);
         jdbc.update("DELETE FROM ont_enum WHERE id = ?", id);
         auditService.log("删除枚举", String.valueOf(id), "成功", "");
@@ -1235,7 +1146,9 @@ public class OntologyService {
      * @param body 包含 objects、relations、rules 列表的建议结果
      * @return 统计结果：objectsAdded、relationsAdded、rulesAdded
      */
+    @Transactional
     public Map<String, Object> applyAiSuggestions(Map<String, Object> body) {
+        guard.ensureWritable();
         int objectsAdded = 0;
         int relationsAdded = 0;
         int rulesAdded = 0;
