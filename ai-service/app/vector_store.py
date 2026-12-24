@@ -7,6 +7,7 @@
 表结构（``kb_chunk_vector``）：
 - ``tenant_id`` 租户隔离字段，``space_id`` 知识空间，``doc_id`` 文档，``chunk_id`` 切片 ID；
 - ``chunk_index`` 切片顺序，``content`` 切片文本，``embedding`` 为 ``vector(dim)`` 类型向量；
+- ``managed_qa`` 标记受控问答专用向量，旧数据默认为普通向量；
 - 索引 ``idx_kb_chunk_vector_space_doc`` 加速按租户/空间/文档过滤。
 
 主要流程：
@@ -20,8 +21,8 @@
   ``workflow.py``（kb 节点与 kb_search 工具）。
 """
 
-import json
 import logging
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import psycopg2
@@ -41,6 +42,7 @@ def _connect():
     return psycopg2.connect(settings.pgvector_dsn, connect_timeout=5)
 
 
+@lru_cache(maxsize=1)
 def ensure_schema() -> None:
     """确保 pgvector 扩展、向量表及查询索引存在（幂等）。
 
@@ -52,7 +54,7 @@ def ensure_schema() -> None:
     4. 提交事务。
 
     副作用：
-        会在数据库中执行 DDL；表/索引已存在时不产生变化。
+        仅缓存成功的迁移，避免每次检索都执行需要排他锁的 ALTER TABLE。
     """
     dim = int(settings.embedding_dim)
     with _connect() as conn:
@@ -69,9 +71,15 @@ def ensure_schema() -> None:
                     chunk_index INT NOT NULL DEFAULT 0,
                     content TEXT NOT NULL,
                     embedding vector({dim}),
+                    managed_qa BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """
+            )
+            # 现有表的历史切片未获受控使用授权，迁移时一律归为普通向量。
+            cur.execute(
+                "ALTER TABLE kb_chunk_vector ADD COLUMN IF NOT EXISTS "
+                "managed_qa BOOLEAN NOT NULL DEFAULT FALSE"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_kb_chunk_vector_space_doc "
@@ -109,6 +117,8 @@ def upsert_doc_vectors(
     space_id: int,
     doc_id: int,
     items: Iterable[Tuple[Optional[int], int, str, Sequence[float]]],
+    *,
+    managed_qa: bool = False,
 ) -> int:
     """整文档替换写入，保证重新索引幂等。
 
@@ -118,6 +128,7 @@ def upsert_doc_vectors(
         doc_id: 文档 ID。
         items: 可迭代的切片元组，每项为
             ``(chunk_id, chunk_index, content, embedding)``。
+        managed_qa: 仅受控服务经授权创建的向量标记为 true。
 
     返回：
         实际写入的切片行数。
@@ -137,13 +148,14 @@ def upsert_doc_vectors(
             chunk_id,
             chunk_index,
             content,
+            managed_qa,
             _vector_literal(embedding),
         )
         for chunk_id, chunk_index, content, embedding in items
     ]
     with _connect() as conn:
         with conn.cursor() as cur:
-            # 先删除该文档已有向量，确保整文档替换的幂等性
+            # 同文档切换模式也要移除旧切片，避免旧版本继续参与受控问答。
             cur.execute(
                 "DELETE FROM kb_chunk_vector WHERE tenant_id = %s AND doc_id = %s",
                 (tenant_id, doc_id),
@@ -154,11 +166,11 @@ def upsert_doc_vectors(
                     cur,
                     """
                     INSERT INTO kb_chunk_vector
-                        (tenant_id, space_id, doc_id, chunk_id, chunk_index, content, embedding)
+                        (tenant_id, space_id, doc_id, chunk_id, chunk_index, content, managed_qa, embedding)
                     VALUES %s
                     """,
                     rows,
-                    template="(%s, %s, %s, %s, %s, %s, %s::vector)",
+                    template="(%s, %s, %s, %s, %s, %s, %s, %s::vector)",
                     page_size=100,
                 )
         conn.commit()
@@ -171,6 +183,9 @@ def search(
     space_ids: Optional[Sequence[int]] = None,
     top_k: int = 5,
     threshold: float = 0.0,
+    *,
+    exact: bool = False,
+    managed_qa: bool = False,
 ) -> List[Dict[str, Any]]:
     """在 pgvector 中执行向量相似度检索。
 
@@ -183,6 +198,8 @@ def search(
         space_ids: 可选知识空间 ID 列表；非空时仅在这些空间内检索。
         top_k: 返回条数，内部会被限制在 1~50 之间。
         threshold: 相似度下限阈值，内部会被限制在 -1.0~1.0 之间。
+        exact: 小型知识库直接对所有候选行按相似度排序，避免近似索引漏召。
+        managed_qa: 受控向量和普通向量必须隔离检索。
 
     返回：
         命中列表，每项包含 ``chunk_id``、``doc_id``、``space_id``、``chunk_index``、
@@ -200,16 +217,23 @@ def search(
     sql = (
         "SELECT chunk_id, doc_id, space_id, chunk_index, content, "
         "1 - (embedding <=> %s::vector) AS score "
-        "FROM kb_chunk_vector WHERE tenant_id = %s AND embedding IS NOT NULL "
+        "FROM kb_chunk_vector WHERE tenant_id = %s AND managed_qa = %s AND embedding IS NOT NULL "
     )
-    params: List[Any] = [vec, tenant_id]
+    params: List[Any] = [vec, tenant_id, managed_qa]
     # 按知识空间过滤（space_id = ANY(数组)）
     if space_ids:
         sql += "AND space_id = ANY(%s) "
         params.append(list(space_ids))
     # 相似度阈值过滤 + 按余弦距离升序排序 + Top-K 限制
-    sql += "AND 1 - (embedding <=> %s::vector) >= %s ORDER BY embedding <=> %s::vector LIMIT %s"
-    params.extend([vec, threshold, vec, top_k])
+    sql += "AND 1 - (embedding <=> %s::vector) >= %s "
+    params.extend([vec, threshold])
+    if exact:
+        # score 是 1 - 余弦距离，按表达式排序不会走只扫描部分分区的 IVFFlat 索引。
+        sql += "ORDER BY score DESC, id LIMIT %s"
+    else:
+        sql += "ORDER BY embedding <=> %s::vector LIMIT %s"
+        params.append(vec)
+    params.append(top_k)
     try:
         with _connect() as conn:
             # 使用 RealDictCursor 以便按列名读取结果
@@ -260,19 +284,24 @@ def stats(tenant_id: str) -> Dict[str, Any]:
         tenant_id: 租户标识。
 
     返回：
-        正常时返回 ``{"chunks": 切片数, "docs": 去重文档数}``；
+        保留总量 chunks、docs，同时列出其中受控向量和文档的数量。
         查询失败时记录告警日志并返回 ``{"chunks": 0, "docs": 0, "error": 错误信息}``。
     """
     try:
+        ensure_schema()
         with _connect() as conn:
             with conn.cursor() as cur:
-                # 统计总切片数与不同文档数
                 cur.execute(
-                    "SELECT COUNT(*), COUNT(DISTINCT doc_id) FROM kb_chunk_vector WHERE tenant_id = %s",
+                    "SELECT COUNT(*), COUNT(DISTINCT doc_id), "
+                    "COUNT(*) FILTER (WHERE managed_qa), COUNT(DISTINCT doc_id) FILTER (WHERE managed_qa) "
+                    "FROM kb_chunk_vector WHERE tenant_id = %s",
                     (tenant_id,),
                 )
                 row = cur.fetchone()
-        return {"chunks": int(row[0] or 0), "docs": int(row[1] or 0)}
+        return {
+            "chunks": int(row[0] or 0), "docs": int(row[1] or 0),
+            "managed_qa_chunks": int(row[2] or 0), "managed_qa_docs": int(row[3] or 0),
+        }
     except Exception as exc:  # noqa: BLE001
         logger.warning("vector stats failed: %s", exc)
-        return {"chunks": 0, "docs": 0, "error": str(exc)}
+        return {"chunks": 0, "docs": 0, "managed_qa_chunks": 0, "managed_qa_docs": 0, "error": str(exc)}

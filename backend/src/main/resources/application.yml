@@ -9,6 +9,9 @@ server:
       force: true
 
 spring:
+  mvc:
+    async:
+      request-timeout: 180s
   application:
     name: ontology-backend
   datasource:

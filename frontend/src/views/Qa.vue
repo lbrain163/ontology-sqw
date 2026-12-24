@@ -89,7 +89,7 @@
               <div class="fs13 muted" style="margin-top: 6px; line-height: 1.8; max-width: 520px">
                 基于知识库检索增强回答，引用知识片段并标注来源。支持多轮追问，回答内容会持久化到当前会话。
               </div>
-              <div class="quick-chips" style="justify-content: center; margin-top: 16px">
+              <div v-if="statsReady" class="quick-chips" style="justify-content: center; margin-top: 16px">
                 <span v-for="q in quickQuestions" :key="q" class="quick-chip" @click="askQuick(q)">{{ q }}</span>
               </div>
             </div>
@@ -150,6 +150,9 @@
 
         <!-- 底部输入区：文本域（Enter 发送 / Shift+Enter 换行）+ 发送或停止生成按钮 + 当前检索配置提示 -->
         <div class="chat-input-box">
+          <div v-if="stats.managedQa" class="managed-notice">
+            仅可提交公开示例。硅基流动将处理检索问题，MiniMax 将处理问题、当前会话的相关历史及命中片段。
+          </div>
           <div class="chat-input-row">
             <textarea
               v-model="input"
@@ -192,6 +195,7 @@ const messages = ref<any[]>([])
 const spaces = ref<any[]>([])
 /** 问答统计数据（GET /api/qa/stats 返回：total、satisfaction、up、down、sessions） */
 const stats = ref<any>({})
+const statsReady = ref(false)
 /** 选中的知识空间 ID（空字符串表示全部知识空间） */
 const spaceId = ref('')
 /** 检索 TopK 配置（字符串形式，发送时转为数字，默认 5） */
@@ -204,12 +208,17 @@ const messagesEl = ref<HTMLElement | null>(null)
 let controller: AbortController | null = null
 
 /** 快捷示例问题列表 */
-const quickQuestions = [
+const quickQuestions = computed(() => stats.value.managedQa ? [
+  'ESS-02 的告警对应哪张工单？',
+  'PV-0088 发生了什么告警？',
+  'P0088 的电价是多少？',
+  '设备台账有哪些必填信息？',
+] : [
   '储能电站电池簇告警如何处置？',
   '光伏站点并网验收需要哪些资料？',
   '油机发电机组日常巡检周期与要点？',
   '能源站点设备台账应包含哪些属性？',
-]
+])
 
 /** 当前检索范围展示文案：未选空间显示「全部知识空间」，否则显示对应空间名称 */
 const spaceLabel = computed(() => {
@@ -252,6 +261,7 @@ async function loadSpaces() {
  */
 async function loadStats() {
   stats.value = (await http.get('/api/qa/stats')) || {}
+  statsReady.value = true
 }
 
 /**
@@ -382,6 +392,10 @@ function stopStreaming() {
 async function send() {
   const question = input.value.trim()
   if (!question || streaming.value) return
+  if (!statsReady.value) {
+    ElMessage.warning('请等待问答配置加载完成，若加载失败请刷新')
+    return
+  }
   input.value = ''
   const now = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -581,6 +595,12 @@ onMounted(loadAll)
   justify-content: center;
   text-align: center;
   padding: 20px;
+}
+.managed-notice {
+  margin-bottom: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.6;
 }
 .qa-chat .chat-input-box {
   padding: 12px 16px 14px;

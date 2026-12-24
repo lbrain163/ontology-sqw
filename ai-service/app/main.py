@@ -129,6 +129,7 @@ async def health():
     try:
         # 查询默认租户的向量切片与文档数量，验证 pgvector 连通性
         vector_stats = vector_store.stats("default")
+        vector_ok = "error" not in vector_stats
     except Exception as exc:  # noqa: BLE001
         vector_ok = False
         vector_stats = {"error": str(exc)}
@@ -137,6 +138,7 @@ async def health():
         "service": settings.service_name,
         "llm_configured": settings.llm_configured,
         "embedding_configured": settings.embedding_configured,
+        "managed_qa_configured": settings.managed_qa_configured,
         "llm_model": settings.llm_model,
         "embedding_model": settings.embedding_model,
         "pgvector": {"status": "UP" if vector_ok else "DOWN", **vector_stats},

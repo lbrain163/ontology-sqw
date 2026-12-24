@@ -90,7 +90,7 @@ public class OverviewService {
         int objectTypes = count("SELECT COUNT(*) FROM ont_object_type");
         int relations = count("SELECT COUNT(*) FROM ont_relation");
         int docs = count("SELECT COUNT(*) FROM kb_doc");
-        int chunks = intVal("SELECT COALESCE(SUM(chunk_count),0) FROM kb_doc");
+        int chunks = count("SELECT COUNT(*) FROM kb_chunk");
         int apps = count("SELECT COUNT(*) FROM app_def");
         int agents = count("SELECT COUNT(*) FROM biz_agent");
         int workflows = count("SELECT COUNT(*) FROM wf_def");

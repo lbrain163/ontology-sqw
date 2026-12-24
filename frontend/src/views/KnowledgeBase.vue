@@ -5,12 +5,12 @@
     <div class="page-head">
       <div>
         <div class="page-title">知识库</div>
-        <div class="page-desc">按业务空间组织设备手册、运维规程、技术标准等知识文件，上传后经 Tika 解析、切片并写入 pgvector 向量索引，供智能问答与 Agent 检索溯源。</div>
+        <div class="page-desc">按业务空间管理设备手册、运维规程和技术标准。文档完成向量索引后，可在智能问答中检索并查看来源。</div>
       </div>
       <div class="page-actions">
         <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
-        <button class="btn btn-sm" @click="openRecallModal">召回测试</button>
-        <button class="btn btn-sm btn-primary" @click="openSpaceModal()">＋ 新建知识库</button>
+        <button class="btn btn-sm" :disabled="!statsReady" @click="openRecallModal">召回测试</button>
+        <button class="btn btn-sm btn-primary" :disabled="!statsReady" @click="openSpaceModal()">＋ 新建知识库</button>
       </div>
     </div>
 
@@ -29,7 +29,7 @@
       <div class="kpi">
         <div class="kpi-label">知识切片</div>
         <div class="kpi-value num">{{ stats.chunks ?? '—' }}<small>片</small></div>
-        <div class="kpi-foot">切片大小 600 字 · 重叠 60 字</div>
+        <div class="kpi-foot">已向量化 {{ stats.vectorChunks ?? '—' }} 片</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">向量模型</div>
@@ -76,7 +76,7 @@
         <div class="row">
           <button class="btn btn-sm" :disabled="!selectedIds.length" @click="batchAction('publish')">批量发布（{{ selectedIds.length }}）</button>
           <button class="btn btn-sm btn-danger" :disabled="!selectedIds.length" @click="batchAction('delete')">批量删除</button>
-          <button class="btn btn-sm btn-primary" :disabled="!activeSpace" @click="openUploadModal">＋ 上传知识文件</button>
+          <button class="btn btn-sm btn-primary" :disabled="!activeSpace || !statsReady" @click="openUploadModal">＋ 上传知识文件</button>
         </div>
       </div>
 
@@ -91,6 +91,7 @@
         <select v-model="filters.status" style="width: 130px" @change="loadDocs">
           <option value="all">全部状态</option>
           <option value="处理中">处理中</option>
+          <option v-if="stats.managedQa" value="待复核">待复核</option>
           <option value="已索引">已索引</option>
           <option value="已发布">已发布</option>
           <option value="索引失败">索引失败</option>
@@ -129,7 +130,8 @@
               <td><span class="tag blue">{{ d.cat }}</span></td>
               <td>{{ d.version || '—' }}</td>
               <td>
-                <span class="tag" :class="statusClass(d.status)">{{ d.status }}</span>
+                <span v-if="d.hasOriginal === false" class="tag gray">未上传原件</span>
+                <span v-else class="tag" :class="statusClass(d.status)">{{ d.status }}</span>
               </td>
               <td class="num">{{ d.chunks ?? 0 }}</td>
               <td>{{ d.size || '—' }}</td>
@@ -137,7 +139,7 @@
               <td>
                 <div class="actions">
                   <button class="btn btn-xs btn-ghost" @click="openPreview(d)">预览</button>
-                  <button class="btn btn-xs" :disabled="reindexingId === d.id" @click="reindex(d)">{{ reindexingId === d.id ? '索引中...' : '重索引' }}</button>
+                  <button class="btn btn-xs" :disabled="!statsReady || reindexingId === d.id || d.hasOriginal === false" @click="reindex(d)">{{ reindexingId === d.id ? '索引中...' : '重索引' }}</button>
                   <button class="btn btn-xs" @click="openEditDoc(d)">编辑</button>
                   <button class="btn btn-xs btn-danger" @click="removeDoc(d)">删除</button>
                 </div>
@@ -149,7 +151,8 @@
           </tbody>
         </table>
       </div>
-      <div class="note">上传流程：MinIO 存储原始文件 → Tika 提取文本 → 按段落切片写入 kb_chunk → 调用 ai-service 调用 Embedding 模型写入 pgvector（kb_chunk_vector）；索引状态会实时回写文档状态与失败原因。</div>
+      <div class="note" v-if="stats.managedQa">未上传原件的演示记录无法检索。上传文件后，只有已复核的公开文档会提交给硅基流动进行向量化。</div>
+      <div class="note" v-else>上传后，系统将原件存入 MinIO，由 Tika 提取文本并切片，再将向量写入 pgvector。可在文档预览中查看索引结果。</div>
     </div>
 
     <!-- 上传知识文件弹窗：选择文件并填写元信息，提交后调用 submitUpload 以 FormData 上传并触发解析索引 -->
@@ -158,7 +161,14 @@
         <div class="field full">
           <label>选择文件 *</label>
           <input ref="fileInput" type="file" accept=".txt,.md,.markdown,.pdf,.doc,.docx,.csv,.json,.html,.htm" @change="onFileChange" />
-          <span class="hint">支持 TXT / Markdown / PDF / Word / CSV / JSON / HTML，最大 50MB；上传后将自动解析、切片与向量化。</span>
+          <span class="hint">支持 TXT / Markdown / PDF / Word / CSV / JSON / HTML，最大 50MB。</span>
+          <template v-if="stats.managedQa">
+            <span class="hint">仅上传公开示例。已复核样例自动交由硅基流动向量化，命中片段会发送给 MiniMax。其他文件默认仅在本地解析。</span>
+            <label v-if="stats.canApproveManaged">
+              <input v-model="uploadForm.managedApproved" type="checkbox" :disabled="!uploadForm.file" />
+              我已确认文件可公开，同意交由硅基流动向量化并用于 MiniMax 问答。
+            </label>
+          </template>
         </div>
         <div class="field">
           <label>文档名称 *</label>
@@ -185,7 +195,7 @@
       </div>
       <template #footer>
         <button class="btn" @click="uploadModal = false">取消</button>
-        <button class="btn btn-primary" :disabled="uploading" @click="submitUpload">{{ uploading ? '上传并索引中...' : '上传并索引' }}</button>
+        <button class="btn btn-primary" :disabled="uploading" @click="submitUpload">{{ uploading ? '上传中...' : stats.managedQa ? '上传' : '上传并索引' }}</button>
       </template>
     </Modal>
 
@@ -195,11 +205,15 @@
         <div class="row wrap mb12">
           <span class="tag blue">{{ previewData.doc.cat }}</span>
           <span class="tag">{{ previewData.doc.version }}</span>
-          <span class="tag" :class="statusClass(previewData.doc.status)">{{ previewData.doc.status }}</span>
-          <span class="muted fs12">共 {{ previewData.chunks.length }} 个切片（最多展示前 20 个） · 大小 {{ previewData.doc.size }} · 更新于 {{ previewData.doc.updated }}</span>
+          <span v-if="previewData.doc.hasOriginal === false" class="tag gray">未上传原件</span>
+          <span v-else class="tag" :class="statusClass(previewData.doc.status)">{{ previewData.doc.status }}</span>
+          <span class="muted fs12">共 {{ previewData.doc.chunks }} 个切片（最多展示前 20 个） · 大小 {{ previewData.doc.size }} · 更新于 {{ previewData.doc.updated }}</span>
         </div>
         <div class="note" style="margin-top: 0; margin-bottom: 12px">{{ previewData.doc.desc || '暂无文档说明' }}</div>
         <div v-if="previewData.doc.errorMsg" class="mb12 fs13" style="color: var(--red)">错误信息：{{ previewData.doc.errorMsg }}</div>
+        <div v-if="!previewData.chunks.length" class="empty">
+          {{ previewData.doc.hasOriginal === false ? '未上传原件，请先上传文档。' : '暂无切片内容' }}
+        </div>
         <div v-for="c in previewData.chunks" :key="c.index" class="card mb12" style="box-shadow: none; background: #fbfaff">
           <div class="row-between mb12" style="margin-bottom: 6px">
             <span class="tag">切片 #{{ c.index }}</span>
@@ -232,6 +246,7 @@
           <label>状态</label>
           <select v-model="editDocForm.status">
             <option value="处理中">处理中</option>
+            <option v-if="stats.managedQa" value="待复核">待复核</option>
             <option value="已索引">已索引</option>
             <option value="已发布">已发布</option>
             <option value="索引失败">索引失败</option>
@@ -255,6 +270,7 @@
 
     <!-- 知识召回测试弹窗：输入测试问题调用 /api/kb/recall，展示命中的知识片段与相似度 -->
     <Modal v-model="recallModal" title="知识召回测试" width="xwide">
+      <p v-if="stats.managedQa" class="note">请勿输入敏感信息，将使用硅基流动进行检索。</p>
       <div class="form-grid">
         <div class="field full">
           <label>测试问题 *</label>
@@ -268,10 +284,10 @@
           </select>
         </div>
         <div class="field">
-          <label>TopK / 阈值（可选，默认取空间配置）</label>
+          <label>TopK / 阈值（可选，{{ stats.managedQa ? '默认阈值 0.35' : '默认取空间配置' }}）</label>
           <div class="row">
             <input v-model="recallForm.topK" class="txt" style="width: 80px" placeholder="TopK" />
-            <input v-model="recallForm.threshold" class="txt" style="width: 110px" placeholder="阈值如 0.3" />
+            <input v-model="recallForm.threshold" class="txt" style="width: 110px" :placeholder="stats.managedQa ? '阈值 0.35' : '阈值如 0.3'" />
           </div>
         </div>
       </div>
@@ -321,7 +337,7 @@
         </div>
         <div class="field">
           <label>相似度阈值</label>
-          <input v-model="spaceForm.threshold" class="txt" placeholder="0.72" />
+          <input v-model="spaceForm.threshold" class="txt" :placeholder="String(defaultThreshold)" />
         </div>
         <div class="field">
           <label>向量模型</label>
@@ -368,6 +384,7 @@ const activeSpace = ref<any>(null)
 const docs = ref<any[]>([])
 /** 知识库统计数据（GET /api/kb/stats 返回：spaces、docs、chunks、embeddingModel） */
 const stats = ref<any>({})
+const statsReady = ref(false)
 /** 表格中勾选的文档 ID 集合（用于批量发布/删除） */
 const selectedIds = ref<number[]>([])
 
@@ -436,6 +453,7 @@ async function loadDocs() {
  */
 async function loadStats() {
   stats.value = (await http.get('/api/kb/stats')) || {}
+  statsReady.value = true
 }
 
 /**
@@ -501,13 +519,13 @@ const uploadModal = ref(false)
 /** 文件输入框 DOM 引用（用于重置已选文件） */
 const fileInput = ref<HTMLInputElement | null>(null)
 /** 上传表单数据：文件、文档名称、分类、版本、说明、关联对象 */
-const uploadForm = reactive<any>({ file: null as File | null, name: '', cat: '设备手册', version: 'V1.0', desc: '', objectName: '' })
+const uploadForm = reactive<any>({ file: null as File | null, name: '', cat: '设备手册', version: 'V1.0', desc: '', objectName: '', managedApproved: false })
 
 /**
  * 打开上传弹窗：重置表单为默认值并清空文件输入框。
  */
 function openUploadModal() {
-  Object.assign(uploadForm, { file: null, name: '', cat: '设备手册', version: 'V1.0', desc: '', objectName: '' })
+  Object.assign(uploadForm, { file: null, name: '', cat: '设备手册', version: 'V1.0', desc: '', objectName: '', managedApproved: false })
   if (fileInput.value) fileInput.value.value = ''
   uploadModal.value = true
 }
@@ -520,6 +538,7 @@ function onFileChange(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files && input.files[0] ? input.files[0] : null
   uploadForm.file = f
+  uploadForm.managedApproved = false
   if (f) {
     const base = f.name.replace(/\.[^.]+$/, '')
     if (!uploadForm.name) uploadForm.name = base
@@ -547,6 +566,7 @@ async function submitUpload() {
   try {
     const fd = new FormData()
     fd.append('file', uploadForm.file)
+    if (stats.value.canApproveManaged && uploadForm.managedApproved) fd.append('managedApproved', 'true')
     fd.append('name', uploadForm.name.trim())
     fd.append('cat', uploadForm.cat)
     fd.append('version', uploadForm.version || 'V1.0')
@@ -596,9 +616,18 @@ async function openPreview(d: any) {
  * @param d 文档记录
  */
 async function reindex(d: any) {
+  const approve = !!stats.value.canApproveManaged
+  if (approve) {
+    try {
+      await ElMessageBox.confirm(
+        `请确认「${d.name}」可以公开，同意交由硅基流动向量化并用于 MiniMax 问答。`,
+        '确认云端向量化', { confirmButtonText: '同意并重索引', type: 'warning' }
+      )
+    } catch { return }
+  }
   reindexingId.value = d.id
   try {
-    const res = await http.post(`/api/kb/docs/${d.id}/reindex`, {})
+    const res = await http.post(`/api/kb/docs/${d.id}/reindex${approve ? '?managedApproved=true' : ''}`, {})
     if (res?.status === '已索引') ElMessage.success(`重新索引完成，共 ${res.chunks ?? 0} 个切片`)
     else ElMessage.warning(`重索引状态：${res?.status} ${res?.errorMsg || ''}`)
     await Promise.all([loadDocs(), loadSpaces(), loadStats()])
@@ -748,8 +777,9 @@ async function runRecall() {
 // 知识库空间
 /** 知识空间弹窗显隐状态 */
 const spaceModal = ref(false)
+const defaultThreshold = computed(() => stats.value.managedQa ? 0.35 : 0.72)
 /** 知识空间表单：id=0 表示新建，非 0 表示编辑；cfg 字段平铺为 topK/threshold/model/rerank */
-const spaceForm = reactive<any>({ id: 0, name: '', desc: '', color: '#7C5CFC', topK: 5, threshold: 0.72, model: '', rerank: '开启' })
+const spaceForm = reactive<any>({ id: 0, name: '', desc: '', color: '#7C5CFC', topK: 5, threshold: defaultThreshold.value, model: '', rerank: '开启' })
 
 /**
  * 打开知识空间弹窗。
@@ -764,7 +794,7 @@ function openSpaceModal(s?: any) {
     desc: s?.desc || '',
     color: s?.color || '#7C5CFC',
     topK: s?.cfg?.topK ?? 5,
-    threshold: s?.cfg?.threshold ?? 0.72,
+    threshold: s?.cfg?.threshold ?? defaultThreshold.value,
     model: s?.cfg?.model || '',
     rerank: s?.cfg?.rerank || '开启',
   })
@@ -789,7 +819,7 @@ async function submitSpace() {
       color: spaceForm.color,
       cfg: {
         topK: Number(spaceForm.topK) || 5,
-        threshold: Number(spaceForm.threshold) || 0.72,
+        threshold: Number(spaceForm.threshold) || defaultThreshold.value,
         model: spaceForm.model,
         rerank: spaceForm.rerank,
       },

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.ontology.platform.client.AiServiceClient;
+import com.ontology.platform.config.PublicSandbox;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
@@ -61,6 +62,7 @@ public class QaService {
     private final AuditService auditService;
     /** 模型配置服务，用于解析对话模型配置、可用模型集合与默认 Embedding 配置。 */
     private final ModelConfigService modelConfigService;
+    private final PublicSandbox sandbox;
 
     /**
      * 构造问答服务。
@@ -71,11 +73,12 @@ public class QaService {
      * @param modelConfigService 模型配置服务
      */
     public QaService(JdbcTemplate jdbc, AiServiceClient aiClient, AuditService auditService,
-                     ModelConfigService modelConfigService) {
+                     ModelConfigService modelConfigService, PublicSandbox sandbox) {
         this.jdbc = jdbc;
         this.aiClient = aiClient;
         this.auditService = auditService;
         this.modelConfigService = modelConfigService;
+        this.sandbox = sandbox;
     }
 
     /**
@@ -89,8 +92,8 @@ public class QaService {
     public List<Map<String, Object>> listSessions() {
         return jdbc.queryForList(
                 "SELECT id, session_key, title, user_id, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at, " +
-                        "DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at FROM qa_session WHERE tenant_id = ? ORDER BY updated_at DESC LIMIT 50",
-                ContextUtil.tenantId());
+                        "DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at FROM qa_session WHERE tenant_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 50",
+                ContextUtil.tenantId(), ContextUtil.userId());
     }
 
     /**
@@ -146,7 +149,8 @@ public class QaService {
      */
     private Map<String, Object> sessionById(long id) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id, session_key, title, user_id, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at FROM qa_session WHERE id = ?", id);
+                "SELECT id, session_key, title, user_id, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at FROM qa_session WHERE id = ? AND tenant_id = ? AND user_id = ?",
+                id, ContextUtil.tenantId(), ContextUtil.userId());
         return rows.isEmpty() ? new LinkedHashMap<>() : rows.get(0);
     }
 
@@ -163,7 +167,8 @@ public class QaService {
     public List<Map<String, Object>> getMessages(long sessionId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id, session_id, role, content, reasoning, citations_json, model, trace_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at " +
-                        "FROM qa_message WHERE session_id = ? ORDER BY id", sessionId);
+                        "FROM qa_message WHERE session_id = ? AND session_id IN (SELECT id FROM qa_session WHERE tenant_id = ? AND user_id = ?) ORDER BY id",
+                sessionId, ContextUtil.tenantId(), ContextUtil.userId());
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -217,13 +222,14 @@ public class QaService {
         long sessionId = JsonUtil.lng(body, "sessionId", 0);
         // 传入的会话 ID 不存在时按新建会话处理
         if (sessionId > 0) {
-            Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM qa_session WHERE id = ?", Integer.class, sessionId);
+            Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM qa_session WHERE id = ? AND tenant_id = ? AND user_id = ?",
+                    Integer.class, sessionId, ContextUtil.tenantId(), ContextUtil.userId());
             if (exists == null || exists == 0) {
                 sessionId = 0;
             }
         }
         List<Map<String, Object>> history = new ArrayList<>();
-        if (sessionId == 0) {
+        if (sessionId <= 0) {
             // 新会话：以问题文本作为标题
             sessionId = insertSession(question);
         } else {
@@ -256,14 +262,18 @@ public class QaService {
         payload.put("tenant_id", ContextUtil.tenantId());
         payload.put("history", history);
         payload.put("trace_id", ContextUtil.traceId());
-        String requestedModel = JsonUtil.str(body, "model");
-        if (!requestedModel.isEmpty()) {
-            payload.put("model", requestedModel);
+        // 授权由服务器决定。即使 AI 侧已接入中继，后端未开启时仍不允许外发。
+        if (sandbox.enabled()) {
+            payload.put("managed_approved", sandbox.managedQa());
+        } else {
+            String requestedModel = JsonUtil.str(body, "model");
+            if (!requestedModel.isEmpty()) {
+                payload.put("model", requestedModel);
+            }
+            payload.put("model_config", modelConfigService.resolveForAgent(requestedModel));
+            payload.put("model_configs", modelConfigService.usableConfigs());
+            payload.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
         }
-        // 传递模型配置：请求指定模型优先，其次默认；同时附带可用模型集合与默认 Embedding 配置
-        payload.put("model_config", modelConfigService.resolveForAgent(requestedModel));
-        payload.put("model_configs", modelConfigService.usableConfigs());
-        payload.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
 
         StringBuilder answerBuf = new StringBuilder();
         // 模型思考过程累积（reasoning 事件），用于落库与 end 事件回填
@@ -382,11 +392,12 @@ public class QaService {
         if (messageId <= 0) {
             throw new BusinessException(44101, "缺少消息标识");
         }
-        if (sessionId <= 0) {
-            // 未传会话 ID 时，从消息记录反查所属会话
-            List<Long> ids = jdbc.queryForList("SELECT session_id FROM qa_message WHERE id = ?", Long.class, messageId);
-            sessionId = ids.isEmpty() ? 0 : ids.get(0);
+        List<Long> ids = jdbc.queryForList("SELECT m.session_id FROM qa_message m JOIN qa_session s ON s.id=m.session_id " +
+                        "WHERE m.id=? AND s.tenant_id=? AND s.user_id=?", Long.class, messageId, ContextUtil.tenantId(), ContextUtil.userId());
+        if (ids.isEmpty() || (sessionId > 0 && sessionId != ids.get(0))) {
+            throw new BusinessException(44102, "消息不存在");
         }
+        sessionId = ids.get(0);
         jdbc.update("INSERT INTO qa_feedback (message_id, session_id, rating, comment, user_id) VALUES (?,?,?,?,?)",
                 messageId, sessionId, rating, JsonUtil.str(body, "comment"), ContextUtil.userId());
         Map<String, Object> result = new LinkedHashMap<>();
@@ -417,6 +428,7 @@ public class QaService {
         result.put("up", (up == null ? 0 : up) + 86);
         result.put("down", (down == null ? 0 : down) + 3);
         result.put("sessions", (sessions == null ? 0 : sessions) + 12);
+        result.put("managedQa", sandbox.managedQa());
         // 满意度：基础 90 分，按真实点赞数最多上浮 8 分
         double satisfaction = 90.0 + Math.min(8.0, (up == null ? 0 : up) * 0.5);
         result.put("satisfaction", Math.round(satisfaction * 10) / 10.0);
