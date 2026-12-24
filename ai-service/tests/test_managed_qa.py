@@ -138,6 +138,7 @@ class ManagedQATests(IsolatedAsyncioTestCase):
         self.assertEqual(end["model"], "DeepSeek-Flash")
         self.assertEqual(end["trace_id"], "qa-test")
         self.assertEqual(end["citations"], events[2][1]["citations"])
+        self.assertEqual(end["citations"][0]["snippet"], self.calls[1][1]["snippets"][0])
         self.assertEqual([c["chunk_id"] for c in end["citations"]], [3])
 
     async def test_recall_and_no_match(self):
@@ -154,6 +155,7 @@ class ManagedQATests(IsolatedAsyncioTestCase):
         events = await self.ask()
         self.assertEqual(events[-1][0], "end")
         self.assertIn("未找到相关资料", events[-1][1]["content"])
+        self.assertEqual(events[-1][1]["model"], "")
         self.assertEqual(events[-1][1]["citations"], [])
         self.assertEqual([path for path, _ in self.calls], ["/embed", "/embed"])
 
