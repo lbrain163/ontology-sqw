@@ -929,6 +929,207 @@ public class WorkflowService {
      * @param out  SSE 输出流（可为 ByteArrayOutputStream 以丢弃输出）
      * @return 新建运行实例的 runId
      */
+    /**
+     * 预览指定 LLM 节点最终发给模型的内容（不调用大模型、不写运行记录）。
+     * <p>
+     * 处理逻辑：
+     * <ol>
+     *   <li>读取内联图定义（body.definition / body.graph）或按 defId 加载最新版本/草稿图；</li>
+     *   <li>校验图定义与 nodeId；</li>
+     *   <li>补齐 inputs 中的 model_config / model_configs / embedding_config 与 tenantId；</li>
+     *   <li>调用 ai-service {@code /api/ai/workflow/preview}，返回 system/user/messages、
+     *       上下文来源、模型解析信息与 warnings。</li>
+     * </ol>
+     * 只读操作，无数据库副作用。
+     *
+     * @param body 预览请求体：definition/graph 或 defId、nodeId、inputs（可含 question/model/skills）
+     * @return 包含 system、user、messages、model、modelSource、contextSources、contextCounts 等字段的预览结果
+     */
+    public Map<String, Object> previewPrompt(Map<String, Object> body) {
+        // 1. 解析工作流定义：优先内联图，其次按 defId 读取最新版本或草稿
+        Map<String, Object> definition = JsonUtil.asMap(body.get("definition"));
+        if (definition == null || definition.isEmpty()) {
+            definition = JsonUtil.asMap(body.get("graph"));
+        }
+        long defId = JsonUtil.lng(body, "defId", 0L);
+        if ((definition == null || definition.isEmpty()) && defId > 0) {
+            List<Map<String, Object>> verRows = jdbc.queryForList(
+                    "SELECT id, graph_json FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", defId);
+            if (!verRows.isEmpty()) {
+                definition = JsonUtil.parseMap(String.valueOf(verRows.get(0).get("graph_json")));
+            } else {
+                String graphJson = jdbc.queryForObject("SELECT graph_json FROM wf_def WHERE id = ?", String.class, defId);
+                definition = JsonUtil.parseMap(graphJson == null ? "" : graphJson);
+            }
+        }
+        if (definition == null || definition.isEmpty()) {
+            throw new BusinessException(43000, "缺少工作流定义或 defId");
+        }
+        String nodeId = JsonUtil.str(body, "nodeId");
+        if (nodeId.isEmpty()) {
+            throw new BusinessException(43001, "缺少要预览的节点 ID");
+        }
+        // 2. 图定义校验
+        Map<String, Object> validation = validateGraph(definition);
+        if (!Boolean.TRUE.equals(validation.get("valid"))) {
+            @SuppressWarnings("unchecked")
+            List<String> errors = (List<String>) validation.get("errors");
+            throw new BusinessException(43001, "图定义校验失败：" + String.join("；", errors));
+        }
+        // 2.1 解析 Skill 节点绑定的 skillIds 为完整 Skill 对象，供 ai-service 按配置精确匹配
+        enrichSkillBindings(definition);
+        // 3. 补齐输入上下文与模型/向量配置
+        Map<String, Object> inputs = JsonUtil.asMap(body.get("inputs"));
+        if (inputs == null) {
+            inputs = new LinkedHashMap<>();
+        }
+        if (JsonUtil.str(inputs, "question").isEmpty()) {
+            inputs.put("question", "请分析当前告警并给出处置建议");
+        }
+        if (!inputs.containsKey("model_config")) {
+            inputs.put("model_config", modelConfigService.resolveForAgent(JsonUtil.str(inputs, "model")));
+        }
+        if (!inputs.containsKey("model_configs")) {
+            inputs.put("model_configs", modelConfigService.usableConfigs());
+        }
+        if (!inputs.containsKey("embedding_config")) {
+            inputs.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
+        }
+        if (!inputs.containsKey("tenantId")) {
+            inputs.put("tenantId", ContextUtil.tenantId());
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("definition", definition);
+        payload.put("node_id", nodeId);
+        payload.put("inputs", inputs);
+        payload.put("trace_id", ContextUtil.traceId());
+        try {
+            JsonNode node = aiClient.postJsonRaw("/api/ai/workflow/preview", payload);
+            if (node.path("code").asInt(0) != 0) {
+                throw new BusinessException(43001, node.path("message").asText("Prompt 预览失败"));
+            }
+            Map<String, Object> result = JsonUtil.parseMap(node.toString());
+            if (result == null) {
+                result = new LinkedHashMap<>();
+            }
+            result.remove("code");
+            return result;
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(43001, "Prompt 预览失败：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 将工作流 Skill 节点绑定的 skillIds 解析为完整 Skill 对象并写入节点 config.skills。
+     * <p>
+     * 工作流画布上的 Skill 节点只保存 {@code skillIds}（数字数组），执行/预览时按最新
+     * {@code agent_skill} 数据解析，避免 Skill 提示词变更后工作流仍使用旧快照；同时支持
+     * 兼容旧配置：若 {@code skillIds} 为空但 {@code config.skills} 中仅存 ID 数组，也会解析；
+     * 若 {@code config.skills} 已是完整对象数组则原样保留。未绑定任何 Skill 时不做处理。
+     *
+     * @param definition 工作流图定义（原地修改 nodes[].config.skills）
+     */
+    private void enrichSkillBindings(Map<String, Object> definition) {
+        if (definition == null) {
+            return;
+        }
+        Object nodesObj = definition.get("nodes");
+        if (!(nodesObj instanceof List)) {
+            return;
+        }
+        for (Object nObj : (List<?>) nodesObj) {
+            // 直接操作原始 Map，避免 JsonUtil.asMap 返回副本导致写入的 config.skills 不生效
+            if (!(nObj instanceof Map)) {
+                continue;
+            }
+            Map<?, ?> node = (Map<?, ?>) nObj;
+            Object typeObj = node.get("type");
+            String type = typeObj == null ? "" : String.valueOf(typeObj).toLowerCase();
+            // 支持 Skill 注入节点与自主智能体节点（两者均支持 config.skills 绑定）
+            if (!("skill".equals(type) || "skills".equals(type) || "agent_auto".equals(type)
+                    || "tool_agent".equals(type) || "autonomous".equals(type) || "auto_agent".equals(type))) {
+                continue;
+            }
+            Object cfgObj = node.get("config");
+            if (!(cfgObj instanceof Map)) {
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> config = (Map<String, Object>) cfgObj;
+            List<Long> ids = new ArrayList<>();
+            // 1) 优先解析 skillIds 数组
+            Object idsObj = config.get("skillIds");
+            if (idsObj instanceof List) {
+                for (Object x : (List<?>) idsObj) {
+                    try {
+                        long id = Long.parseLong(String.valueOf(x).trim());
+                        if (id > 0 && !ids.contains(id)) {
+                            ids.add(id);
+                        }
+                    } catch (Exception ignored) {
+                        // 忽略非法 ID
+                    }
+                }
+            }
+            // 2) 兼容旧字段：config.skills 仅存 ID（数字/字符串）时按 ID 解析
+            Object skillsObj = config.get("skills");
+            if (ids.isEmpty() && skillsObj instanceof List) {
+                for (Object x : (List<?>) skillsObj) {
+                    if (x instanceof Number || x instanceof String) {
+                        try {
+                            long id = Long.parseLong(String.valueOf(x).trim());
+                            if (id > 0 && !ids.contains(id)) {
+                                ids.add(id);
+                            }
+                        } catch (Exception ignored) {
+                            // 忽略非法 ID
+                        }
+                    }
+                }
+            }
+            if (ids.isEmpty()) {
+                // 未绑定具体 Skill：保留已有 config.skills（可能为旧配置的完整对象数组）
+                continue;
+            }
+            StringBuilder placeholders = new StringBuilder();
+            for (int i = 0; i < ids.size(); i++) {
+                if (i > 0) {
+                    placeholders.append(",");
+                }
+                placeholders.append("?");
+            }
+            List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT * FROM agent_skill WHERE id IN (" + placeholders + ")", ids.toArray());
+            Map<Long, Map<String, Object>> byId = new LinkedHashMap<>();
+            for (Map<String, Object> r : rows) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", r.get("id"));
+                m.put("name", r.get("name"));
+                m.put("desc", r.get("description"));
+                m.put("trigger", r.get("trigger_cond"));
+                m.put("prompt", r.get("prompt"));
+                m.put("tools", r.get("tools"));
+                m.put("on", ((Number) r.get("enabled")).intValue() == 1);
+                Object priority = r.get("priority");
+                m.put("priority", priority instanceof Number ? ((Number) priority).intValue() : 0);
+                Object minScore = r.get("min_score");
+                m.put("minScore", minScore instanceof Number ? ((Number) minScore).doubleValue() : null);
+                byId.put(((Number) r.get("id")).longValue(), m);
+            }
+            // 按 skillIds 顺序组装，缺失的 Skill（已删除）自动跳过
+            List<Map<String, Object>> resolved = new ArrayList<>();
+            for (Long id : ids) {
+                Map<String, Object> m = byId.get(id);
+                if (m != null) {
+                    resolved.add(m);
+                }
+            }
+            config.put("skills", resolved);
+        }
+    }
+
     public long runStream(Map<String, Object> body, OutputStream out) {
         long defId = JsonUtil.lng(body, "defId", 0);
         Map<String, Object> definition = JsonUtil.asMap(body.get("definition"));
@@ -962,6 +1163,8 @@ public class WorkflowService {
             List<String> errors = (List<String>) validation.get("errors");
             throw new BusinessException(43001, "图定义校验失败：" + String.join("；", errors));
         }
+        // 解析 Skill 节点绑定的 skillIds 为完整 Skill 对象（试运行/定时触发均走此处，保证与预览一致）
+        enrichSkillBindings(definition);
         Map<String, Object> inputs = JsonUtil.asMap(body.get("inputs"));
         if (inputs == null) {
             inputs = new LinkedHashMap<>();
@@ -1375,8 +1578,11 @@ public class WorkflowService {
         }
         // 运行状态恢复为运行中，并调用 ai-service 恢复接口继续执行
         jdbc.update("UPDATE wf_run SET status = '运行中' WHERE id = ?", runId);
+        // 恢复执行时同样按最新 Skill 定义解析 skillIds，避免审核期间 Skill 变更后仍使用旧提示词
+        Map<String, Object> resumeDefinition = JsonUtil.parseMap(graphJson);
+        enrichSkillBindings(resumeDefinition);
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("definition", JsonUtil.parseMap(graphJson));
+        payload.put("definition", resumeDefinition);
         payload.put("thread_id", threadId);
         payload.put("decision", decision);
         payload.put("run_id", runCode);

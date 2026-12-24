@@ -105,6 +105,11 @@
                     <i class="status-dot" :class="m.toolStatus.state === 'running' ? 'warn' : m.toolStatus.state === 'failed' ? 'danger' : ''"></i>
                     {{ m.toolStatus.text }}
                   </div>
+                  <!-- 模型思考过程（reasoning 流式字段）：默认折叠，流式生成时展开 -->
+                  <details v-if="m.role === 'assistant' && m.reasoning" class="reasoning-box" :open="m.streaming">
+                    <summary>思考过程</summary>
+                    <div class="reasoning-text">{{ m.reasoning }}</div>
+                  </details>
                   <span v-if="m.content">{{ m.content }}</span>
                   <span v-else-if="m.streaming" class="muted">正在思考<span class="typing-dots">...</span></span>
                   <span v-else-if="m.error" style="color: var(--red)">{{ m.error }}</span>
@@ -274,6 +279,7 @@ function mapLoadedMessage(m: any) {
     id: m.id,
     role: m.role,
     content: m.content || '',
+    reasoning: m.reasoning || '',
     citations: Array.isArray(m.citations) ? m.citations : [],
     model: m.model || '',
     createdAt: m.createdAt || '',
@@ -367,8 +373,9 @@ function stopStreaming() {
  *    - tool ：status=running 更新检索进度文案；status=completed 显示命中知识片段数量；
  *    - delta：将增量文本追加到消息 content 并滚动到底部；
  *    - end  ：以完整内容覆盖（兜底增量），写入引用来源 citations、模型、时间、消息 ID，
- *             结束流式状态并清空工具状态；若后端返回新 sessionId 则更新当前会话；
+ *             结束流式状态并清空工具状态；
  *    - error：记录错误信息，标记流式结束与失败状态；
+ *    - start 时绑定服务端已创建的会话，兼容仅在 end 或 error 返回 sessionId 的服务；
  * 5. 异常捕获：请求或流读取失败时，将仍在流式的助手消息标记为失败并展示错误；
  * 6. finally：兜底结束流式状态、释放 controller，并刷新会话列表与统计（忽略刷新失败）。
  */
@@ -384,6 +391,7 @@ async function send() {
   messages.value.push({
     role: 'assistant',
     content: '',
+    reasoning: '',
     citations: [],
     model: '',
     createdAt: '',
@@ -392,10 +400,11 @@ async function send() {
     streaming: true,
     error: '',
   })
-  const assistantIdx = messages.value.length - 1
+  const msg = messages.value[messages.value.length - 1]
   scrollToBottom()
   streaming.value = true
   controller = new AbortController()
+  const { signal } = controller
 
   try {
     const body: any = {
@@ -409,8 +418,10 @@ async function send() {
       '/api/qa/ask',
       body,
       (event, data) => {
-        const msg = messages.value[assistantIdx]
-        if (!msg) return
+        if (!msg.streaming || signal.aborted) return
+        if (data?.sessionId && activeSession.value?.id !== data.sessionId && ['start', 'end', 'error'].includes(event)) {
+          activeSession.value = { id: data.sessionId, title: question.slice(0, 30) }
+        }
         if (event === 'start') {
           msg.model = data?.model || ''
           msg.toolStatus = { state: 'running', text: '正在检索知识库并生成回答...' }
@@ -424,19 +435,19 @@ async function send() {
         } else if (event === 'delta') {
           msg.content += data?.content || ''
           scrollToBottom()
+        } else if (event === 'reasoning') {
+          // 模型思考过程增量：累积到消息上，由折叠面板展示
+          msg.reasoning = (msg.reasoning || '') + (data?.content || '')
+          scrollToBottom()
         } else if (event === 'end') {
           msg.content = data?.content || msg.content
+          if (data?.reasoning) msg.reasoning = data.reasoning
           msg.citations = Array.isArray(data?.citations) ? data.citations : msg.citations
           if (data?.model) msg.model = data.model
           msg.createdAt = timeStr
           msg.id = data?.messageId || msg.id
           msg.streaming = false
           msg.toolStatus = null
-          if (data?.sessionId) {
-            if (!activeSession.value || activeSession.value.id !== data.sessionId) {
-              activeSession.value = { id: data.sessionId, title: question.length > 30 ? question.slice(0, 30) : question }
-            }
-          }
           scrollToBottom()
         } else if (event === 'error') {
           msg.error = data?.message || '问答执行失败'
@@ -446,23 +457,25 @@ async function send() {
           scrollToBottom()
         }
       },
-      controller.signal,
+      signal,
     )
   } catch (e: any) {
-    const msg = messages.value[assistantIdx]
-    if (msg && msg.streaming) {
+    if (msg.streaming && !signal.aborted) {
       msg.streaming = false
       msg.error = e?.message || '问答请求失败'
       msg.toolStatus = { state: 'failed', text: '请求失败' }
     }
   } finally {
-    const msg = messages.value[assistantIdx]
-    if (msg && msg.streaming) {
-      msg.streaming = false
-      if (msg.toolStatus && msg.toolStatus.state === 'running') msg.toolStatus = null
+    if (!signal.aborted) {
+      if (msg.streaming) {
+        msg.streaming = false
+        msg.error = '问答连接中断，未收到完整回答，请重试。'
+        msg.toolStatus = { state: 'failed', text: '连接中断' }
+        scrollToBottom()
+      }
+      streaming.value = false
+      controller = null
     }
-    streaming.value = false
-    controller = null
     try {
       await Promise.all([loadSessions(), loadStats()])
     } catch {
@@ -631,5 +644,28 @@ onMounted(loadAll)
   50% {
     opacity: 1;
   }
+}
+/* 思考过程折叠面板：浅色中性背景，流式生成时默认展开 */
+.reasoning-box {
+  margin-bottom: 8px;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 6px;
+  background: var(--surface-muted, #f7f7fb);
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.reasoning-box summary {
+  cursor: pointer;
+  color: var(--muted, #6b7280);
+  user-select: none;
+  outline: none;
+}
+.reasoning-text {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  line-height: 1.7;
+  color: var(--muted, #6b7280);
+  max-height: 240px;
+  overflow: auto;
 }
 </style>

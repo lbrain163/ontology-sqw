@@ -83,16 +83,18 @@ public class InternalController {
      *
      * <p>查询逻辑：</p>
      * <ol>
-     *   <li>从请求体读取 {@code objectType}、{@code keyword} 与 {@code limit}（限制在 1~50 之间，默认 20）。</li>
-     *   <li>按 objectType（精确匹配 code 或模糊匹配 name）与 keyword（模糊匹配 code/name/description）
-     *       查询 {@code ont_object_type}，并限制条数。</li>
+     *   <li>从请求体读取 {@code objectTypes}（对象类型编码数组或逗号字符串，兼容旧参数 {@code objectType}）、
+     *       {@code keyword} 与 {@code limit}（限制在 1~50 之间，默认 20）。</li>
+     *   <li>传入 {@code objectTypes} 时按选中的本体对象类型精确查询（忽略 keyword 对对象元数据的过滤，
+     *       确保选中的本体对象及其属性/关系/规则一定返回）；否则保持旧逻辑：按 objectType（code 精确或 name 模糊）
+     *       与 keyword（模糊匹配 code/name/description）查询 {@code ont_object_type}。</li>
      *   <li>对每个对象类型，补充查询其属性（{@code ont_attribute}）、关联关系（{@code ont_relation}，
      *       主体或客体类型匹配该 code，最多 15 条）与启用规则（{@code ont_rule}，最多 15 条）。</li>
-     *   <li>当 keyword 非空时，额外模糊查询 {@code graph_node_meta} 中 label/props_json/node_type 匹配的图谱节点，
-     *       并将 props_json 解析为 Map 后返回。</li>
+     *   <li>当 keyword 非空时，额外模糊查询 {@code graph_node_meta} 中 label/props_json/node_type 匹配的图谱节点
+     *       （传入 objectTypes 时限定 node_type 属于选中的对象类型），并将 props_json 解析为 Map 后返回。</li>
      * </ol>
      *
-     * @param body 查询请求体（objectType、keyword、limit）
+     * @param body 查询请求体（objectTypes 或 objectType、keyword、limit）
      * @return 包含 objectTypes、nodes 与 count 的统一成功响应
      */
     @PostMapping("/ontology/query")
@@ -102,19 +104,62 @@ public class InternalController {
         // limit 限制在 [1, 50] 区间，默认 20
         int limit = Math.min(Math.max(JsonUtil.intVal(body, "limit", 20), 1), 50);
 
+        // 0. 解析对象类型编码列表：支持 objectTypes 数组 / 逗号字符串，兼容旧参数 objectType
+        List<String> typeCodes = new ArrayList<>();
+        Object rawTypes = body.get("objectTypes");
+        if (rawTypes instanceof List<?> typeList) {
+            for (Object item : typeList) {
+                String code = item == null ? "" : String.valueOf(item).trim();
+                if (!code.isEmpty() && !typeCodes.contains(code)) {
+                    typeCodes.add(code);
+                }
+            }
+        } else if (rawTypes != null) {
+            for (String part : String.valueOf(rawTypes).split("[,，]")) {
+                String code = part.trim();
+                if (!code.isEmpty() && !typeCodes.contains(code)) {
+                    typeCodes.add(code);
+                }
+            }
+        }
+        // explicitTypes=true 表示调用方显式选择了本体对象类型（工作流“本体匹配”节点）
+        boolean explicitTypes = !typeCodes.isEmpty();
+        if (!explicitTypes && !objectType.isEmpty()) {
+            // 旧语义：单对象类型参数，走 code 精确或 name 模糊
+            typeCodes.add(objectType);
+        }
+
         // 1. 动态拼接对象类型查询条件
         StringBuilder sql = new StringBuilder("SELECT * FROM ont_object_type WHERE 1=1");
         List<Object> args = new ArrayList<>();
-        if (!objectType.isEmpty()) {
-            sql.append(" AND (code = ? OR name LIKE ?)");
-            args.add(objectType);
-            args.add("%" + objectType + "%");
-        }
-        if (!keyword.isEmpty()) {
-            sql.append(" AND (code LIKE ? OR name LIKE ? OR description LIKE ?)");
-            args.add("%" + keyword + "%");
-            args.add("%" + keyword + "%");
-            args.add("%" + keyword + "%");
+        if (explicitTypes) {
+            // 显式选择对象类型：按 code IN 精确查询，不再用 keyword 过滤对象元数据
+            sql.append(" AND code IN (");
+            for (int i = 0; i < typeCodes.size(); i++) {
+                if (i > 0) {
+                    sql.append(",");
+                }
+                sql.append("?");
+                args.add(typeCodes.get(i));
+            }
+            sql.append(")");
+        } else {
+            if (!objectType.isEmpty()) {
+                sql.append(" AND (code = ? OR name LIKE ?)");
+                args.add(objectType);
+                args.add("%" + objectType + "%");
+            }
+            if (!keyword.isEmpty()) {
+                // 正向模糊匹配 + 反向包含匹配（关键词/问题文本中包含本体对象名称或编码时也算命中）
+                sql.append(" AND (code LIKE ? OR name LIKE ? OR description LIKE ? "
+                        + "OR (name IS NOT NULL AND name <> '' AND ? LIKE CONCAT('%', name, '%')) "
+                        + "OR (code IS NOT NULL AND code <> '' AND ? LIKE CONCAT('%', code, '%')))");
+                args.add("%" + keyword + "%");
+                args.add("%" + keyword + "%");
+                args.add("%" + keyword + "%");
+                args.add(keyword);
+                args.add(keyword);
+            }
         }
         sql.append(" ORDER BY id LIMIT ?");
         args.add(limit);
@@ -143,13 +188,34 @@ public class InternalController {
             objectTypes.add(item);
         }
 
-        // 3. 关键字非空时，补充查询图谱节点元数据
+        // 3. 关键字非空时，补充查询图谱节点元数据（显式选择对象类型时限定 node_type）
         List<Map<String, Object>> nodes = new ArrayList<>();
         if (!keyword.isEmpty()) {
             String like = "%" + keyword + "%";
-            List<Map<String, Object>> nodeRows = jdbc.queryForList(
-                    "SELECT node_uri, node_type, label, props_json FROM graph_node_meta WHERE label LIKE ? OR props_json LIKE ? OR node_type LIKE ? ORDER BY id LIMIT ?",
-                    like, like, like, limit);
+            StringBuilder nodeSql = new StringBuilder(
+                    "SELECT node_uri, node_type, label, props_json FROM graph_node_meta "
+                            + "WHERE (label LIKE ? OR props_json LIKE ? OR node_type LIKE ? "
+                            + "OR (label IS NOT NULL AND label <> '' AND ? LIKE CONCAT('%', label, '%')))");
+            List<Object> nodeArgs = new ArrayList<>();
+            nodeArgs.add(like);
+            nodeArgs.add(like);
+            nodeArgs.add(like);
+            // 反向包含匹配：关键词/问题文本中包含节点 label 时也算命中
+            nodeArgs.add(keyword);
+            if (explicitTypes) {
+                nodeSql.append(" AND node_type IN (");
+                for (int i = 0; i < typeCodes.size(); i++) {
+                    if (i > 0) {
+                        nodeSql.append(",");
+                    }
+                    nodeSql.append("?");
+                    nodeArgs.add(typeCodes.get(i));
+                }
+                nodeSql.append(")");
+            }
+            nodeSql.append(" ORDER BY id LIMIT ?");
+            nodeArgs.add(limit);
+            List<Map<String, Object>> nodeRows = jdbc.queryForList(nodeSql.toString(), nodeArgs.toArray());
             for (Map<String, Object> r : nodeRows) {
                 Map<String, Object> n = new LinkedHashMap<>();
                 n.put("nodeUri", r.get("node_uri"));
@@ -164,6 +230,7 @@ public class InternalController {
         // 4. 汇总结果并返回
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("objectType", objectType);
+        result.put("selectedObjectTypes", typeCodes);
         result.put("keyword", keyword);
         result.put("objectTypes", objectTypes);
         result.put("nodes", nodes);

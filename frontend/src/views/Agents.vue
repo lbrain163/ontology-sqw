@@ -229,6 +229,11 @@
                         <span class="fs12 muted">命中 Skill：</span>
                         <span v-for="sk in m.skills" :key="sk.name" class="skill-chip" :title="sk.effect">{{ sk.name }}</span>
                       </div>
+                      <!-- 模型思考过程（reasoning 流式字段）：默认折叠，流式生成时展开 -->
+                      <details v-if="m.reasoning" class="reasoning-box" :open="m.streaming">
+                        <summary>思考过程</summary>
+                        <div class="reasoning-text">{{ m.reasoning }}</div>
+                      </details>
                       <div v-if="m.toolCalls && m.toolCalls.length" class="tool-call-list">
                         <div v-for="tc in m.toolCalls" :key="tc.id || tc.name" class="tool-call-card" :class="tc.status">
                           <div class="row-between">
@@ -568,6 +573,7 @@ async function openSession(s: any) {
       id: m.id,
       role: m.role,
       content: m.content || '',
+      reasoning: m.reasoning || '',
       toolCalls: m.toolCalls || [],
       skills: m.skills || [],
       error: m.error || '',
@@ -664,7 +670,7 @@ async function sendChat() {
     .slice(-6)
     .map((m) => ({ role: m.role, content: m.content }))
   chatMessages.value.push({ role: 'user', content: question })
-  chatMessages.value.push({ role: 'assistant', content: '', streaming: true, error: '', toolCalls: [], skills: [] })
+  chatMessages.value.push({ role: 'assistant', content: '', reasoning: '', streaming: true, error: '', toolCalls: [], skills: [] })
   const idx = chatMessages.value.length - 1
   scrollChat()
   chatStreaming.value = true
@@ -683,6 +689,10 @@ async function sendChat() {
         } else if (event === 'delta') {
           msg.content += data?.content || ''
           scrollChat()
+        } else if (event === 'reasoning') {
+          // 模型思考过程增量：累积到消息上，由折叠面板展示
+          msg.reasoning = (msg.reasoning || '') + (data?.content || '')
+          scrollChat()
         } else if (event === 'skill') {
           mergeSkills(msg, data?.skills || [])
         } else if (event === 'tool') {
@@ -690,6 +700,7 @@ async function sendChat() {
           scrollChat()
         } else if (event === 'end') {
           if (data?.content) msg.content = data.content
+          if (data?.reasoning) msg.reasoning = data.reasoning
           if (Array.isArray(data?.toolCalls)) {
             for (const tc of data.toolCalls) {
               mergeToolCall(msg, {
@@ -750,6 +761,29 @@ onMounted(async () => {
 .agent-drawer {
   width: 920px;
   max-width: 96vw;
+}
+/* 思考过程折叠面板：浅色中性背景，流式生成时默认展开 */
+.reasoning-box {
+  margin-bottom: 8px;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 6px;
+  background: var(--surface-muted, #f7f7fb);
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.reasoning-box summary {
+  cursor: pointer;
+  color: var(--muted, #6b7280);
+  user-select: none;
+  outline: none;
+}
+.reasoning-text {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  line-height: 1.7;
+  color: var(--muted, #6b7280);
+  max-height: 240px;
+  overflow: auto;
 }
 .agent-chat-shell {
   flex: 1;

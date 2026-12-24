@@ -189,6 +189,22 @@ class WorkflowRunRequest(BaseModel):
     trace_id: Optional[str] = None
 
 
+class WorkflowPreviewRequest(BaseModel):
+    """工作流 LLM 节点 Prompt 预览请求体。
+
+    字段：
+        definition: 工作流定义（包含 nodes 与 edges）。
+        node_id: 目标 LLM 节点 ID。
+        inputs: 预览输入（至少包含 question，可带 model / skills / embedding_config 等）。
+        trace_id: 链路追踪 ID，可选。
+    """
+
+    definition: Dict[str, Any]
+    node_id: str
+    inputs: Dict[str, Any] = Field(default_factory=dict)
+    trace_id: Optional[str] = None
+
+
 class WorkflowResumeRequest(BaseModel):
     """工作流恢复（人工审核）请求体。
 
@@ -242,6 +258,25 @@ class AgentChatRequest(BaseModel):
     embedding_config: Optional[Dict[str, Any]] = None
     kb_top_k: Optional[int] = None
     tenant_id: str = "default"
+    trace_id: Optional[str] = None
+
+
+class SkillTestRequest(BaseModel):
+    """Skill 匹配测试请求体（工作台“测试匹配”调试面板使用）。
+
+    字段：
+        question: 待测试的用户问题。
+        skills: Skill 配置列表（与 AgentChatRequest.skills 结构一致，含 id/name/trigger/prompt/tools/
+            enabled/priority/min_score 等）。
+        max_hits: 可选，覆盖默认 TopK 数量（<=0 表示不限制）。
+        min_score: 可选，覆盖默认最低命中分数。
+        trace_id: 链路追踪 ID，可选。
+    """
+
+    question: str
+    skills: List[Dict[str, Any]] = Field(default_factory=list)
+    max_hits: Optional[int] = None
+    min_score: Optional[float] = None
     trace_id: Optional[str] = None
 
 

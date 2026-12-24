@@ -167,15 +167,47 @@ def _embedding_model_name() -> str:
     return f"openai/{model}"
 
 
-async def stream_chat(
+def _extract_reasoning(delta: Any) -> str:
+    """从流式 delta 中提取模型思考过程（reasoning）增量文本。
+
+    兼容多种 OpenAI 兼容服务商的字段命名：
+    - ``reasoning_content``（DeepSeek-R1 等）
+    - ``reasoning``（OpenRouter / 部分中转）
+    - ``thinking``（部分国产模型）
+
+    参数：
+        delta: litellm 流式分片的 delta 对象或字典。
+
+    返回：
+        思考过程增量文本；不存在时返回空字符串。
+    """
+    if delta is None:
+        return ""
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value: Any = None
+        if isinstance(delta, dict):
+            value = delta.get(key)
+        else:
+            value = getattr(delta, key, None)
+            # litellm 对非标准字段可能放入 model_extra
+            if not value:
+                extra = getattr(delta, "model_extra", None)
+                if isinstance(extra, dict):
+                    value = extra.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+async def stream_chat_events(
     messages: List[Dict[str, str]],
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     model: Optional[str] = None,
     model_config: Optional[Dict[str, Any]] = None,
     model_configs: Optional[Dict[str, Any]] = None,
-) -> AsyncIterator[str]:
-    """流式调用 OpenAI 兼容 Chat Completions，逐段产出文本。
+) -> AsyncIterator[Dict[str, str]]:
+    """流式调用 OpenAI 兼容 Chat Completions，同时产出正文与思考过程事件。
 
     参数：
         messages: OpenAI 风格消息列表（role/content）。
@@ -185,7 +217,8 @@ async def stream_chat(
         model_config / model_configs: 模型市场配置（可选）。
 
     产出：
-        模型返回的增量文本片段（delta content）。
+        - ``{"type": "reasoning", "content": "..."}``：模型思考过程增量（部分模型支持）；
+        - ``{"type": "delta", "content": "..."}``：模型正文增量。
 
     异常：
         AIError: 模型未配置（60001）或调用失败（60003，HTTP 502）。
@@ -203,21 +236,56 @@ async def stream_chat(
             max_tokens=settings.llm_max_tokens if max_tokens is None else max_tokens,
             stream=True,
         )
-        # 逐个消费流式分片，仅提取首个 choice 的 delta.content
+        # 逐个消费流式分片，分别提取思考过程与正文
         async for chunk in response:
             choices = getattr(chunk, "choices", None)
             if not choices:
                 continue
             delta = getattr(choices[0], "delta", None)
-            content = getattr(delta, "content", None) if delta is not None else None
+            if delta is None:
+                continue
+            reasoning = _extract_reasoning(delta)
+            if reasoning:
+                yield {"type": "reasoning", "content": reasoning}
+            content = getattr(delta, "content", None) if not isinstance(delta, dict) else delta.get("content")
             if content:
-                yield content
+                yield {"type": "delta", "content": str(content)}
     except AIError:
         raise
     except Exception as exc:  # noqa: BLE001
         # 记录完整堆栈并统一包装为模型调用失败错误
         logger.exception("LLM streaming call failed")
         raise AIError(ERR_MODEL_CALL_FAILED, f"大模型调用失败：{exc}", http_status=502) from exc
+
+
+async def stream_chat(
+    messages: List[Dict[str, str]],
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    model: Optional[str] = None,
+    model_config: Optional[Dict[str, Any]] = None,
+    model_configs: Optional[Dict[str, Any]] = None,
+) -> AsyncIterator[str]:
+    """流式调用 OpenAI 兼容 Chat Completions，仅逐段产出正文文本。
+
+    说明：保留该函数兼容既有调用方；需要同时获取思考过程时使用 ``stream_chat_events``。
+
+    产出：
+        模型返回的增量文本片段（delta content）。
+
+    异常：
+        AIError: 模型未配置（60001）或调用失败（60003，HTTP 502）。
+    """
+    async for ev in stream_chat_events(
+        messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        model=model,
+        model_config=model_config,
+        model_configs=model_configs,
+    ):
+        if ev.get("type") == "delta":
+            yield ev.get("content") or ""
 
 
 async def stream_chat_step(
@@ -275,6 +343,10 @@ async def stream_chat_step(
             delta = getattr(choices[0], "delta", None)
             if delta is None:
                 continue
+            # 思考过程增量（部分模型支持，如 DeepSeek-R1 的 reasoning_content）
+            reasoning = _extract_reasoning(delta)
+            if reasoning:
+                yield {"type": "reasoning", "content": reasoning}
             # 文本增量直接透传
             content = getattr(delta, "content", None)
             if content:

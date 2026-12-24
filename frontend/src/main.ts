@@ -11,6 +11,7 @@ import 'element-plus/dist/index.css'
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import './style.css'
+import './components/auto/modeling.css'
 import App from './App.vue'
 import router from './router'
 

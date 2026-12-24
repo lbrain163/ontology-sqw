@@ -29,6 +29,27 @@ class AuthFilterTest {
         filter = new AuthFilter(jwt);
     }
 
+    @Test void scopedModeRejectsTheUnscopedLegacyStart() throws Exception {
+        var token = login("admin", "admin", "system");
+        org.springframework.test.util.ReflectionTestUtils.setField(filter,"autoModelEnabled",true);
+        assertEquals(403,request(token,"POST","/api/pv/m1/jobs"));
+        assertEquals(200,request(token,"POST","/api/ontology/auto/jobs"));
+    }
+
+    @Test void managedRoutesRequireTheSignedAdministratorEvenAfterSharedRoleChange() throws Exception {
+        org.springframework.test.util.ReflectionTestUtils.setField(filter,"managedModel",true);
+        var admin = login("admin","admin","system");
+        var operator = login("demo","demo","demo_operator");
+        var promoted = login("demo","demo","system");
+        for (String path : List.of("/api/ontology/auto/jobs","/api/ontology/auto/sources",
+                "/api/system/users/1/reset-password")) {
+            assertEquals(403,request(operator,"POST",path));
+            assertEquals(403,request(promoted,"POST",path));
+            assertEquals(200,request(admin,"POST",path));
+        }
+        assertEquals(200,request(operator,"GET","/api/ontology/overview"));
+    }
+
     private String login(String allowed, String username, String role) {
         String password = UUID.randomUUID().toString();
         Map<String, Object> row = Map.of("id", 1L, "username", username, "role_code", role,

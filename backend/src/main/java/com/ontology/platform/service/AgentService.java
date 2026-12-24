@@ -374,7 +374,8 @@ public class AgentService {
      * 查询 Skill 列表。
      * <p>
      * 读取 {@code agent_skill} 按 id 升序，映射字段：id、name、desc、trigger（trigger_cond）、prompt、tools、
-     * on（enabled 是否等于 1）。只读操作，无副作用。
+     * on（enabled 是否等于 1）、priority（排序优先级）、minScore（Skill 级最低命中分，可空）。
+     * 只读操作，无副作用。
      *
      * @return Skill 列表
      */
@@ -390,6 +391,11 @@ public class AgentService {
             m.put("prompt", r.get("prompt"));
             m.put("tools", r.get("tools"));
             m.put("on", ((Number) r.get("enabled")).intValue() == 1);
+            // Phase 2：优先级（同分排序）与 Skill 级最低命中分（null 表示使用全局默认 1.2）
+            Object priority = r.get("priority");
+            m.put("priority", priority instanceof Number ? ((Number) priority).intValue() : 0);
+            Object minScore = r.get("min_score");
+            m.put("minScore", minScore instanceof Number ? ((Number) minScore).doubleValue() : null);
             result.add(m);
         }
         return result;
@@ -398,12 +404,14 @@ public class AgentService {
     /**
      * 新建或更新 Skill。
      * <p>
-     * 校验名称非空；兼容 trigger/triggerCond、on/enabled 字段别名。
+     * 校验名称非空；兼容 trigger/triggerCond、on/enabled 字段别名；
+     * 支持 priority（排序优先级，默认 0）与 minScore/min_score（Skill 级最低命中分，可空）。
      * 副作用：写入/更新 {@code agent_skill}，记录审计日志“新建/更新 Skill”。
      * 异常：{@link BusinessException}——43203（Skill 名称为空）。
      *
      * @param id   Skill ID；大于 0 表示更新，否则为新建
-     * @param body Skill 信息体：name、desc/description、trigger/triggerCond、prompt、tools、on/enabled
+     * @param body Skill 信息体：name、desc/description、trigger/triggerCond、prompt、tools、on/enabled、
+     *             priority、minScore/min_score
      * @return 按名称回查的 Skill 视图；未查到返回空 Map
      */
     public Map<String, Object> saveSkill(long id, Map<String, Object> body) {
@@ -416,12 +424,24 @@ public class AgentService {
         String prompt = JsonUtil.str(body, "prompt");
         String tools = JsonUtil.str(body, "tools");
         boolean on = JsonUtil.bool(body, "on", JsonUtil.bool(body, "enabled", true));
+        // 优先级：数值越大排序越靠前（仅在命中分数相同时生效）
+        int priority = JsonUtil.intVal(body, "priority", 0);
+        // Skill 级最低命中分：兼容 minScore 与 min_score，空字符串/非法值视为 null（走全局默认）
+        Double minScore = null;
+        Object rawMinScore = body.get("minScore") != null ? body.get("minScore") : body.get("min_score");
+        if (rawMinScore != null && !String.valueOf(rawMinScore).trim().isEmpty()) {
+            try {
+                minScore = Double.parseDouble(String.valueOf(rawMinScore).trim());
+            } catch (NumberFormatException ignored) {
+                minScore = null;
+            }
+        }
         if (id > 0) {
-            jdbc.update("UPDATE agent_skill SET name=?, description=?, trigger_cond=?, prompt=?, tools=?, enabled=? WHERE id=?",
-                    name, desc, trigger, prompt, tools, on ? 1 : 0, id);
+            jdbc.update("UPDATE agent_skill SET name=?, description=?, trigger_cond=?, prompt=?, tools=?, enabled=?, priority=?, min_score=? WHERE id=?",
+                    name, desc, trigger, prompt, tools, on ? 1 : 0, priority, minScore, id);
         } else {
-            jdbc.update("INSERT INTO agent_skill (name, description, trigger_cond, prompt, tools, enabled) VALUES (?,?,?,?,?,?)",
-                    name, desc, trigger, prompt, tools, on ? 1 : 0);
+            jdbc.update("INSERT INTO agent_skill (name, description, trigger_cond, prompt, tools, enabled, priority, min_score) VALUES (?,?,?,?,?,?,?,?)",
+                    name, desc, trigger, prompt, tools, on ? 1 : 0, priority, minScore);
         }
         auditService.log(id > 0 ? "更新 Skill" : "新建 Skill", name, "成功", "");
         return listSkills().stream().filter(s -> name.equals(s.get("name"))).findFirst().orElse(new LinkedHashMap<>());
@@ -449,6 +469,91 @@ public class AgentService {
     public Map<String, Object> toggleSkill(long id) {
         jdbc.update("UPDATE agent_skill SET enabled = IF(enabled = 1, 0, 1) WHERE id = ?", id);
         return listSkills().stream().filter(s -> ((Number) s.get("id")).longValue() == id).findFirst().orElse(new LinkedHashMap<>());
+    }
+
+    /**
+     * 测试 Skill 触发匹配（不调用大模型，仅执行规则匹配与打分）。
+     * <p>
+     * 处理流程：
+     * <ol>
+     *   <li>校验问题非空（43210）；</li>
+     *   <li>候选 Skill：请求体传入 {@code skillIds} 时按 ID 加载（包含禁用项，便于诊断 disabled），
+     *       否则加载全部已启用 Skill；</li>
+     *   <li>按与对话相同的结构组装 Skill 载荷（含 priority、min_score），可选透传 maxHits / minScore；</li>
+     *   <li>调用 ai-service {@code /api/ai/skills/test-match}，返回 matched（最终命中）与 details（逐 Skill 诊断明细）；</li>
+     *   <li>调用失败或返回非 0 业务码时抛 43211。</li>
+     * </ol>
+     * 只读操作，不写数据库。
+     *
+     * @param body 请求体：question、skillIds（可选数组）、maxHits（可选）、minScore（可选）
+     * @return 包含 question、matched、details、traceId 的测试结果
+     */
+    public Map<String, Object> testSkillMatch(Map<String, Object> body) {
+        String question = JsonUtil.str(body, "question");
+        if (question.trim().isEmpty()) {
+            throw new BusinessException(43210, "请输入测试问题");
+        }
+        // 候选 Skill：显式指定 skillIds 时按 ID 查询（保留禁用项用于诊断），否则只查启用项
+        List<Long> skillIds = parseLongList(body.get("skillIds"));
+        List<Map<String, Object>> rows;
+        if (!skillIds.isEmpty()) {
+            StringBuilder placeholders = new StringBuilder();
+            for (int i = 0; i < skillIds.size(); i++) {
+                if (i > 0) {
+                    placeholders.append(",");
+                }
+                placeholders.append("?");
+            }
+            rows = jdbc.queryForList(
+                    "SELECT * FROM agent_skill WHERE id IN (" + placeholders + ") ORDER BY id", skillIds.toArray());
+        } else {
+            rows = jdbc.queryForList("SELECT * FROM agent_skill WHERE enabled = 1 ORDER BY id");
+        }
+        // 组装与对话相同的 Skill 载荷结构
+        List<Map<String, Object>> skillPayload = new ArrayList<>();
+        for (Map<String, Object> r : rows) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", r.get("id"));
+            m.put("name", r.get("name"));
+            m.put("desc", r.get("description"));
+            m.put("trigger", r.get("trigger_cond"));
+            m.put("prompt", r.get("prompt"));
+            m.put("tools", r.get("tools"));
+            m.put("enabled", ((Number) r.get("enabled")).intValue() == 1);
+            Object priority = r.get("priority");
+            m.put("priority", priority instanceof Number ? ((Number) priority).intValue() : 0);
+            Object minScore = r.get("min_score");
+            m.put("min_score", minScore instanceof Number ? ((Number) minScore).doubleValue() : null);
+            skillPayload.add(m);
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("question", question);
+        payload.put("skills", skillPayload);
+        // 可选覆盖：TopK 与全局最低分（未传则使用 ai-service 默认值/环境变量）
+        if (body.get("maxHits") != null) {
+            payload.put("max_hits", JsonUtil.intVal(body, "maxHits", 0));
+        }
+        if (body.get("minScore") != null) {
+            payload.put("min_score", JsonUtil.dbl(body, "minScore", 0));
+        }
+        payload.put("trace_id", ContextUtil.traceId());
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("question", question);
+        try {
+            JsonNode node = aiClient.postJsonRaw("/api/ai/skills/test-match", payload);
+            if (node.path("code").asInt(0) != 0) {
+                throw new BusinessException(43211, node.path("message").asText("Skill 匹配测试失败"));
+            }
+            result.put("matched", JsonUtil.parseMapList(node.path("matched").toString()));
+            result.put("details", JsonUtil.parseMapList(node.path("details").toString()));
+            result.put("traceId", node.path("trace_id").asText(""));
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(43211, "Skill 匹配测试失败：" + e.getMessage());
+        }
+        return result;
     }
 
     // ==================== 模型 ====================
@@ -927,6 +1032,7 @@ public class AgentService {
             m.put("sessionId", r.get("session_id"));
             m.put("role", r.get("role"));
             m.put("content", r.get("content") == null ? "" : r.get("content"));
+            m.put("reasoning", r.get("reasoning") == null ? "" : r.get("reasoning"));
             m.put("toolCalls", JsonUtil.parseMapList(String.valueOf(r.get("tool_calls_json") == null ? "" : r.get("tool_calls_json"))));
             m.put("skills", JsonUtil.parseMapList(String.valueOf(r.get("skills_json") == null ? "" : r.get("skills_json"))));
             m.put("model", r.get("model"));
@@ -987,18 +1093,19 @@ public class AgentService {
      *
      * @param id        消息 ID
      * @param content   最终回答内容
+     * @param reasoning 模型思考过程（可为 null/空串）
      * @param toolCalls 工具调用汇总列表
      * @param skills    技能命中汇总列表
      * @param model     模型名
      * @param traceId   链路追踪 ID
      * @param error     错误信息（正常为空串）
      */
-    private void updateAssistantMessage(long id, String content, List<Map<String, Object>> toolCalls,
+    private void updateAssistantMessage(long id, String content, String reasoning, List<Map<String, Object>> toolCalls,
                                         List<Map<String, Object>> skills, String model, String traceId, String error) {
         String toolsJson = toolCalls == null || toolCalls.isEmpty() ? null : JsonUtil.toJson(toolCalls);
         String skillsJson = skills == null || skills.isEmpty() ? null : JsonUtil.toJson(skills);
-        jdbc.update("UPDATE agent_message SET content=?, tool_calls_json=?, skills_json=?, model=?, trace_id=?, error_msg=? WHERE id=?",
-                content == null ? "" : content, toolsJson, skillsJson, model == null ? "" : model,
+        jdbc.update("UPDATE agent_message SET content=?, reasoning=?, tool_calls_json=?, skills_json=?, model=?, trace_id=?, error_msg=? WHERE id=?",
+                content == null ? "" : content, reasoning == null ? "" : reasoning, toolsJson, skillsJson, model == null ? "" : model,
                 traceId == null ? "" : traceId, truncate(error, 1000), id);
     }
 
@@ -1232,6 +1339,11 @@ public class AgentService {
             m.put("prompt", r.get("prompt"));
             m.put("tools", r.get("tools"));
             m.put("enabled", ((Number) r.get("enabled")).intValue() == 1);
+            // Phase 2：透传优先级与 Skill 级最低命中分给 ai-service 匹配器
+            Object priority = r.get("priority");
+            m.put("priority", priority instanceof Number ? ((Number) priority).intValue() : 0);
+            Object minScore = r.get("min_score");
+            m.put("min_score", minScore instanceof Number ? ((Number) minScore).doubleValue() : null);
             skillPayload.add(m);
         }
 
@@ -1370,6 +1482,8 @@ public class AgentService {
         payload.put("trace_id", traceId);
 
         StringBuilder assistantContent = new StringBuilder();
+        // 模型思考过程（reasoning 事件累积），用于落库与 end 事件返回
+        StringBuilder assistantReasoning = new StringBuilder();
         List<Map<String, Object>> toolSummary = Collections.synchronizedList(new ArrayList<>());
         Map<String, Integer> toolIndex = new ConcurrentHashMap<>();
         Map<String, Long> toolDbIds = new ConcurrentHashMap<>();
@@ -1404,6 +1518,12 @@ public class AgentService {
                         assistantContent.append(c);
                         return data;
                     }
+                    // 思考过程事件：累积模型 reasoning 内容，原样透传给前端
+                    case "reasoning": {
+                        String r = obj.get("content") == null ? "" : String.valueOf(obj.get("content"));
+                        assistantReasoning.append(r);
+                        return data;
+                    }
                     // 技能事件：汇总命中的 Skill 并写入 agent_skill_hit 表
                     case "skill": {
                         List<Map<String, Object>> list = JsonUtil.listOfMaps(obj.get("skills"));
@@ -1415,10 +1535,17 @@ public class AgentService {
                             summary.put("tools", s.get("tools"));
                             summary.put("promptPreview", s.get("promptPreview"));
                             summary.put("effect", s.get("effect"));
+                            // Phase 2：透传命中分数、排名与可解释证据（前端展示 + 消息 skills_json 落库）
+                            Object scoreObj = s.get("score");
+                            Double score = scoreObj instanceof Number ? ((Number) scoreObj).doubleValue() : null;
+                            summary.put("score", score);
+                            summary.put("rank", s.get("rank"));
+                            summary.put("matchedBy", s.get("matchedBy") == null ? new ArrayList<>() : s.get("matchedBy"));
                             skillsSummary.add(summary);
-                            jdbc.update("INSERT INTO agent_skill_hit (session_id, message_id, agent_type, agent_id, skill_id, skill_name, trigger_cond, tools, effect) VALUES (?,?,?,?,?,?,?,?,?)",
+                            jdbc.update("INSERT INTO agent_skill_hit (session_id, message_id, agent_type, agent_id, skill_id, skill_name, trigger_cond, tools, effect, score, matched_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                                     sid, aid, finalAgentType, finalAgentId, JsonUtil.lng(s, "id", 0),
-                                    JsonUtil.str(s, "name"), JsonUtil.str(s, "trigger"), JsonUtil.str(s, "tools"), JsonUtil.str(s, "effect"));
+                                    JsonUtil.str(s, "name"), JsonUtil.str(s, "trigger"), JsonUtil.str(s, "tools"), JsonUtil.str(s, "effect"),
+                                    score, s.get("matchedBy") == null ? null : JsonUtil.toJson(s.get("matchedBy")));
                         }
                         return data;
                     }
@@ -1436,18 +1563,21 @@ public class AgentService {
                         }
                         List<Map<String, Object>> skills = skillsSummary.isEmpty()
                                 ? JsonUtil.listOfMaps(obj.get("skills")) : new ArrayList<>(skillsSummary);
-                        updateAssistantMessage(aid, content, toolSummary, skills, finalModel, finalTraceId, "");
+                        String reasoning = obj.get("reasoning") == null
+                                ? assistantReasoning.toString() : String.valueOf(obj.get("reasoning"));
+                        updateAssistantMessage(aid, content, reasoning, toolSummary, skills, finalModel, finalTraceId, "");
                         endHandled.set(true);
                         obj.put("sessionId", sid);
                         obj.put("messageId", aid);
                         obj.put("agentId", finalAgentId);
                         obj.put("agentType", finalAgentType);
+                        obj.put("reasoning", reasoning);
                         return JsonUtil.toJson(obj);
                     }
                     // 错误事件：将错误信息回填到 assistant 消息
                     case "error": {
                         String msg = JsonUtil.str(obj, "message", "智能体调用失败");
-                        updateAssistantMessage(aid, assistantContent.toString(), toolSummary,
+                        updateAssistantMessage(aid, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                                 new ArrayList<>(skillsSummary), finalModel, finalTraceId, msg);
                         errorHandled.set(true);
                         obj.put("sessionId", sid);
@@ -1466,7 +1596,7 @@ public class AgentService {
         aiClient.streamSse("/api/ai/agent/chat", payload, out, handler);
         // 兜底：流结束但未收到 end/error 事件时，用已累积内容更新占位 assistant 消息
         if (!endHandled.get() && !errorHandled.get()) {
-            updateAssistantMessage(assistantMsgId, assistantContent.toString(), toolSummary,
+            updateAssistantMessage(assistantMsgId, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                     new ArrayList<>(skillsSummary), model, traceId, "");
         }
         // 刷新会话更新时间并写入对话审计日志
@@ -1574,6 +1704,8 @@ public class AgentService {
         payload.put("trace_id", traceId);
 
         StringBuilder assistantContent = new StringBuilder();
+        // 模型思考过程（reasoning 事件累积），用于落库与 end 事件返回
+        StringBuilder assistantReasoning = new StringBuilder();
         List<Map<String, Object>> toolSummary = Collections.synchronizedList(new ArrayList<>());
         Map<String, Integer> toolIndex = new ConcurrentHashMap<>();
         Map<String, Long> toolDbIds = new ConcurrentHashMap<>();
@@ -1616,6 +1748,12 @@ public class AgentService {
                         assistantContent.append(c);
                         return data;
                     }
+                    // 思考过程事件：累积模型 reasoning 内容，原样透传给前端
+                    case "reasoning": {
+                        String r = obj.get("content") == null ? "" : String.valueOf(obj.get("content"));
+                        assistantReasoning.append(r);
+                        return data;
+                    }
                     // 技能事件：汇总命中的 Skill 并写入 agent_skill_hit 表
                     case "skill": {
                         List<Map<String, Object>> list = JsonUtil.listOfMaps(obj.get("skills"));
@@ -1627,10 +1765,17 @@ public class AgentService {
                             summary.put("tools", s.get("tools"));
                             summary.put("promptPreview", s.get("promptPreview"));
                             summary.put("effect", s.get("effect"));
+                            // Phase 2：透传命中分数、排名与可解释证据（前端展示 + 消息 skills_json 落库）
+                            Object scoreObj = s.get("score");
+                            Double score = scoreObj instanceof Number ? ((Number) scoreObj).doubleValue() : null;
+                            summary.put("score", score);
+                            summary.put("rank", s.get("rank"));
+                            summary.put("matchedBy", s.get("matchedBy") == null ? new ArrayList<>() : s.get("matchedBy"));
                             skillsSummary.add(summary);
-                            jdbc.update("INSERT INTO agent_skill_hit (session_id, message_id, agent_type, agent_id, skill_id, skill_name, trigger_cond, tools, effect) VALUES (?,?,?,?,?,?,?,?,?)",
+                            jdbc.update("INSERT INTO agent_skill_hit (session_id, message_id, agent_type, agent_id, skill_id, skill_name, trigger_cond, tools, effect, score, matched_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                                     sid, aid, finalAgentType, finalAgentId, JsonUtil.lng(s, "id", 0),
-                                    JsonUtil.str(s, "name"), JsonUtil.str(s, "trigger"), JsonUtil.str(s, "tools"), JsonUtil.str(s, "effect"));
+                                    JsonUtil.str(s, "name"), JsonUtil.str(s, "trigger"), JsonUtil.str(s, "tools"), JsonUtil.str(s, "effect"),
+                                    score, s.get("matchedBy") == null ? null : JsonUtil.toJson(s.get("matchedBy")));
                         }
                         return data;
                     }
@@ -1685,7 +1830,7 @@ public class AgentService {
                         if (content.isBlank() && "pending_approval".equals(status)) {
                             content = "编排流程已暂停，等待人工审核。";
                         }
-                        updateAssistantMessage(aid, content, toolSummary,
+                        updateAssistantMessage(aid, content, assistantReasoning.toString(), toolSummary,
                                 new ArrayList<>(skillsSummary), finalModel, finalTraceId, "");
                         long elapsed = System.currentTimeMillis() - startMs;
                         // 按结束状态更新 wf_run：待审核 or 成功
@@ -1704,12 +1849,13 @@ public class AgentService {
                         obj.put("runId", finalRunId);
                         obj.put("runCode", finalRunCode);
                         obj.put("workflowDefId", finalWorkflowDefId);
+                        obj.put("reasoning", assistantReasoning.toString());
                         return JsonUtil.toJson(obj);
                     }
                     // 错误事件：回填错误到消息并将运行置为失败
                     case "error": {
                         String msg = JsonUtil.str(obj, "message", "编排智能体调用失败");
-                        updateAssistantMessage(aid, assistantContent.toString(), toolSummary,
+                        updateAssistantMessage(aid, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                                 new ArrayList<>(skillsSummary), finalModel, finalTraceId, msg);
                         jdbc.update("UPDATE wf_run SET status = '失败', error_msg = ?, elapsed_ms = ?, finished_at = NOW() WHERE id = ?",
                                 truncate(msg, 900), System.currentTimeMillis() - startMs, finalRunId);
@@ -1731,7 +1877,7 @@ public class AgentService {
         // 兜底：流结束但未收到 end/error 事件，按连接中断失败处理
         if (!endHandled.get() && !errorHandled.get()) {
             String msg = "编排未返回结束事件，可能 AI 服务连接中断";
-            updateAssistantMessage(assistantMsgId, assistantContent.toString(), toolSummary,
+            updateAssistantMessage(assistantMsgId, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
                     new ArrayList<>(skillsSummary), model, traceId, msg);
             jdbc.update("UPDATE wf_run SET status = '失败', error_msg = ?, elapsed_ms = ?, finished_at = NOW() WHERE id = ?",
                     msg, System.currentTimeMillis() - startMs, runId);

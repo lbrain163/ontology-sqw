@@ -8,6 +8,7 @@
   - RAG 知识库问答（``/rag/ask``，SSE）；
   - 本体建模建议（``/ontology/suggest``）、知识抽取（``/extract``）；
   - 业务智能体对话（``/agent/chat``，SSE，委托 agent_runtime）；
+  - Skill 触发匹配测试（``/skills/test-match``）；
   - MCP 连接测试与工具发现（``/mcp/test``、``/mcp/tools``）；
   - 模型市场连通性测试（``/models/test``）；
   - 设备告警智能研判（``/alarm/judge``）。
@@ -40,8 +41,17 @@ from ..errors import (
     ERR_EXTRACT_FAILED,
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
+    ERR_SANDBOX_RESTRICTED,
 )
-from ..llm import complete_chat, embed_texts, embedding_available, llm_available, parse_json_object, stream_chat
+from ..llm import (
+    complete_chat,
+    embed_texts,
+    embedding_available,
+    llm_available,
+    parse_json_object,
+    stream_chat,
+    stream_chat_events,
+)
 from ..agent_runtime import run_agent_stream
 from ..mcp_client import test_mcp_server
 from ..schemas import (
@@ -55,7 +65,9 @@ from ..schemas import (
     OntologySuggestRequest,
     RagAskRequest,
     RecallRequest,
+    SkillTestRequest,
 )
+from ..skill_matcher import evaluate_skills
 from ..sse import error_event, sse_event
 from .. import vector_store
 
@@ -216,21 +228,31 @@ async def chat(req: ChatRequest):
             )
             return
         full: List[str] = []
+        reasoning_parts: List[str] = []
         try:
-            async for delta in stream_chat(
+            async for ev in stream_chat_events(
                 messages,
                 temperature=req.temperature,
                 max_tokens=req.max_tokens,
                 model=req.model,
             ):
+                if ev.get("type") == "reasoning":
+                    # 思考过程增量：单独以 reasoning 事件推送
+                    reasoning_delta = ev.get("content") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        yield sse_event("reasoning", {"content": reasoning_delta})
+                    continue
+                delta = ev.get("content") or ""
                 full.append(delta)
                 # 每个文本增量作为一个 delta 事件推送
                 yield sse_event("delta", {"content": delta})
-            # 结束事件：汇总完整文本与模型信息
+            # 结束事件：汇总完整文本、思考过程与模型信息
             yield sse_event(
                 "end",
                 {
                     "content": "".join(full),
+                    "reasoning": "".join(reasoning_parts),
                     "model": req.model or settings.llm_model,
                     "trace_id": trace_id,
                 },
@@ -312,7 +334,7 @@ async def rag_ask(req: RagAskRequest):
     """RAG 知识库问答接口（SSE）。
 
     流程：
-    1. 发送 start 事件；校验 LLM 与 Embedding 可用性，不可用则发送 error 事件；
+    1. 发送 start 事件；检查公开演示限制与模型配置，不可用则发送 error 事件；
     2. 发送 tool(retrieval, running) 事件，向量化问题并检索 pgvector；
     3. 生成引用列表（citations：文档/切片/空间/得分/摘要），发送 tool(retrieval, completed) 事件；
     4. 将命中片段拼接为带编号的参考资料，结合系统提示词、最近 6 条历史与用户问题组装消息；
@@ -329,14 +351,17 @@ async def rag_ask(req: RagAskRequest):
     async def gen() -> AsyncIterator[Dict[str, str]]:
         """SSE 事件生成器：start → tool(retrieval) → delta* → end / error。"""
         yield sse_event("start", {"trace_id": trace_id, "model": req.model or settings.llm_model})
-        if not llm_available(req.model, req.llm_config, req.model_configs):
+        if settings.sqw_public_sandbox:
             yield error_event(
-                ERR_LLM_NOT_CONFIGURED,
-                "未配置大模型服务，请设置 LLM_BASE_URL、LLM_API_KEY 与 LLM_MODEL",
+                ERR_SANDBOX_RESTRICTED,
+                "公开演示环境未开放模型调用，无法生成回答。请直接查看知识库，或在已配置模型的独立环境中提问。",
             )
             return
+        if not llm_available(req.model, req.llm_config, req.model_configs):
+            yield error_event(ERR_LLM_NOT_CONFIGURED, "未配置可用的对话模型，请联系管理员配置后重试。")
+            return
         if not embedding_available(req.embedding_config):
-            yield error_event(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，无法执行知识库检索")
+            yield error_event(ERR_EMBEDDING_NOT_CONFIGURED, "未配置可用的向量模型，无法检索知识库。请联系管理员配置后重试。")
             return
         hits: List[Dict[str, Any]] = []
         try:
@@ -393,19 +418,29 @@ async def rag_ask(req: RagAskRequest):
             messages.append({"role": "user", "content": user_prompt})
 
             full: List[str] = []
-            async for delta in stream_chat(
+            reasoning_parts: List[str] = []
+            async for ev in stream_chat_events(
                 messages,
                 model=req.model,
                 model_config=req.llm_config,
                 model_configs=req.model_configs,
             ):
+                if ev.get("type") == "reasoning":
+                    # 思考过程增量：单独以 reasoning 事件推送
+                    reasoning_delta = ev.get("content") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        yield sse_event("reasoning", {"content": reasoning_delta})
+                    continue
+                delta = ev.get("content") or ""
                 full.append(delta)
                 yield sse_event("delta", {"content": delta})
-            # 结束事件：返回完整回答、引用来源与追踪信息
+            # 结束事件：返回完整回答、思考过程、引用来源与追踪信息
             yield sse_event(
                 "end",
                 {
                     "content": "".join(full),
+                    "reasoning": "".join(reasoning_parts),
                     "citations": citations,
                     "trace_id": trace_id,
                     "model": req.model or settings.llm_model,
@@ -555,6 +590,78 @@ async def agent_chat(req: AgentChatRequest):
     """
     payload = req.model_dump(by_alias=True)
     return EventSourceResponse(run_agent_stream(payload), ping=15)
+
+
+@router.post("/skills/test-match")
+async def skills_test_match(req: SkillTestRequest):
+    """Skill 触发匹配测试接口（不调用大模型，仅执行规则匹配与打分）。
+
+    用于「AI 工作台」的 Skill 测试面板：输入问题与候选 Skill 列表，
+    返回最终命中的 Skill（含分数、排名、命中证据）以及每个 Skill 的诊断明细
+    （未命中原因：disabled / none / all / no_evidence / threshold / topk）。
+
+    参数：
+        req: 测试请求体（question、skills、可选 max_hits / min_score / trace_id）。
+
+    返回：
+        包含 code=0、question、matched、details、trace_id 的结果字典；
+        matched / details 中不返回完整 prompt 正文，仅返回 promptPreview。
+    """
+    result = evaluate_skills(
+        req.question,
+        req.skills,
+        max_hits=req.max_hits,
+        min_score=req.min_score,
+    )
+
+    def _public(skill: Dict[str, Any]) -> Dict[str, Any]:
+        """提取 Skill 的公开摘要字段，避免把完整 prompt 返回给前端。"""
+        trigger = str(skill.get("trigger") or skill.get("triggerCond") or skill.get("trigger_cond") or "")
+        prompt = str(skill.get("prompt") or "")
+        return {
+            "id": skill.get("id") or 0,
+            "name": str(skill.get("name") or "未命名 Skill"),
+            "trigger": trigger,
+            "promptPreview": prompt[:120],
+        }
+
+    matched = []
+    for item in result["matched"]:
+        entry = _public(item["skill"])
+        entry.update(
+            {
+                "score": item["score"],
+                "rank": item["rank"],
+                "priority": item.get("priority", 0),
+                "matchedBy": item["matchedBy"],
+            }
+        )
+        matched.append(entry)
+
+    details = []
+    for item in result["details"]:
+        entry = _public(item["skill"])
+        entry.update(
+            {
+                "score": item["score"],
+                "threshold": item["threshold"],
+                "matched": item["matched"],
+                "reason": item["reason"],
+                "priority": item.get("priority", 0),
+                "matchedBy": item["matchedBy"],
+            }
+        )
+        if item.get("rank") is not None:
+            entry["rank"] = item["rank"]
+        details.append(entry)
+
+    return {
+        "code": 0,
+        "question": req.question,
+        "matched": matched,
+        "details": details,
+        "trace_id": req.trace_id or "",
+    }
 
 
 @router.post("/mcp/test")

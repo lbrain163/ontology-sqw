@@ -15,8 +15,9 @@
 
 from fastapi import APIRouter
 
-from ..schemas import WorkflowResumeRequest, WorkflowRunRequest
-from ..workflow import workflow_sse_response
+from ..errors import AIError
+from ..schemas import WorkflowPreviewRequest, WorkflowResumeRequest, WorkflowRunRequest
+from ..workflow import preview_llm_node, workflow_sse_response
 
 # 工作流路由，前缀 /api/ai/workflow
 router = APIRouter(prefix="/api/ai/workflow", tags=["workflow"])
@@ -41,6 +42,26 @@ async def run_workflow(req: WorkflowRunRequest):
         trace_id=req.trace_id,
         timeout_sec=req.timeout_sec,
     )
+
+
+@router.post("/preview")
+async def preview_workflow_llm(req: WorkflowPreviewRequest):
+    """预览指定 LLM 节点最终发给模型的输入（不调用大模型）。
+
+    参数：
+        req: 预览请求，包含 definition、node_id、inputs 与可选 trace_id。
+
+    返回：
+        包含 code=0、system、user、messages、model、modelSource、
+        contextSources、contextCounts、warnings 的结果字典。
+    """
+    try:
+        result = await preview_llm_node(req.definition, req.node_id, req.inputs)
+        return {"code": 0, "trace_id": req.trace_id or "", **result}
+    except AIError as exc:
+        return {"code": exc.code, "message": exc.message, "trace_id": req.trace_id or ""}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 60005, "message": f"Prompt 预览失败：{exc}", "trace_id": req.trace_id or ""}
 
 
 @router.post("/resume")

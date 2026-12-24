@@ -1,5 +1,5 @@
 <template>
-  <div class="page">
+  <div class="page modeling-page" :class="{compact: autoEnabled && activeTab === 'ai'}">
     <!-- 页面头部：标题说明 + 刷新全部本体数据 -->
     <div class="page-head">
       <div>
@@ -15,23 +15,23 @@
     <div class="grid g4 mb14">
       <div class="kpi">
         <div class="kpi-label">对象类型</div>
-        <div class="kpi-value num">{{ overview.objectTypes ?? '—' }}<small>类</small></div>
+        <div class="kpi-value num">{{ overview?.objectTypes ?? '—' }}<small>类</small></div>
         <div class="kpi-foot">含继承层级的能源业务对象</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">对象关系</div>
-        <div class="kpi-value num">{{ overview.relations ?? '—' }}<small>条</small></div>
+        <div class="kpi-value num">{{ overview?.relations ?? '—' }}<small>条</small></div>
         <div class="kpi-foot">挂载 / 特化 / 组织 / 服务等</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">约束规则</div>
-        <div class="kpi-value num">{{ overview.rules ?? '—' }}<small>条</small></div>
+        <div class="kpi-value num">{{ overview?.rules ?? '—' }}<small>条</small></div>
         <div class="kpi-foot">模型公理与属性约束</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">语义资产</div>
-        <div class="kpi-value num">{{ overview.semanticAssets ?? '—' }}<small>项</small></div>
-        <div class="kpi-foot">数据类型 {{ overview.dtypes ?? 0 }} · 术语 {{ overview.terms ?? 0 }} · 枚举 {{ overview.enums ?? 0 }}</div>
+        <div class="kpi-value num">{{ overview?.semanticAssets ?? '—' }}<small>项</small></div>
+        <div class="kpi-foot">数据类型 {{ overview?.dtypes ?? 0 }} · 术语 {{ overview?.terms ?? 0 }} · 枚举 {{ overview?.enums ?? 0 }}</div>
       </div>
     </div>
 
@@ -342,6 +342,21 @@
 
         <!-- 版本管理：新建版本、发布（生成模型快照并写入 Fuseki Schema 命名图）、回滚（恢复快照并重写 Schema） -->
         <template v-if="activeTab === 'versions'">
+          <div class="ao">
+            <p v-if="publishError" role="alert">{{ publishError }}</p>
+            <p v-for="v in versions.filter(v => v.canRecover)" :key="v.id" role="alert">版本 {{ v.version }} 的{{ v.recoveryAction === 'rollback' ? '回滚' : '发布' }}尚未完成，请重试以恢复。</p>
+          </div>
+          <Modal :model-value="!!draft" title="版本改动" @update:model-value="draft = undefined">
+            <div v-if="draft" class="ao">
+              <b>{{ draft.sourceName }} · {{ draft.state }} · {{ draft.tables.length }} 张表</b>
+              <details><summary>查看来源表</summary>{{ draft.tables.join('、') }}</details>
+              <ChangeList :changes="draft.changes" :objects="objects" />
+            </div>
+            <template #footer>
+              <button class="btn" @click="draft = undefined">关闭</button>
+              <button v-if="draft?.state === '草稿'" class="btn btn-primary" @click="reviewAgain">重新匹配并审核</button>
+            </template>
+          </Modal>
           <div class="filter-bar" style="margin-bottom: 12px">
             <span class="muted fs12">发布版本会生成完整模型快照并写入 Fuseki schema 与 urn:ontology:schema_v{version} 命名图；回滚会恢复快照并重写 Schema。</span>
             <span style="flex: 1"></span>
@@ -373,8 +388,11 @@
                   <td style="max-width: 260px">{{ v.note || '—' }}</td>
                   <td>
                     <div class="actions">
-                      <button class="btn btn-xs btn-ghost" :disabled="busy" @click="publishVersion(v)">发布</button>
-                      <button class="btn btn-xs" :disabled="busy" @click="rollbackVersion(v)">回滚</button>
+                      <button v-if="autoEnabled && v.autoModel" class="btn btn-xs" :disabled="busy" @click="viewChanges(v)">查看改动</button>
+                      <button v-if="mayPublish(v)" class="btn btn-xs btn-ghost"
+                        :disabled="busy || v.recoveryAction === 'rollback'" @click="publishVersion(v)">{{ v.recoveryAction === 'publish' ? '重试发布' : '发布' }}</button>
+                      <button v-if="mayRollback(v)" class="btn btn-xs"
+                        :disabled="busy || v.recoveryAction === 'publish'" @click="rollbackVersion(v)">{{ v.recoveryAction === 'rollback' ? '重试回滚' : '回滚' }}</button>
                     </div>
                   </td>
                 </tr>
@@ -387,8 +405,25 @@
           <div class="note">命名图约定：urn:ontology:schema 保存当前 Schema，urn:ontology:schema_v{version} 保存历史版本快照，urn:ontology:abox:{tenant} 保存租户实例数据。</div>
         </template>
 
+        <PvM1Preview v-if="legacyEnabled && activeTab === 'pv-m1'" />
+        <div v-if="autoEnabled && activeTab === 'ai'" class="grid g2 mb14 ao" role="group" aria-label="建模方式">
+          <button class="choice" :aria-pressed="!bySource" @click="bySource = false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M17 3l4 4-10 10-5 1 1-5z" /></svg>
+            <span class="grow"><b>按业务描述建模</b><small>写下业务需求，生成对象、关系和规则建议</small></span>
+            <span class="radio"></span>
+          </button>
+          <button class="choice" :aria-pressed="bySource" @click="bySource = true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" /></svg>
+            <span class="grow"><b>从数据源建模</b><span class="vendor">NVIDIA Auto Ontology</span><small>勾选业务表，从表结构中识别对象和关联</small></span>
+            <span class="radio"></span>
+          </button>
+        </div>
+        <div v-if="autoEnabled && sourceOpened" v-show="activeTab === 'ai' && bySource">
+          <SourceModel :key="reviewSequence" :rematch-id="rematchId" :objects="objects" :relations="relations" :versions="versions" @saved="showVersions" />
+        </div>
+
         <!-- AI 辅助建模：左侧输入业务描述由 LLM 生成建议，右侧预览建议对象/关系/规则并支持一键应用 -->
-        <template v-if="activeTab === 'ai'">
+        <template v-if="activeTab === 'ai' && (!autoEnabled || !bySource)">
           <div class="grid g2">
             <div class="card" style="box-shadow: none">
               <div class="card-title">AI 辅助本体建模<span class="sub">由 LLM 依据业务描述生成对象、关系与规则建议</span></div>
@@ -870,22 +905,49 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
+import SourceModel from '../components/auto/SourceModel.vue'
+import ChangeList from '../components/auto/ChangeList.vue'
+import { api, type Draft } from '../components/auto/model'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
+import { useAuthStore } from '../stores/auth'
+import { useRoute, useRouter } from 'vue-router'
 import { http } from '../utils/http'
 
 // 全量加载中标记（用于禁用刷新按钮）与表单提交中标记
 const loading = ref(false)
 const busy = ref(false)
 // 当前激活页签，默认展示对象类型
-const activeTab = ref('objects')
+const auth = useAuthStore()
+const isAdmin = computed(() => auth.user?.roleCode === 'system')
+const route = useRoute()
+const router = useRouter()
+const oldLink = route.query.tab === 'pv-m1' && isAdmin.value
+const activeTab = ref(oldLink || route.query.tab === 'ai' ? 'ai' : route.query.tab === 'versions' ? 'versions' : 'objects')
+const bySource = ref(oldLink || route.query.mode === 'source')
+const sourceOpened = ref(bySource.value && activeTab.value === 'ai')
+watch(bySource, value => { if (value) sourceOpened.value = true })
+const reviewSequence = ref(0)
+const rematchId = ref('')
+const publishError = ref('')
+const draft = ref<Draft>()
 
 // 属性可选的基础数据类型
 const baseTypes = ['String', 'Integer', 'Decimal', 'Boolean', 'Date', 'DateTime', 'Enum']
 
 // 本体概览统计（对象类型/关系/规则/语义资产数量）
-const overview = ref<any>({})
+const overview = ref<any>()
+const autoEnabled = computed(() => isAdmin.value && overview.value?.autoModelEnabled === true)
+// The earlier PV preview is a local-only extension and may be absent from a clean checkout.
+const legacyModules = import.meta.glob('../components/PvM1Preview.vue')
+const loadPreview = legacyModules['../components/PvM1Preview.vue']
+const PvM1Preview = loadPreview ? defineAsyncComponent(loadPreview as () => Promise<any>) : null
+const legacyEnabled = computed(() => !!PvM1Preview && isAdmin.value && !!overview.value && !autoEnabled.value)
+watch(legacyEnabled, enabled => {
+  if (enabled && oldLink) activeTab.value = 'pv-m1'
+  else if (!enabled && activeTab.value === 'pv-m1') activeTab.value = 'ai'
+})
 // 各类本体资产列表
 const objects = ref<any[]>([])
 const relations = ref<any[]>([])
@@ -909,6 +971,7 @@ const tabs = computed(() => [
   { key: 'terms', label: '术语与枚举', count: terms.value.length + enums.value.length },
   { key: 'versions', label: '版本管理', count: versions.value.length },
   { key: 'ai', label: 'AI 辅助建模' },
+  ...(legacyEnabled.value ? [{ key: 'pv-m1', label: '光伏自动建模', count: undefined }] : []),
 ])
 
 // 对象类型过滤结果：按状态精确匹配，并按中文名/名称/标识/父类/术语模糊匹配关键字
@@ -1372,6 +1435,36 @@ async function removeEnum(e: any) {
 
 // 版本
 // 新建版本弹窗状态与表单
+function mayPublish(v: any) {
+  if (v.recoveryAction) return v.recoveryAction === 'publish' && (!v.autoModel || isAdmin.value)
+  return v.status === '草稿' && (!v.autoModel || autoEnabled.value)
+}
+function mayRollback(v: any) {
+  if (v.recoveryAction) return v.recoveryAction === 'rollback' && (!v.autoModel || isAdmin.value)
+  return v.canRollback === true && v.status !== '草稿' && (!v.autoModel || autoEnabled.value)
+}
+
+async function viewChanges(v: any) {
+  busy.value = true
+  try {
+    draft.value = await http.get(api + '/versions/' + v.id + '/changes')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally { busy.value = false }
+}
+async function reviewAgain() {
+  rematchId.value = draft.value.jobId
+  draft.value = undefined
+  await router.replace({ path:'/ontology', query:{ tab:'ai', mode:'source', jobId:rematchId.value } })
+  bySource.value = true
+  reviewSequence.value++
+  activeTab.value = 'ai'
+}
+async function showVersions() {
+  activeTab.value = 'versions'
+  await router.replace({ path:'/ontology', query:{ tab:'versions' } })
+  await loadAll()
+}
 const versionModal = ref(false)
 const versionForm = reactive({ version: '', note: '' })
 
@@ -1404,17 +1497,19 @@ async function submitVersion() {
 // 发布版本：确认后调用 /api/ontology/versions/{id}/publish，生成模型快照并写入 Fuseki Schema 命名图
 async function publishVersion(v: any) {
   try {
-    await ElMessageBox.confirm(`确认发布版本「${v.version}」？将生成模型快照并写入 Fuseki Schema 命名图。`, '发布确认', { type: 'warning' })
+    await ElMessageBox.confirm(`确认发布版本「${v.version}」？将生成模型快照并写入 Fuseki Schema 命名图。`, '发布确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' })
   } catch {
     return
   }
   busy.value = true
   try {
+    publishError.value = ''
     await http.post(`/api/ontology/versions/${v.id}/publish`, {})
     ElMessage.success(`版本 ${v.version} 已发布`)
     await loadAll()
   } catch (e: any) {
-    ElMessage.error(e?.message || '发布失败')
+    publishError.value = `版本 ${v.version} 发布未完成。${e?.message || '请核对实际状态。'}`
+    await loadAll()
   } finally {
     busy.value = false
   }
@@ -1423,17 +1518,19 @@ async function publishVersion(v: any) {
 // 回滚版本：确认后调用 /api/ontology/versions/{id}/rollback，恢复该版本模型快照并重写 Schema
 async function rollbackVersion(v: any) {
   try {
-    await ElMessageBox.confirm(`确认回滚到版本「${v.version}」？将恢复该版本模型快照并重写 Schema。`, '回滚确认', { type: 'warning' })
+    await ElMessageBox.confirm(`确认回滚到版本「${v.version}」？将恢复该版本模型快照并重写 Schema。`, '回滚确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' })
   } catch {
     return
   }
   busy.value = true
   try {
+    publishError.value = ''
     await http.post(`/api/ontology/versions/${v.id}/rollback`, {})
     ElMessage.success(`已回滚到版本 ${v.version}`)
     await loadAll()
   } catch (e: any) {
-    ElMessage.error(e?.message || '回滚失败')
+    publishError.value = `版本 ${v.version} 回滚未完成。${e?.message || '请核对实际状态。'}`
+    await loadAll()
   } finally {
     busy.value = false
   }

@@ -251,6 +251,19 @@ public class AgentController {
     }
 
     /**
+     * 测试 Skill 触发匹配（规则匹配 + 打分，不调用大模型）。
+     *
+     * <p>接口：{@code POST /api/agent/skills/test-match}。</p>
+     *
+     * @param body 测试请求体：question、skillIds（可选）、maxHits（可选）、minScore（可选）
+     * @return 包含 matched（最终命中）与 details（逐 Skill 诊断明细）的统一成功响应
+     */
+    @PostMapping("/skills/test-match")
+    public ApiResponse<Map<String, Object>> testSkillMatch(@RequestBody Map<String, Object> body) {
+        return ApiResponse.ok(agentService.testSkillMatch(body));
+    }
+
+    /**
      * 查询模型列表。
      *
      * <p>接口：{@code GET /api/agent/models}。</p>

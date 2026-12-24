@@ -40,8 +40,9 @@ from .errors import (
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
 )
-from .llm import llm_available, stream_chat, stream_chat_step
+from .llm import llm_available, stream_chat_events, stream_chat_step
 from .mcp_client import MCPClient, make_tool_function_name
+from .skill_matcher import match_skills_scored
 from .sse import error_event, sse_event
 
 logger = logging.getLogger("ai-service.agent")
@@ -209,133 +210,35 @@ def _skill_tool_keys(tools_text: str) -> List[str]:
 
 # ==================== Skills 触发匹配 ====================
 
-# 停用词/口语短语表：在提取触发关键词前先替换为空格，减少无关高频词干扰匹配
-_STOP_PHRASES = [
-    "当用户",
-    "当我",
-    "当需要",
-    "的时候",
-    "时候",
-    "用户",
-    "需要",
-    "帮我",
-    "请帮我",
-    "请",
-    "一下",
-    "一个",
-    "怎么",
-    "如何",
-    "什么",
-    "是否",
-    "进行",
-    "以及",
-    "并且",
-    "或者",
-    "以及",
-    "关于",
-    "时",
-    "的",
-    "了",
-    "我",
-    "你",
-    "在",
-    "对",
-    "与",
-    "和",
-    "及",
-    "或",
-    "问",
-]
-
-
-def _extract_keywords(text: str) -> List[str]:
-    """从触发条件文本中提取用于匹配的关键词集合。
-
-    处理逻辑：
-    1. 移除停用短语；
-    2. 按连续的中文/字母/数字（长度 >= 2）切分；
-    3. 纯中文片段：长度 <= 8 时保留整词，并额外切出所有相邻二元组（bigram），
-       以提升短问题中的召回率；英文/数字片段转为小写保留；
-    4. 过滤长度小于 2 的结果。
-
-    参数：
-        text: 触发条件文本。
-
-    返回：
-        关键词列表。
-    """
-    cleaned = text or ""
-    for phrase in _STOP_PHRASES:
-        cleaned = cleaned.replace(phrase, " ")
-    kws: List[str] = []
-    for part in re.findall(r"[\u4e00-\u9fa5A-Za-z0-9]{2,}", cleaned):
-        if re.match(r"^[\u4e00-\u9fa5]+$", part):
-            # 中文整词（不过长时）直接加入，同时生成相邻二元组作为候选关键词
-            if len(part) <= 8:
-                kws.append(part)
-            for i in range(len(part) - 1):
-                bg = part[i : i + 2]
-                if bg not in kws:
-                    kws.append(bg)
-        else:
-            kws.append(part.lower())
-    return [k for k in kws if len(k) >= 2]
-
-
-def _trigger_matched(trigger: str, question: str) -> bool:
-    """判断用户问题是否命中某个 Skill 的触发条件。
-
-    匹配策略：
-    - 触发条件为空：不命中；
-    - 触发条件含 ``|``：按 ``|`` 拆分，任一关键词作为子串出现在问题中即命中；
-    - 否则提取触发条件关键词，任一关键词出现在问题中即命中；
-      若提取不到关键词，则退化为整段触发文本子串匹配（不区分大小写）。
-
-    参数：
-        trigger: Skill 触发条件文本。
-        question: 用户问题。
-
-    返回：
-        True 表示命中，False 表示未命中。
-    """
-    trig = (trigger or "").strip()
-    if not trig:
-        return False
-    q = (question or "").lower()
-    # 支持显式关键词：以 | 或 , 分隔时任一关键词命中
-    if "|" in trig:
-        parts = [p.strip().lower() for p in trig.split("|") if p.strip()]
-        if parts and any(p in q for p in parts):
-            return True
-    keywords = _extract_keywords(trig)
-    if not keywords:
-        return trig.lower() in q
-    return any(k.lower() in q for k in keywords)
-
 
 def match_skills(question: str, skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """根据用户问题匹配可用的 Skills 列表。
+    """根据用户问题匹配可用的 Skills 列表（规则打分版）。
 
-    过滤规则：跳过显式禁用（enabled=False 或 on=False）的 Skill 与触发条件未命中的 Skill。
+    匹配与打分逻辑委托给 ``skill_matcher.match_skills_scored``：
+    - 文本规范化 + 分词（jieba 可选降级）；
+    - trigger 支持 ``|`` 严格 OR 与引号精确短语；
+    - 按「短语 / 关键词 × IDF」打分，叠加覆盖率，阈值过滤后按分数排序取 TopK；
+    - 返回 score / rank / matchedBy 便于前端展示与排查。
+
+    本函数负责补齐平台展示字段：toolKeys（推断出的内置工具键）、promptPreview、
+    effect（命中效果说明），并保持原有返回字段兼容。
 
     参数：
         question: 用户问题。
         skills: Skills 配置列表，每项支持字段：
-            id、name、trigger/triggerCond/trigger_cond、prompt、tools、enabled/on。
+            id、name、trigger/triggerCond/trigger_cond、prompt、tools、enabled/on、
+            priority（可选）、min_score（可选）。
 
     返回：
         命中 Skill 的规范化列表，每项包含 id、name、trigger、tools、prompt、
-        promptPreview（前 120 字）、toolKeys（推断出的内置工具键）与 effect（效果描述）。
+        promptPreview（前 120 字）、toolKeys、effect、score、rank、matchedBy。
     """
     matched: List[Dict[str, Any]] = []
-    for skill in skills or []:
-        # 跳过被禁用的 Skill
-        if skill.get("enabled") is False or skill.get("on") is False:
-            continue
+    # 由独立匹配器完成规范化、分词、打分、排序与 TopK 收敛
+    for item in match_skills_scored(question, skills or []):
+        skill = item["skill"]
         # 兼容 trigger / triggerCond / trigger_cond 三种字段命名
         trigger = str(skill.get("trigger") or skill.get("triggerCond") or skill.get("trigger_cond") or "")
-        if not _trigger_matched(trigger, question):
-            continue
         name = str(skill.get("name") or "未命名 Skill")
         prompt = str(skill.get("prompt") or "")
         tools = str(skill.get("tools") or "")
@@ -357,6 +260,10 @@ def match_skills(question: str, skills: List[Dict[str, Any]]) -> List[Dict[str, 
                 "promptPreview": prompt[:120],
                 "toolKeys": tool_keys,
                 "effect": effect,
+                # 新增字段：命中分数、排名与可解释证据（旧调用方忽略即可）
+                "score": item["score"],
+                "rank": item["rank"],
+                "matchedBy": item["matchedBy"],
             }
         )
     return matched
@@ -767,6 +674,10 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                         "tools": s["tools"],
                         "promptPreview": s["promptPreview"],
                         "effect": s["effect"],
+                        # Phase 2：透传命中分数、排名与可解释证据，供前端展示与落库排查
+                        "score": s.get("score"),
+                        "rank": s.get("rank"),
+                        "matchedBy": s.get("matchedBy") or [],
                     }
                     for s in matched
                 ]
@@ -914,8 +825,9 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
             "kb_top_k": payload.get("kb_top_k") or 5,
         }
 
-        # 累计本轮对话产生的完整文本与工具调用摘要，用于最终 end 事件
+        # 累计本轮对话产生的完整文本、思考过程与工具调用摘要，用于最终 end 事件
         full_text: List[str] = []
+        full_reasoning: List[str] = []
         tool_summary: List[Dict[str, Any]] = []
         # 命中 Skills 的对外公开字段（不包含完整 prompt）
         skills_public = [
@@ -951,6 +863,13 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                         assistant_text.append(delta)
                         full_text.append(delta)
                         yield sse_event("delta", {"content": delta})
+                    elif ev.get("type") == "reasoning":
+                        # 模型思考过程增量：累积并通过 reasoning 事件实时推送给前端
+                        reasoning_delta = ev.get("content") or ""
+                        if reasoning_delta:
+                            emitted = True
+                            full_reasoning.append(reasoning_delta)
+                            yield sse_event("reasoning", {"content": reasoning_delta})
                     elif ev.get("type") == "tool_calls":
                         # 流结束后模型给出的工具调用列表
                         tool_calls = ev.get("tool_calls") or []
@@ -960,13 +879,22 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                     logger.warning("tool calling unsupported or failed, fallback plain chat: %s", exc)
                     # 清空工具 schema，后续轮次不再传 tools 参数
                     tools_schema = []
-                    async for delta in stream_chat(
+                    async for plain_ev in stream_chat_events(
                         messages,
                         model=model,
                         model_config=model_config,
                         model_configs=model_configs,
                     ):
+                        if plain_ev.get("type") == "reasoning":
+                            # 降级普通对话时同样透传思考过程
+                            reasoning_delta = plain_ev.get("content") or ""
+                            if reasoning_delta:
+                                emitted = True
+                                full_reasoning.append(reasoning_delta)
+                                yield sse_event("reasoning", {"content": reasoning_delta})
+                            continue
                         emitted = True
+                        delta = plain_ev.get("content") or ""
                         assistant_text.append(delta)
                         full_text.append(delta)
                         yield sse_event("delta", {"content": delta})
@@ -1092,6 +1020,7 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
             "end",
             {
                 "content": "".join(full_text),
+                "reasoning": "".join(full_reasoning),
                 "toolCalls": tool_summary,
                 "skills": skills_public,
                 "trace_id": trace_id,
