@@ -110,7 +110,11 @@
                     <summary>思考过程</summary>
                     <div class="reasoning-text">{{ m.reasoning }}</div>
                   </details>
-                  <span v-if="m.content">{{ m.content }}</span>
+                  <span v-if="m.content && m.role === 'user'">{{ m.content }}</span>
+                  <span v-else-if="m.content">
+                    <component v-for="(part, i) in answerParts(m.content)" :key="i"
+                               :is="i % 2 ? 'strong' : 'span'">{{ part }}</component>
+                  </span>
                   <span v-else-if="m.streaming" class="muted">正在思考<span class="typing-dots">...</span></span>
                   <span v-else-if="m.error" style="color: var(--red)">{{ m.error }}</span>
                   <span v-if="m.streaming && m.content" class="cursor-blink">▍</span>
@@ -120,17 +124,17 @@
 
                 <div v-if="m.role === 'assistant' && m.citations && m.citations.length" class="citation-list" style="max-width: 100%">
                   <div class="mini-title" style="margin-bottom: 2px">参考来源（{{ m.citations.length }}）</div>
-                  <div v-for="(c, ci) in m.citations" :key="ci" class="citation-item">
-                    <div class="row-between">
-                      <span><b>[{{ ci + 1 }}] {{ c.docName || '文档 #' + (c.doc_id || c.docId || '') }}</b></span>
-                      <span class="tag gray">{{ c.category || '知识片段' }}</span>
-                    </div>
-                    <div style="margin-top: 4px">{{ c.snippet || c.content || '' }}</div>
+                  <details v-for="(c, ci) in m.citations" :key="ci" class="citation-item" :open="m.citations.length === 1">
+                    <summary>
+                      <b>[{{ ci + 1 }}] {{ c.docName || '文档 #' + (c.doc_id || c.docId || '') }}</b>
+                      <span v-if="c.score !== undefined" class="citation-score">相似度 {{ Number(c.score).toFixed(4) }}</span>
+                    </summary>
+                    <div class="citation-text">{{ c.snippet || c.content || '' }}</div>
                     <div class="row mt8" style="gap: 10px">
+                      <span class="tag gray">{{ c.category || '知识片段' }}</span>
                       <span v-if="c.version" class="muted">版本 {{ c.version }}</span>
-                      <span v-if="c.score !== undefined" class="muted">相似度 {{ Number(c.score).toFixed(4) }}</span>
                     </div>
-                  </div>
+                  </details>
                 </div>
 
                 <div v-if="m.role === 'assistant'" class="msg-meta">
@@ -230,11 +234,23 @@ const spaceLabel = computed(() => {
 /**
  * 将消息容器滚动到底部（在下一个 DOM 更新周期执行，确保新消息已渲染）。
  */
-function scrollToBottom() {
+function scrollToBottom(showAnswer = false) {
   nextTick(() => {
     const el = messagesEl.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    // 完成回答或打开历史时，长引用列表不能把答案开头推到可视区域之外。
+    const answer = showAnswer && el.querySelector('.msg:not(.user):last-child')
+    if (answer) {
+      const offset = answer.getBoundingClientRect().top - el.getBoundingClientRect().top
+      if (offset < 0) el.scrollTop += offset - 16
+    }
   })
+}
+
+/** 仅支持成对的加粗标记。所有片段均按纯文本插值，避免渲染外部 HTML。 */
+function answerParts(text: string) {
+  return text.split(/\*\*([^*\n]+)\*\*/g)
 }
 
 /**
@@ -314,7 +330,7 @@ async function selectSession(s: any) {
   try {
     const list = (await http.get(`/api/qa/sessions/${s.id}/messages`)) || []
     messages.value = list.map(mapLoadedMessage)
-    scrollToBottom()
+    scrollToBottom(true)
   } catch (e: any) {
     ElMessage.error(e?.message || '会话消息加载失败')
   }
@@ -457,12 +473,12 @@ async function send() {
           msg.content = data?.content || msg.content
           if (data?.reasoning) msg.reasoning = data.reasoning
           msg.citations = Array.isArray(data?.citations) ? data.citations : msg.citations
-          if (data?.model) msg.model = data.model
+          if (typeof data?.model === 'string') msg.model = data.model
           msg.createdAt = timeStr
           msg.id = data?.messageId || msg.id
           msg.streaming = false
           msg.toolStatus = null
-          scrollToBottom()
+          scrollToBottom(true)
         } else if (event === 'error') {
           msg.error = data?.message || '问答执行失败'
           msg.streaming = false
@@ -586,6 +602,20 @@ onMounted(loadAll)
   overflow-y: auto;
   padding: 16px;
   min-height: 0;
+}
+.citation-item summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  color: var(--primary);
+}
+.citation-score {
+  margin-left: 10px;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.citation-text {
+  margin-top: 6px;
+  overflow-wrap: anywhere;
 }
 .qa-welcome {
   height: 100%;

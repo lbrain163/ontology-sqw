@@ -80,6 +80,21 @@ try {
   await ask(45, sse('delta', { content: '已有内容' }) + sse('error', { code: 60003, message: '模型返回错误' }),
     '已有内容', '错误码 60003', '模型返回错误')
   await ask(45, '', '连接中断', '请重试')
+  const citations = Array.from({ length: 10 }, (_, i) => ({
+    docName: '示例资料' + i, score: 0.78, snippet: '相关内容'.repeat(80),
+  }))
+  await ask(45, sse('end', { sessionId: 45, messageId: 8, content: '**资料不足**，<i>没有排名</i>', citations }),
+    '资料不足', '<i>没有排名</i>', '参考来源（10）', '相似度 0.7800')
+  assert.equal(await last.locator('.msg-bubble strong').innerText(), '资料不足')
+  assert.equal(await last.locator('.msg-bubble i').count(), 0)
+  assert.equal(await last.locator('details[open]').count(), 0)
+  const messages = await page.locator('.qa-messages').boundingBox()
+  const answer = await last.locator('.msg-bubble').boundingBox()
+  assert.ok(answer.y >= messages.y && answer.y + answer.height <= messages.y + messages.height)
+  await last.locator('summary').first().click()
+  assert.ok(await last.locator('.citation-text').first().isVisible())
+  await ask(45, sse('start', { model: 'DeepSeek-Flash' }) + sse('end', { sessionId: 45, messageId: 9, model: '', content: '无资料' }), '无资料')
+  assert.doesNotMatch(await last.innerText(), /DeepSeek-Flash/)
 
   managedQa = false
   await page.reload()
