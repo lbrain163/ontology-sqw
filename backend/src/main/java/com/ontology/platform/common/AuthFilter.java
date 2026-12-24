@@ -44,6 +44,8 @@ public class AuthFilter extends OncePerRequestFilter {
     private final JwtUtil jwtUtil;
     @org.springframework.beans.factory.annotation.Value("${AUTO_MODEL_ENABLED:false}")
     private boolean autoModelEnabled;
+    @org.springframework.beans.factory.annotation.Value("${AUTO_MODEL_MANAGED:false}")
+    private boolean managedModel;
 
     /**
      * 构造器注入 JWT 工具。
@@ -124,6 +126,13 @@ public class AuthFilter extends OncePerRequestFilter {
         }
         if ((path.equals("/api/system") || path.startsWith("/api/system/")) && !"system".equals(code)) {
             writeForbidden(response, "系统管理需要管理员权限");
+            return;
+        }
+        // Do not let a reclassified shared account call the coordinator or change the administrator's credentials.
+        if (managedModel && (path.startsWith("/api/ontology/auto/") || path.equals("/api/system/users")
+                || path.startsWith("/api/system/users/"))
+                && (!"system".equals(code) || !"admin".equals(claims.get("username")))) {
+            writeForbidden(response, "仅管理员可执行此操作");
             return;
         }
         // 只读账号仅放行浏览和图谱展开。

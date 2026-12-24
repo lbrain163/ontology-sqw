@@ -28,7 +28,7 @@
           <h3>选择数据源</h3>
           <router-link to="/datasource">管理数据源</router-link>
         </div>
-        <p>本地 MySQL · 仅显示授权范围</p>
+        <p>MySQL · 仅显示授权范围</p>
         <button v-for="s in sources" :key="s.sourceId" class="choice" :aria-pressed="s.sourceId === source?.sourceId"
           :disabled="busy || !usable(s)" @click="select(s)">
           <span class="radio"></span>

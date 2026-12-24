@@ -93,7 +93,7 @@ public class ModelJobService {
             if (e.getHttpStatus()==404) {
                 // Another tab may have seen the DB receipt before the coordinator accepted the POST.
                 if (elapsed < 30) return Map.of("state","queued","stage","正在提交建模范围");
-                return failure("本机服务未确认收到本次任务，请重新提交");
+                return failure("建模服务未确认收到本次任务，请重新提交");
             }
             throw e;
         }

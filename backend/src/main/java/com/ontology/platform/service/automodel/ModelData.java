@@ -16,7 +16,7 @@ final class ModelData {
 
     static BusinessException invalid() { return new BusinessException(42901, "请核对所选数据源、业务表和提交内容"); }
     static BusinessException stale() { return new BusinessException(42909, "建模范围已变化，请重新选择并确认", 409); }
-    static BusinessException unavailable() { return new BusinessException(50301, "本机建模服务未就绪，请稍后重试", 503); }
+    static BusinessException unavailable() { return new BusinessException(50301, "建模服务未就绪，请稍后重试", 503); }
     static BusinessException missing() { return new BusinessException(40401, "未找到本次建模记录", 404); }
     static void check(boolean ok) { if (!ok) throw invalid(); }
     static String id() { return UUID.randomUUID().toString().replace("-", ""); }

@@ -16,17 +16,27 @@ import static com.ontology.platform.service.automodel.ModelData.*;
 @Component
 public class ScopedClient {
     private static final String LOCAL = "http://127.0.0.1:18891";
+    private static final String MANAGED = "http://sqw-auto-model:18891";
     private static final int MAX = 8*1024*1024;
+    private final boolean managed;
     private final String token;
     private final HttpClient client;
 
-    public ScopedClient(@Value("${PV_M1_BASE_URL:}") String endpoint, @Value("${AUTO_MODEL_TOKEN:}") String token) {
+    public ScopedClient(@Value("${PV_M1_BASE_URL:}") String endpoint, @Value("${AUTO_MODEL_TOKEN:}") String token,
+                        @Value("${AUTO_MODEL_MANAGED:false}") boolean managed) {
+        this.managed = managed;
         this.token = token;
-        this.client = !LOCAL.equals(endpoint) || token.isBlank() ? null :
+        // Compare deployment settings, never construct a URL from them or from a user configuration.
+        boolean valid = managed ? MANAGED.equals(endpoint) && token.matches("[a-f0-9]{64}")
+                                : LOCAL.equals(endpoint) && !token.isBlank();
+        this.client = !valid ? null :
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
                         .proxy(ProxySelector.of(null)).followRedirects(HttpClient.Redirect.NEVER)
                         .version(HttpClient.Version.HTTP_1_1).build();
     }
+
+    boolean managed() { return managed; }
+    boolean ready() { return client != null; }
 
     Map<String,Object> get(String path) { return call(path,null,null); }
     Map<String,Object> start(Map<String,Object> job) {
@@ -37,7 +47,8 @@ public class ScopedClient {
     private Map<String,Object> call(String path, byte[] data, String type) {
         if (client == null) throw unavailable();
         check(path.matches("/(catalog|existing/(pv|energy)|(?:jobs|reviews)(?:/[0-9a-f]{32})?)"));
-        var builder = HttpRequest.newBuilder(URI.create(LOCAL+"/scoped"+path))
+        if (managed && !path.matches("/(catalog|jobs(?:/[0-9a-f]{32})?)")) throw missing();
+        var builder = HttpRequest.newBuilder(URI.create((managed ? MANAGED : LOCAL)+"/scoped"+path))
                 .timeout(Duration.ofSeconds(25)).header("X-Auto-Model-Token",token);
         if (data != null) builder.header("Content-Type",type).POST(HttpRequest.BodyPublishers.ofByteArray(data));
         try {

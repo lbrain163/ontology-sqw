@@ -1,7 +1,7 @@
 <template>
   <section v-if="enabled" class="model-settings">
     <div class="row-between wrap">
-      <h3>本地 MySQL 数据源 · 本体建模</h3>
+      <h3>MySQL 数据源 · 本体建模</h3>
       <router-link :to="{path:'/ontology',query:{tab:'ai',mode:'source',sourceId:returnId}}">返回 AI 辅助建模</router-link>
     </div>
     <p>沿用平台连接。启用后，管理员可在授权范围内选表建模。停用后保留连接、本体和历史结果。</p>
@@ -30,7 +30,7 @@
         </tbody>
       </table>
     </div>
-    <p v-else-if="!error">{{ busy ? '正在核对连接…' : '暂无已核准的本地 MySQL 连接。' }}</p>
+    <p v-else-if="!error">{{ busy ? '正在核对连接…' : '暂无已核准的 MySQL 连接。' }}</p>
     <Modal :model-value="!!preview" :title="preview?.name + ' · 授权范围'" @update:model-value="preview = undefined">
       <FieldList v-if="preview" :tables="preview.tables" />
     </Modal>

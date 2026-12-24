@@ -139,8 +139,9 @@ public class OntologyService {
                 CASE WHEN v.status IN ('已发布','已归档') AND LENGTH(TRIM(v.snapshot_json)) > 0 THEN 1 ELSE 0 END AS has_snapshot
             FROM ont_version v LEFT JOIN ont_auto_draft d ON d.version_id=v.id
             LEFT JOIN ont_auto_operation p ON p.version_id=v.id AND p.state='pending'
+            WHERE d.version_id IS NULL OR v.status <> '草稿' OR ?
             ORDER BY v.id DESC
-            """);
+            """, access.canViewDrafts());
         for (var row : versions) {
             row.put("autoModel",row.remove("draft_id") != null);
             row.put("canRollback",JsonUtil.bool(row,"has_snapshot",false));

@@ -23,13 +23,14 @@ public class ModelHistoryService {
     }
 
     public Map<String,Object> existing(long id) {
+        access.requireHistory();
         var s = sources.source(id,true);
         check(Set.of("pv","energy").contains(s.binding()));
         return client.get("/existing/"+s.binding());
     }
 
     public Map<String,Object> importFile(long id, MultipartFile file) {
-        access.require();
+        access.requireHistory();
         if (file == null || file.isEmpty() || file.getSize()>2*1024*1024 || file.getOriginalFilename()==null
                 || !file.getOriginalFilename().toLowerCase(Locale.ROOT).matches(".+[.]ya?ml"))
             throw new BusinessException(42903,"请选择非空的 .yaml 或 .yml 文件，最大 2 MiB");
@@ -44,7 +45,7 @@ public class ModelHistoryService {
     }
 
     public Map<String,Object> review(String reviewId) {
-        access.require();
+        access.requireHistory();
         var row = db.queryForList("SELECT source_id FROM ont_auto_review WHERE review_id=? AND tenant_id=? AND user_id=?",
                 validId(reviewId),access.tenant(),access.user()).stream().findFirst().orElseThrow(ModelData::missing);
         check("pv".equals(sources.source(number(row,"source_id"),true).binding()));

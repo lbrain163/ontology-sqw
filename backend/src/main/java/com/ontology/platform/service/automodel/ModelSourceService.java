@@ -24,13 +24,13 @@ public class ModelSourceService {
         this.access = access;
         this.db = db;
         this.client = client;
-        this.grants = configured.isBlank() ? Map.of() : parse(configured);
+        this.grants = access.managed() || configured.isBlank() ? Map.of() : parse(configured);
     }
 
     record Source(long id, String name, String database, String binding, boolean enabled, long generation,
                   String revision, String reason, List<Map<String,Object>> tables, Map<String,Object> models) {
         boolean available() { return reason.isEmpty() && !tables.isEmpty(); }
-        Map<String,Object> summary() {
+        Map<String,Object> summary(boolean managed) {
             var view = new LinkedHashMap<String,Object>();
             view.put("sourceId",id);
             view.put("name",name);
@@ -42,8 +42,8 @@ public class ModelSourceService {
             view.put("reason",reason);
             view.put("tableCount",tables.size());
             view.put("fieldCount",ModelScopeService.count(tables));
-            view.put("canReview",!binding.equals("jdbc"));
-            view.put("canImport",binding.equals("pv"));
+            view.put("canReview",!managed && !binding.equals("jdbc"));
+            view.put("canImport",!managed && binding.equals("pv"));
             return view;
         }
     }
@@ -72,6 +72,7 @@ public class ModelSourceService {
             if (only != null && only != id) continue;
             String key = str(row,"binding_id");
             boolean custom = "jdbc".equals(key), energy = "energy".equals(key);
+            if (access.managed() && !energy) continue;
             String name = custom ? "平台 MySQL" : energy ? "能源管家" : "光伏模拟台账";
             String database = custom ? "" : energy ? "bca_energy_basics" : "pv_m1";
             String pin = String.valueOf(row.get("identity_pin"));
@@ -105,7 +106,7 @@ public class ModelSourceService {
                 }
                 tables = allowed;
             } catch (BusinessException ex) {
-                reason = ex.getHttpStatus()==409 ? "连接已变化，请重新核对绑定和建模授权" : "无法核对本机连接或授权，请检查数据源和建模服务";
+                reason = ex.getHttpStatus()==409 ? "连接已变化，请重新核对绑定和建模授权" : "无法核对连接或授权，请检查数据源和建模服务";
             }
             String revision = hash(List.of(id,pin,row.get("generation"),enabled,tables,models));
             sources.add(new Source(id,name,database,key,enabled,number(row,"generation"),revision,reason,tables,models));
@@ -114,7 +115,7 @@ public class ModelSourceService {
     }
 
     public List<Map<String,Object>> list() {
-        return resolve(null).stream().map(Source::summary).toList();
+        return resolve(null).stream().map(s -> s.summary(access.managed())).toList();
     }
 
     Source source(long id, boolean requireEnabled) {
@@ -136,10 +137,10 @@ public class ModelSourceService {
         var s = source(id,false);
         if (!s.revision().equals(body.get("revision")) || !s.binding().equals(body.get("bindingId"))
                 || (enabled && !s.available())) throw stale();
-        if (enabled == s.enabled()) return s.summary();
+        if (enabled == s.enabled()) return s.summary(access.managed());
         if (db.update("UPDATE ont_auto_source SET enabled=?,generation=generation+1 WHERE id=? AND tenant_id=? AND generation=?",
                 enabled,id,access.tenant(),s.generation()) != 1) throw stale();
-        return source(id,false).summary();
+        return source(id,false).summary(access.managed());
     }
 
     private static URI endpoint(String url) {
