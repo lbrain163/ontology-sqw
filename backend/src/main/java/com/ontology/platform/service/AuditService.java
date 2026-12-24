@@ -67,10 +67,11 @@ public class AuditService {
 
     // 历史审计日志可能包含系统参数值。总览动态与审计页面使用同一访问边界。
     static String visibilityFilter() {
+        String privateDrafts = "AND target NOT LIKE '/api/ontology/auto/%' AND action <> '确认建模草稿' ";
         if ("system".equals(ContextUtil.roleCode())) {
-            return "";
+            return "admin".equals(ContextUtil.username()) ? "" : privateDrafts;
         }
-        return "AND target NOT LIKE '/api/system/%' AND action NOT IN " +
+        return privateDrafts + "AND target NOT LIKE '/api/system/%' AND action NOT IN " +
                 "('更新系统参数','删除系统参数','更新系统用户','新建系统用户','删除系统用户','重置用户密码','新建角色','更新角色','删除角色') ";
     }
 

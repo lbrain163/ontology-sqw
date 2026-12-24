@@ -20,7 +20,7 @@ import java.util.Map;
  * 任一外部依赖（MinIO/Fuseki）不可用时仅打印警告，不阻塞应用启动：
  * <ol>
  *   <li>确保 MinIO 所需存储桶存在</li>
- *   <li>将当前本体 schema 发布到 Fuseki（schema 命名图 + 版本命名图）</li>
+ *   <li>核对生效图与当前定义，补齐缺失的版本命名图</li>
  *   <li>当 default 租户 ABox 三元组数为 0 时，写入演示用实例层数据（节点与关系）</li>
  * </ol>
  *
@@ -30,7 +30,7 @@ import java.util.Map;
 public class GraphBootstrap implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(GraphBootstrap.class);
-    /** 本体服务：用于发布当前本体 schema 到 Fuseki */
+    /** 本体服务：用于核对生效图并补齐缺失的版本图 */
     private final OntologyService ontologyService;
     /** 图谱服务：用于统计三元组与写入演示实例数据 */
     private final GraphService graphService;
@@ -51,7 +51,7 @@ public class GraphBootstrap implements ApplicationRunner {
     }
 
     /**
-     * 应用启动回调：依次执行 MinIO 桶初始化、本体 schema 发布、ABox 演示数据种子。
+     * 应用启动回调：依次执行 MinIO 桶初始化、本体 schema 核对、ABox 演示数据种子。
      *
      * <p>容错策略：三个步骤各自捕获异常并记录 warn 日志，互不影响，保证启动流程不中断。
      *
@@ -65,9 +65,9 @@ public class GraphBootstrap implements ApplicationRunner {
         } catch (Exception e) {
             log.warn("MinIO 初始化失败：{}", e.getMessage());
         }
-        // 步骤 2：发布当前本体 schema 到 Fuseki（失败仅告警）
+        // 步骤 2：核对生效图并补齐缺失的版本图（失败仅告警）
         try {
-            ontologyService.publishCurrentToFuseki();
+            ontologyService.initializePublishedSchema();
         } catch (Exception e) {
             log.warn("Fuseki 本体 schema 初始化失败：{}", e.getMessage());
         }

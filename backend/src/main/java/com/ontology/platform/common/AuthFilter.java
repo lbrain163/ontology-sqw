@@ -42,6 +42,10 @@ public class AuthFilter extends OncePerRequestFilter {
     private static final ObjectMapper MAPPER = JsonUtil.mapper();
     /** JWT 工具，用于解析与校验访问令牌。 */
     private final JwtUtil jwtUtil;
+    @org.springframework.beans.factory.annotation.Value("${AUTO_MODEL_ENABLED:false}")
+    private boolean autoModelEnabled;
+    @org.springframework.beans.factory.annotation.Value("${AUTO_MODEL_MANAGED:false}")
+    private boolean managedModel;
 
     /**
      * 构造器注入 JWT 工具。
@@ -76,6 +80,10 @@ public class AuthFilter extends OncePerRequestFilter {
         }
         // 2. 判断是否为 /api/ 接口路径
         boolean isApi = path.startsWith("/api/");
+        if (autoModelEnabled && path.startsWith("/api/pv/m1/")) {
+            writeForbidden(response, "请在 AI 辅助建模中选择数据源和业务表");
+            return;
+        }
         boolean frontend = request.getHeader("X-Public-Request") != null;
         boolean callback = path.equals("/api/workflow/tools/workorder") || path.startsWith("/api/internal/");
         if (frontend && callback) {
@@ -118,6 +126,13 @@ public class AuthFilter extends OncePerRequestFilter {
         }
         if ((path.equals("/api/system") || path.startsWith("/api/system/")) && !"system".equals(code)) {
             writeForbidden(response, "系统管理需要管理员权限");
+            return;
+        }
+        // Do not let a reclassified shared account call the coordinator or change the administrator's credentials.
+        if (managedModel && (path.startsWith("/api/ontology/auto/") || path.equals("/api/system/users")
+                || path.startsWith("/api/system/users/"))
+                && (!"system".equals(code) || !"admin".equals(claims.get("username")))) {
+            writeForbidden(response, "仅管理员可执行此操作");
             return;
         }
         // 只读账号仅放行浏览和图谱展开。

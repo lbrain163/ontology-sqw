@@ -1,6 +1,6 @@
 <template>
   <!-- 数据源配置与接入页：数据源接入 / 字段映射 / 同步任务与日志 三个标签页 -->
-  <div class="page">
+  <div class="page modeling-page">
     <!-- 页头：标题说明、刷新按钮（loadAll）与新增数据源按钮（openDsModal） -->
     <div class="page-head">
       <div>
@@ -48,6 +48,7 @@
       <div style="padding: 14px 16px">
         <!-- 数据源接入标签页：数据源列表，支持测试连接（真实探测）、编辑、删除 -->
         <template v-if="activeTab === 'ds'">
+          <SourceSettings v-if="auth.user?.roleCode === 'system' && !loading" />
           <div class="table-wrap">
             <table>
               <thead>
@@ -349,12 +350,15 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import SourceSettings from '../components/auto/SourceSettings.vue'
+import { useAuthStore } from '../stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
 
 /** 页面数据加载中标记 */
-const loading = ref(false)
+const auth = useAuthStore()
+const loading = ref(true)
 /** 弹窗表单提交中标记 */
 const busy = ref(false)
 /** 当前激活标签页：ds（数据源接入）/ map（字段映射）/ task（同步任务与日志） */
