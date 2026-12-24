@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.ontology.platform.client.AiServiceClient;
 import com.ontology.platform.client.MinioClientService;
 import com.ontology.platform.client.TikaClient;
+import com.ontology.platform.client.VectorJdbc;
+import com.ontology.platform.config.PublicSandbox;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
@@ -62,6 +64,12 @@ public class KbService {
     private final AuditService auditService;
     /** 模型配置服务：提供默认 embedding 配置 */
     private final ModelConfigService modelConfigService;
+    private final PublicSandbox sandbox;
+    private final VectorJdbc vectors;
+
+    private static final double MANAGED_THRESHOLD = 0.35;
+    private static final String DOC_SELECT = "SELECT d.*, (SELECT COUNT(*) FROM kb_chunk c WHERE c.doc_id=d.id) AS actual_chunks " +
+            "FROM kb_doc d WHERE d.space_id IN (SELECT id FROM kb_space WHERE tenant_id = ?) ";
 
     /**
      * 构造注入依赖。
@@ -76,7 +84,7 @@ public class KbService {
      */
     public KbService(JdbcTemplate jdbc, MinioClientService minioService, TikaClient tikaClient,
                      AiServiceClient aiClient, AppProperties props, AuditService auditService,
-                     ModelConfigService modelConfigService) {
+                     ModelConfigService modelConfigService, PublicSandbox sandbox, VectorJdbc vectors) {
         this.jdbc = jdbc;
         this.minioService = minioService;
         this.tikaClient = tikaClient;
@@ -84,6 +92,8 @@ public class KbService {
         this.props = props;
         this.auditService = auditService;
         this.modelConfigService = modelConfigService;
+        this.sandbox = sandbox;
+        this.vectors = vectors;
     }
 
     /**
@@ -93,6 +103,15 @@ public class KbService {
      */
     private String tenant() {
         return ContextUtil.tenantId();
+    }
+
+    private boolean canApproveManaged() {
+        return sandbox.managedQa() && "system".equals(ContextUtil.attr("roleCode", ""))
+                && "admin".equals(ContextUtil.attr("username", ""));
+    }
+
+    private boolean managedApproval(byte[] bytes, boolean confirmed) {
+        return (confirmed && canApproveManaged()) || sandbox.approvedQaSample(bytes);
     }
 
     // ==================== 知识库空间 ====================
@@ -111,7 +130,7 @@ public class KbService {
             long id = ((Number) s.get("id")).longValue();
             // 统计该空间下的文档数量与切片总数
             Integer docCount = jdbc.queryForObject("SELECT COUNT(*) FROM kb_doc WHERE space_id = ?", Integer.class, id);
-            Integer chunkCount = jdbc.queryForObject("SELECT COALESCE(SUM(chunk_count),0) FROM kb_doc WHERE space_id = ?", Integer.class, id);
+            Integer chunkCount = jdbc.queryForObject("SELECT COUNT(*) FROM kb_chunk WHERE space_id = ?", Integer.class, id);
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", id);
             m.put("name", s.get("name"));
@@ -122,7 +141,7 @@ public class KbService {
             Map<String, Object> cfg = new LinkedHashMap<>();
             cfg.put("topK", s.get("top_k"));
             cfg.put("threshold", ((Number) s.get("threshold_val")).doubleValue());
-            cfg.put("model", s.get("embedding_model"));
+            cfg.put("model", sandbox.managedQa() ? props.getEmbeddingModel() : s.get("embedding_model"));
             cfg.put("rerank", s.get("rerank"));
             m.put("cfg", cfg);
             m.put("docsCount", docCount == null ? 0 : docCount);
@@ -136,7 +155,7 @@ public class KbService {
      * 新增或更新知识库空间配置。
      *
      * <p>检索参数兼容两种入参结构：优先读取 body.cfg 对象内的 topK/threshold/model/rerank，
-     * 若 cfg 为空则读取顶层同名字段；默认 topK=5、threshold=0.72、model 取应用配置默认向量模型、rerank=开启。
+     * 若 cfg 为空则读取顶层同名字段；默认 topK=5、托管阈值 0.35，自托管阈值 0.72、model 取应用配置默认向量模型、rerank=开启。
      *
      * <p>副作用：写 kb_space（带 tenant_id 隔离），记录审计日志。
      *
@@ -157,7 +176,7 @@ public class KbService {
         String color = JsonUtil.str(body, "color", "#7C5CFC");
         Map<String, Object> cfg = JsonUtil.asMap(body.get("cfg"));
         int topK = cfg.isEmpty() ? JsonUtil.intVal(body, "topK", 5) : JsonUtil.intVal(cfg, "topK", 5);
-        double threshold = cfg.isEmpty() ? JsonUtil.dbl(body, "threshold", 0.72) : JsonUtil.dbl(cfg, "threshold", 0.72);
+        double threshold = JsonUtil.dbl(cfg.isEmpty() ? body : cfg, "threshold", sandbox.managedQa() ? MANAGED_THRESHOLD : 0.72);
         String model = cfg.isEmpty() ? JsonUtil.str(body, "model", props.getEmbeddingModel()) : JsonUtil.str(cfg, "model", props.getEmbeddingModel());
         String rerank = cfg.isEmpty() ? JsonUtil.str(body, "rerank", "开启") : JsonUtil.str(cfg, "rerank", "开启");
         if (existingId > 0) {
@@ -186,7 +205,8 @@ public class KbService {
         if (spaces != null && spaces <= 1) {
             throw new BusinessException(44001, "至少保留一个知识库空间");
         }
-        List<Long> docIds = jdbc.queryForList("SELECT id FROM kb_doc WHERE space_id = ?", Long.class, id);
+        List<Long> docIds = jdbc.queryForList("SELECT id FROM kb_doc WHERE space_id = ? " +
+                "AND space_id IN (SELECT id FROM kb_space WHERE tenant_id = ?)", Long.class, id, tenant());
         // 逐个删除文档（会同时清理向量索引、MinIO 原始文件与切片）
         for (Long docId : docIds) {
             deleteDoc(docId);
@@ -208,8 +228,9 @@ public class KbService {
      */
     public List<Map<String, Object>> listDocs(long spaceId, String category, String status, String keyword) {
         // 动态拼接查询条件并使用参数化占位符防注入
-        StringBuilder sql = new StringBuilder("SELECT * FROM kb_doc WHERE space_id = ? ");
+        StringBuilder sql = new StringBuilder(DOC_SELECT + "AND d.space_id = ? ");
         List<Object> args = new ArrayList<>();
+        args.add(tenant());
         args.add(spaceId);
         if (category != null && !category.isBlank() && !"all".equals(category)) {
             sql.append("AND category = ? ");
@@ -249,8 +270,9 @@ public class KbService {
         m.put("category", row.get("category"));
         m.put("version", row.get("version"));
         m.put("status", row.get("status"));
-        m.put("chunks", row.get("chunk_count"));
-        m.put("chunkCount", row.get("chunk_count"));
+        m.put("hasOriginal", !JsonUtil.str(row, "bucket").isBlank() && !JsonUtil.str(row, "object_key").isBlank());
+        m.put("chunks", row.get("actual_chunks"));
+        m.put("chunkCount", row.get("actual_chunks"));
         m.put("owner", row.get("owner"));
         m.put("updated", row.get("updated_at") == null ? "" : String.valueOf(row.get("updated_at")));
         // 文件大小同时提供可读文本与字节数
@@ -293,7 +315,7 @@ public class KbService {
      */
     public Map<String, Object> getDoc(long id) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT d.*, DATE_FORMAT(d.updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at FROM kb_doc d WHERE d.id = ?", id);
+                DOC_SELECT + "AND d.id = ?", tenant(), id);
         if (rows.isEmpty()) {
             throw new BusinessException(44010, "文档不存在");
         }
@@ -322,7 +344,7 @@ public class KbService {
             throw new BusinessException(44002, "请选择要上传的文件");
         }
         // 校验知识库空间存在
-        Integer spaceExists = jdbc.queryForObject("SELECT COUNT(*) FROM kb_space WHERE id = ?", Integer.class, spaceId);
+        Integer spaceExists = jdbc.queryForObject("SELECT COUNT(*) FROM kb_space WHERE id = ? AND tenant_id = ?", Integer.class, spaceId, tenant());
         if (spaceExists == null || spaceExists == 0) {
             throw new BusinessException(44011, "知识库空间不存在");
         }
@@ -372,7 +394,8 @@ public class KbService {
             throw e instanceof BusinessException ? (BusinessException) e : new BusinessException(44003, "文件存储失败：" + e.getMessage());
         }
         // 解析文本 -> 切片 -> 调用 AI 服务建向量索引
-        processAndIndex(docId, spaceId, bytes, originalName);
+        boolean approved = managedApproval(bytes, Boolean.parseBoolean(JsonUtil.str(params, "managedApproved")));
+        processAndIndex(docId, spaceId, bytes, originalName, approved);
         auditService.log("上传知识文件", name, "成功", "空间 " + spaceId);
         return getDoc(docId);
     }
@@ -384,7 +407,7 @@ public class KbService {
      * <ul>
      *   <li>Tika 解析失败：status=解析失败，记录 error_msg</li>
      *   <li>索引接口返回 code != 0 或调用异常：status=索引失败，chunk_count 仍记录切片数</li>
-     *   <li>索引成功：status=已索引，chunk_count 取返回 count（缺省为切片数），清空 error_msg</li>
+     *   <li>索引成功：切片数与实际向量数一致，status=已索引，清空 error_msg</li>
      * </ul>
      *
      * @param docId    文档主键
@@ -392,7 +415,7 @@ public class KbService {
      * @param bytes    原始文件字节
      * @param filename 原始文件名（供 Tika 判断格式）
      */
-    private void processAndIndex(long docId, long spaceId, byte[] bytes, String filename) {
+    private void processAndIndex(long docId, long spaceId, byte[] bytes, String filename, boolean approved) {
         String text;
         try {
             // 1. 调用 Tika 解析文档为纯文本
@@ -408,6 +431,11 @@ public class KbService {
         for (String chunk : chunks) {
             jdbc.update("INSERT INTO kb_chunk (doc_id, space_id, chunk_index, content, char_count) VALUES (?,?,?,?,?)",
                     docId, spaceId, idx++, chunk, chunk.length());
+        }
+        if (sandbox.managedQa() && !approved) {
+            jdbc.update("UPDATE kb_doc SET status='待复核', chunk_count=?, error_msg=? WHERE id=?",
+                    chunks.size(), "文档仅在本地解析，需管理员确认可公开后才能进行云端向量化", docId);
+            return;
         }
         // 3. 回查切片主键，组装给 AI 服务的索引载荷
         List<Map<String, Object>> chunkRows = jdbc.queryForList(
@@ -425,17 +453,18 @@ public class KbService {
         payload.put("space_id", spaceId);
         payload.put("doc_id", docId);
         payload.put("chunks", items);
+        payload.put("managed_approved", approved);
         payload.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
         payload.put("trace_id", ContextUtil.traceId());
         try {
             // 4. 调用 AI 服务进行向量化并入库
             JsonNode node = aiClient.postJsonRaw("/api/ai/kb/index", payload);
-            int code = node.path("code").asInt(0);
-            if (code != 0) {
-                String msg = node.path("message").asText("向量化失败");
+            int code = node.path("code").asInt(-1);
+            int count = node.path("count").asInt(-1);
+            if (code != 0 || count <= 0 || count != chunks.size()) {
+                String msg = code != 0 ? node.path("message").asText("向量化失败") : "向量索引为空或与实际切片数量不符，请重试";
                 jdbc.update("UPDATE kb_doc SET status='索引失败', chunk_count=?, error_msg=? WHERE id=?", chunks.size(), trim(msg, 900), docId);
             } else {
-                int count = node.path("count").asInt(chunks.size());
                 jdbc.update("UPDATE kb_doc SET status='已索引', chunk_count=?, error_msg='' WHERE id=?", count, docId);
             }
         } catch (Exception e) {
@@ -448,19 +477,18 @@ public class KbService {
     /**
      * 重新索引指定文档：从 MinIO 取回原始文件，重新执行解析、切片与向量索引。
      *
-     * <p>若文档未记录 bucket/objectKey（如演示数据）或读取原始文件失败，则标记「解析失败」并返回文档详情，不抛异常。
+     * <p>未上传原件或未通过托管审批时拒绝重建，保留旧向量。
      *
      * @param docId 文档主键
      * @return 重新处理后的文档详情
      * @throws BusinessException 文档不存在时抛出 44010
      */
-    public Map<String, Object> reindex(long docId) {
+    public Map<String, Object> reindex(long docId, boolean managedApproved) {
         Map<String, Object> doc = getDoc(docId);
         String bucket = String.valueOf(doc.get("bucket"));
         String objectKey = String.valueOf(doc.get("objectKey"));
-        if (bucket.isBlank() || objectKey.isBlank()) {
-            jdbc.update("UPDATE kb_doc SET status='解析失败', error_msg=? WHERE id=?", "原始文件不存在（演示数据未上传源文件）", docId);
-            return getDoc(docId);
+        if (!Boolean.TRUE.equals(doc.get("hasOriginal"))) {
+            throw new BusinessException(44012, "未上传原件，请上传原始文档后再索引");
         }
         byte[] bytes;
         try {
@@ -470,9 +498,15 @@ public class KbService {
             return getDoc(docId);
         }
         long spaceId = ((Number) doc.get("spaceId")).longValue();
-        processAndIndex(docId, spaceId, bytes, String.valueOf(doc.get("name")));
-        auditService.log("重新索引知识文件", String.valueOf(doc.get("name")), "成功", "文档 " + docId);
-        return getDoc(docId);
+        boolean approved = managedApproval(bytes, managedApproved);
+        if (sandbox.managedQa() && !approved) {
+            throw new BusinessException(40311, "该文件需管理员确认可公开后才能进行云端向量化", 403);
+        }
+        processAndIndex(docId, spaceId, bytes, String.valueOf(doc.get("name")), approved);
+        Map<String, Object> result = getDoc(docId);
+        auditService.log("重新索引知识文件", String.valueOf(doc.get("name")),
+                "已索引".equals(result.get("status")) ? "成功" : "失败", "文档 " + docId);
+        return result;
     }
 
     /**
@@ -502,12 +536,12 @@ public class KbService {
     /**
      * 删除文档：通知 AI 服务删除向量索引 -> 删除 MinIO 原始文件 -> 删除 kb_chunk 与 kb_doc 记录。
      *
-     * <p>容错：AI 删除向量失败仅记录警告，不阻断后续清理；文档不存在时静默返回。
+     * <p>容错：托管模式下，向量删除未经确认时保留文档和原件，阻止继续删除所属空间。
      *
      * @param docId 文档主键
      */
     public void deleteDoc(long docId) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM kb_doc WHERE id = ?", docId);
+        List<Map<String, Object>> rows = jdbc.queryForList(DOC_SELECT + "AND d.id = ?", tenant(), docId);
         if (rows.isEmpty()) {
             return;
         }
@@ -517,9 +551,15 @@ public class KbService {
         payload.put("tenant_id", tenant());
         payload.put("doc_id", docId);
         try {
-            aiClient.postJsonRaw("/api/ai/kb/delete", payload);
+            JsonNode response = aiClient.postJsonRaw("/api/ai/kb/delete", payload);
+            if (response.path("code").asInt(-1) != 0) {
+                throw new IllegalStateException("向量服务未确认删除");
+            }
         } catch (Exception e) {
             log.warn("delete vectors failed doc={}: {}", docId, e.getMessage());
+            if (sandbox.managedQa()) {
+                throw new BusinessException(50042, "向量删除未确认，已停止删除。请稍后重试", 502);
+            }
         }
         // 2. 删除 MinIO 原始文件
         minioService.removeObject(String.valueOf(row.get("bucket")), String.valueOf(row.get("object_key")));
@@ -565,8 +605,6 @@ public class KbService {
     /**
      * 文档切片预览：返回文档信息及前 20 条切片（切片序号从 1 开始展示）。
      *
-     * <p>无切片时返回一条占位切片，内容取文档描述或「暂无切片内容」。
-     *
      * @param docId 文档主键
      * @return 包含 doc 与 chunks 的结果
      * @throws BusinessException 文档不存在时抛出 44010
@@ -583,13 +621,6 @@ public class KbService {
             m.put("content", c.get("content"));
             m.put("charCount", c.get("char_count"));
             slices.add(m);
-        }
-        if (slices.isEmpty()) {
-            Map<String, Object> fallback = new LinkedHashMap<>();
-            fallback.put("index", 1);
-            fallback.put("content", String.valueOf(doc.getOrDefault("desc", "暂无切片内容")));
-            fallback.put("charCount", 0);
-            slices.add(fallback);
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("doc", doc);
@@ -634,9 +665,9 @@ public class KbService {
         }
         // 解析召回参数，缺省时使用空间配置，再兜底默认值
         int topK = JsonUtil.intVal(body, "topK", 0);
-        double threshold = JsonUtil.dbl(body, "threshold", -1);
+        double threshold = JsonUtil.dbl(body, "threshold", sandbox.managedQa() ? MANAGED_THRESHOLD : -1);
         if (!spaceIds.isEmpty()) {
-            List<Map<String, Object>> spaces = jdbc.queryForList("SELECT * FROM kb_space WHERE id = ?", spaceIds.get(0));
+            List<Map<String, Object>> spaces = jdbc.queryForList("SELECT * FROM kb_space WHERE id = ? AND tenant_id = ?", spaceIds.get(0), tenant());
             if (!spaces.isEmpty()) {
                 if (topK <= 0) {
                     topK = ((Number) spaces.get(0).get("top_k")).intValue();
@@ -654,6 +685,11 @@ public class KbService {
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("query", query);
+        // 内部工具会复用本方法，只有知识库页面的独立召回请求允许托管检索。
+        var request = ContextUtil.request();
+        if (sandbox.managedQa() && request != null && "/api/kb/recall".equals(request.getRequestURI())) {
+            payload.put("managed_approved", true);
+        }
         payload.put("space_ids", spaceIds);
         payload.put("top_k", topK);
         payload.put("threshold", threshold);
@@ -693,28 +729,31 @@ public class KbService {
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("hits", hits);
-        result.put("topK", topK);
-        result.put("threshold", threshold);
+        result.put("topK", node.path("top_k").asInt(topK));
+        result.put("threshold", node.path("threshold").asDouble(threshold));
         result.put("spaceIds", spaceIds);
         result.put("message", hits.isEmpty() ? "未召回命中结果（所有片段相似度低于阈值）" : "召回 " + hits.size() + " 条结果");
         return result;
     }
 
     /**
-     * 知识库统计：文档数、切片数、空间数、默认向量模型（vectorChunks 固定返回 0）。
+     * 知识库统计：文档数、切片数、空间数、默认向量模型和实际向量数。
      *
      * @return 统计结果
      */
     public Map<String, Object> stats() {
         Map<String, Object> result = new LinkedHashMap<>();
-        Integer docs = jdbc.queryForObject("SELECT COUNT(*) FROM kb_doc", Integer.class);
-        Integer chunks = jdbc.queryForObject("SELECT COALESCE(SUM(chunk_count),0) FROM kb_doc", Integer.class);
-        Integer spaces = jdbc.queryForObject("SELECT COUNT(*) FROM kb_space", Integer.class);
+        String scope = " WHERE space_id IN (SELECT id FROM kb_space WHERE tenant_id = ?)";
+        Integer docs = jdbc.queryForObject("SELECT COUNT(*) FROM kb_doc" + scope, Integer.class, tenant());
+        Integer chunks = jdbc.queryForObject("SELECT COUNT(*) FROM kb_chunk" + scope, Integer.class, tenant());
+        Integer spaces = jdbc.queryForObject("SELECT COUNT(*) FROM kb_space WHERE tenant_id = ?", Integer.class, tenant());
         result.put("docs", docs == null ? 0 : docs);
         result.put("chunks", chunks == null ? 0 : chunks);
         result.put("spaces", spaces == null ? 0 : spaces);
         result.put("embeddingModel", props.getEmbeddingModel());
-        result.put("vectorChunks", 0);
+        result.put("vectorChunks", vectors.countChunks(tenant()));
+        result.put("managedQa", sandbox.managedQa());
+        result.put("canApproveManaged", canApproveManaged());
         return result;
     }
 

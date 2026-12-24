@@ -16,9 +16,11 @@
 - ``agent_runtime.py``、``workflow.py`` 使用 ``backend_url`` 调用后端内部接口。
 """
 
+import re
 from functools import lru_cache
 from typing import Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -87,8 +89,14 @@ class Settings(BaseSettings):
     # Service
     # 公开演示环境只允许运行业务逻辑和固定的内部接口，禁止请求自定义外部服务。
     sqw_public_sandbox: bool = False
+    # 只用于内网问答中继。通用模型、智能体、工作流和工具不能使用该令牌。
+    sqw_qa_token: str = Field(default="", repr=False, exclude=True)
     # 服务名称，用于健康检查返回与日志标识
     service_name: str = "ai-service"
+
+    @property
+    def managed_qa_configured(self) -> bool:
+        return self.sqw_public_sandbox and re.fullmatch(r"[0-9a-f]{64}", self.sqw_qa_token) is not None
 
     @property
     def llm_configured(self) -> bool:

@@ -14,6 +14,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
@@ -78,6 +79,16 @@ public class AiServiceClient {
 
     /** 普通 JSON 请求使用的 RestTemplate（全局共享 Bean）。 */
     private final RestTemplate restTemplate;
+    private final RestTemplate indexClient = vectorClient(55_000);
+    private final RestTemplate recallClient = vectorClient(25_000);
+
+    private static RestTemplate vectorClient(int readTimeout) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(3_000);
+        factory.setReadTimeout(readTimeout);
+        return new RestTemplate(factory);
+    }
+
     /** 应用配置属性，提供 ai-service 地址。 */
     private final AppProperties properties;
     /** SSE 流式请求使用的 JDK HttpClient。 */
@@ -166,7 +177,12 @@ public class AiServiceClient {
     public JsonNode postJsonRaw(String path, Object body) {
         try {
             HttpEntity<String> entity = new HttpEntity<>(MAPPER.writeValueAsString(body), contextHeaders(MediaType.APPLICATION_JSON));
-            ResponseEntity<String> response = restTemplate.exchange(url(path), HttpMethod.POST, entity, String.class);
+            RestTemplate client = switch (path) {
+                case "/api/ai/kb/index" -> indexClient;
+                case "/api/ai/recall" -> recallClient;
+                default -> restTemplate;
+            };
+            ResponseEntity<String> response = client.exchange(url(path), HttpMethod.POST, entity, String.class);
             return MAPPER.readTree(response.getBody() == null ? "{}" : response.getBody());
         } catch (HttpStatusCodeException e) {
             try {

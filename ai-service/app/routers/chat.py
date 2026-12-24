@@ -69,7 +69,7 @@ from ..schemas import (
 )
 from ..skill_matcher import evaluate_skills
 from ..sse import error_event, sse_event
-from .. import vector_store
+from .. import managed_qa, vector_store
 
 # 路由实例：统一前缀 /api/ai，Swagger 标签 ai
 router = APIRouter(prefix="/api/ai", tags=["ai"])
@@ -85,6 +85,7 @@ class KbIndexRequest(BaseModel):
         doc_id: 文档 ID（整文档替换维度）。
         chunks: 切片列表，每项可包含 chunk_id、chunk_index、content。
         embedding_config: 可选向量模型配置。
+        managed_approved: 公开沙箱仅处理由后端确认授权的文档。
         trace_id: 链路追踪 ID，可选。
     """
 
@@ -92,6 +93,7 @@ class KbIndexRequest(BaseModel):
     space_id: int
     doc_id: int
     chunks: List[Dict[str, Any]] = Field(default_factory=list)
+    managed_approved: bool = Field(default=False, strict=True)
     embedding_config: Optional[Dict[str, Any]] = None
     trace_id: Optional[str] = None
 
@@ -128,7 +130,10 @@ async def kb_index(req: KbIndexRequest):
         成功：``{"code": 0, "count": 写入条数, "dim": 向量维度}``；
         失败：``{"code": 错误码, "message": 错误信息, "count": 0}``。
     """
-    if not embedding_available(req.embedding_config):
+    managed = settings.managed_qa_configured
+    if managed and not req.managed_approved:
+        return {"code": ERR_SANDBOX_RESTRICTED, "message": "请由管理员确认文档可用于模型索引。", "count": 0}
+    if not managed and not embedding_available(req.embedding_config):
         return {
             "code": ERR_EMBEDDING_NOT_CONFIGURED,
             "message": "未配置 Embedding 服务，无法完成切片向量化",
@@ -142,7 +147,10 @@ async def kb_index(req: KbIndexRequest):
             return {"code": 0, "count": 0}
         # 提取切片文本并批量向量化（顺序与 items 一一对应）
         contents = [str(c.get("content") or "") for c in items]
-        vectors = await embed_texts(contents, embedding_config=req.embedding_config)
+        if managed:
+            vectors = await managed_qa.embed(contents)
+        else:
+            vectors = await embed_texts(contents, embedding_config=req.embedding_config)
         rows = []
         for idx, chunk in enumerate(items):
             rows.append(
@@ -159,11 +167,15 @@ async def kb_index(req: KbIndexRequest):
             space_id=req.space_id,
             doc_id=req.doc_id,
             items=rows,
+            managed_qa=managed,
         )
         return {"code": 0, "count": count, "dim": len(vectors[0]) if vectors else 0}
     except AIError as exc:
         return {"code": exc.code, "message": exc.message, "count": 0}
     except Exception as exc:  # noqa: BLE001
+        if managed:
+            logger.warning("managed indexing failed (%s)", type(exc).__name__)
+            return {"code": ERR_MODEL_CALL_FAILED, "message": "知识切片索引失败，请联系管理员。", "count": 0}
         logger.exception("kb index failed")
         return {"code": ERR_MODEL_CALL_FAILED, "message": f"知识切片向量化失败：{exc}", "count": 0}
 
@@ -305,13 +317,19 @@ async def recall(req: RecallRequest):
         成功：``{"code": 0, "hits": 命中列表, "top_k": ..., "threshold": ...}``；
         失败：``{"code": 错误码, "message": 错误信息, "hits": []}``。
     """
-    if not embedding_available(req.embedding_config):
+    managed = settings.managed_qa_configured
+    if managed and not req.managed_approved:
+        return {"code": ERR_SANDBOX_RESTRICTED, "message": "公开演示环境未开放此场景的向量召回。", "hits": []}
+    if not managed and not embedding_available(req.embedding_config):
         return {
             "code": ERR_EMBEDDING_NOT_CONFIGURED,
             "message": "未配置 Embedding 服务，无法执行向量召回",
             "hits": [],
         }
     try:
+        if managed:
+            hits = await managed_qa.retrieve(req)
+            return {"code": 0, "hits": hits, **managed_qa.search_options(req)}
         # 仅对查询文本向量化，取第一个向量用于 pgvector 相似度检索
         vectors = await embed_texts([req.query], embedding_config=req.embedding_config)
         hits = vector_store.search(
@@ -325,6 +343,9 @@ async def recall(req: RecallRequest):
     except AIError as exc:
         return {"code": exc.code, "message": exc.message, "hits": []}
     except Exception as exc:  # noqa: BLE001
+        if managed:
+            logger.warning("managed recall failed (%s)", type(exc).__name__)
+            return {"code": ERR_MODEL_CALL_FAILED, "message": "知识库检索失败，请稍后再试。", "hits": []}
         logger.exception("recall failed")
         return {"code": ERR_MODEL_CALL_FAILED, "message": f"向量召回失败：{exc}", "hits": []}
 
@@ -347,20 +368,23 @@ async def rag_ask(req: RagAskRequest):
         ``EventSourceResponse``，心跳间隔 15 秒。
     """
     trace_id = req.trace_id or f"qa-{int(time.time() * 1000)}"
+    # Java 与 AI 两侧均须放行，避免后端停用受控问答后请求仍被转发。
+    managed = settings.managed_qa_configured and req.managed_approved is True
+    model = managed_qa.MODEL if managed else req.model or settings.llm_model
 
     async def gen() -> AsyncIterator[Dict[str, str]]:
         """SSE 事件生成器：start → tool(retrieval) → delta* → end / error。"""
-        yield sse_event("start", {"trace_id": trace_id, "model": req.model or settings.llm_model})
-        if settings.sqw_public_sandbox:
+        yield sse_event("start", {"trace_id": trace_id, "model": model})
+        if settings.sqw_public_sandbox and not managed:
             yield error_event(
                 ERR_SANDBOX_RESTRICTED,
                 "公开演示环境未开放模型调用，无法生成回答。请直接查看知识库，或在已配置模型的独立环境中提问。",
             )
             return
-        if not llm_available(req.model, req.llm_config, req.model_configs):
+        if not managed and not llm_available(req.model, req.llm_config, req.model_configs):
             yield error_event(ERR_LLM_NOT_CONFIGURED, "未配置可用的对话模型，请联系管理员配置后重试。")
             return
-        if not embedding_available(req.embedding_config):
+        if not managed and not embedding_available(req.embedding_config):
             yield error_event(ERR_EMBEDDING_NOT_CONFIGURED, "未配置可用的向量模型，无法检索知识库。请联系管理员配置后重试。")
             return
         hits: List[Dict[str, Any]] = []
@@ -370,14 +394,17 @@ async def rag_ask(req: RagAskRequest):
                 "tool",
                 {"name": "retrieval", "status": "running", "message": "正在检索知识库"},
             )
-            vectors = await embed_texts([req.question], embedding_config=req.embedding_config)
-            hits = vector_store.search(
-                tenant_id=req.tenant_id,
-                query_embedding=vectors[0],
-                space_ids=req.space_ids,
-                top_k=req.top_k,
-                threshold=req.threshold,
-            )
+            if managed:
+                hits = await managed_qa.retrieve(req)
+            else:
+                vectors = await embed_texts([req.question], embedding_config=req.embedding_config)
+                hits = vector_store.search(
+                    tenant_id=req.tenant_id,
+                    query_embedding=vectors[0],
+                    space_ids=req.space_ids,
+                    top_k=req.top_k,
+                    threshold=req.threshold,
+                )
             # 构造引用来源列表，供前端展示与答案标注
             citations = [
                 {
@@ -400,31 +427,36 @@ async def rag_ask(req: RagAskRequest):
                 },
             )
 
-            # 将召回片段拼接为带编号的参考资料；无命中时给出占位说明
-            context_text = "\n\n".join(
-                f"[{i + 1}] {h['content']}" for i, h in enumerate(hits)
-            ) or "（知识库未召回相关内容）"
-            system_prompt = (
-                "你是能源运营领域的智能问答助手。请严格依据给定的知识库片段回答问题，"
-                "不确定时明确说明，并在引用处用 [1][2] 标注来源编号。回答使用简洁中文。"
-            )
-            messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
-            # 注入最近 6 条历史对话，兼顾上下文与 token 开销
-            if req.history:
-                for item in req.history[-6:]:
-                    messages.append({"role": item.role, "content": item.content})
-            # 将知识库片段与用户问题拼接为用户消息
-            user_prompt = f"知识库片段：\n{context_text}\n\n用户问题：{req.question}"
-            messages.append({"role": "user", "content": user_prompt})
+            if managed:
+                events = managed_qa.answer_events(req, hits)
+            else:
+                # 将召回片段拼接为带编号的参考资料；无命中时给出占位说明
+                context_text = "\n\n".join(
+                    f"[{i + 1}] {h['content']}" for i, h in enumerate(hits)
+                ) or "（知识库未召回相关内容）"
+                system_prompt = (
+                    "你是能源运营领域的智能问答助手。请严格依据给定的知识库片段回答问题，"
+                    "不确定时明确说明，并在引用处用 [1][2] 标注来源编号。回答使用简洁中文。"
+                )
+                messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+                # 注入最近 6 条历史对话，兼顾上下文与 token 开销
+                if req.history:
+                    for item in req.history[-6:]:
+                        messages.append({"role": item.role, "content": item.content})
+                # 将知识库片段与用户问题拼接为用户消息
+                user_prompt = f"知识库片段：\n{context_text}\n\n用户问题：{req.question}"
+                messages.append({"role": "user", "content": user_prompt})
+
+                events = stream_chat_events(
+                    messages,
+                    model=req.model,
+                    model_config=req.llm_config,
+                    model_configs=req.model_configs,
+                )
 
             full: List[str] = []
             reasoning_parts: List[str] = []
-            async for ev in stream_chat_events(
-                messages,
-                model=req.model,
-                model_config=req.llm_config,
-                model_configs=req.model_configs,
-            ):
+            async for ev in events:
                 if ev.get("type") == "reasoning":
                     # 思考过程增量：单独以 reasoning 事件推送
                     reasoning_delta = ev.get("content") or ""
@@ -443,12 +475,16 @@ async def rag_ask(req: RagAskRequest):
                     "reasoning": "".join(reasoning_parts),
                     "citations": citations,
                     "trace_id": trace_id,
-                    "model": req.model or settings.llm_model,
+                    "model": model,
                 },
             )
         except AIError as exc:
             yield error_event(exc.code, exc.message)
         except Exception as exc:  # noqa: BLE001
+            if managed:
+                logger.warning("managed RAG failed (%s)", type(exc).__name__)
+                yield error_event(ERR_MODEL_CALL_FAILED, "知识库问答失败，请稍后再试。")
+                return
             logger.exception("rag ask failed")
             yield error_event(ERR_MODEL_CALL_FAILED, f"问答执行失败：{exc}")
 
