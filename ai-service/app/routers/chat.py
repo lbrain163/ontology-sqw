@@ -41,6 +41,7 @@ from ..errors import (
     ERR_EXTRACT_FAILED,
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
+    ERR_SANDBOX_RESTRICTED,
 )
 from ..llm import (
     complete_chat,
@@ -333,7 +334,7 @@ async def rag_ask(req: RagAskRequest):
     """RAG 知识库问答接口（SSE）。
 
     流程：
-    1. 发送 start 事件；校验 LLM 与 Embedding 可用性，不可用则发送 error 事件；
+    1. 发送 start 事件；检查公开演示限制与模型配置，不可用则发送 error 事件；
     2. 发送 tool(retrieval, running) 事件，向量化问题并检索 pgvector；
     3. 生成引用列表（citations：文档/切片/空间/得分/摘要），发送 tool(retrieval, completed) 事件；
     4. 将命中片段拼接为带编号的参考资料，结合系统提示词、最近 6 条历史与用户问题组装消息；
@@ -350,14 +351,17 @@ async def rag_ask(req: RagAskRequest):
     async def gen() -> AsyncIterator[Dict[str, str]]:
         """SSE 事件生成器：start → tool(retrieval) → delta* → end / error。"""
         yield sse_event("start", {"trace_id": trace_id, "model": req.model or settings.llm_model})
-        if not llm_available(req.model, req.llm_config, req.model_configs):
+        if settings.sqw_public_sandbox:
             yield error_event(
-                ERR_LLM_NOT_CONFIGURED,
-                "未配置大模型服务，请设置 LLM_BASE_URL、LLM_API_KEY 与 LLM_MODEL",
+                ERR_SANDBOX_RESTRICTED,
+                "公开演示环境未开放模型调用，无法生成回答。请直接查看知识库，或在已配置模型的独立环境中提问。",
             )
             return
+        if not llm_available(req.model, req.llm_config, req.model_configs):
+            yield error_event(ERR_LLM_NOT_CONFIGURED, "未配置可用的对话模型，请联系管理员配置后重试。")
+            return
         if not embedding_available(req.embedding_config):
-            yield error_event(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，无法执行知识库检索")
+            yield error_event(ERR_EMBEDDING_NOT_CONFIGURED, "未配置可用的向量模型，无法检索知识库。请联系管理员配置后重试。")
             return
         hits: List[Dict[str, Any]] = []
         try:

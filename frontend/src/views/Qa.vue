@@ -373,8 +373,9 @@ function stopStreaming() {
  *    - tool ：status=running 更新检索进度文案；status=completed 显示命中知识片段数量；
  *    - delta：将增量文本追加到消息 content 并滚动到底部；
  *    - end  ：以完整内容覆盖（兜底增量），写入引用来源 citations、模型、时间、消息 ID，
- *             结束流式状态并清空工具状态；若后端返回新 sessionId 则更新当前会话；
+ *             结束流式状态并清空工具状态；
  *    - error：记录错误信息，标记流式结束与失败状态；
+ *    - start 时绑定服务端已创建的会话，兼容仅在 end 或 error 返回 sessionId 的服务；
  * 5. 异常捕获：请求或流读取失败时，将仍在流式的助手消息标记为失败并展示错误；
  * 6. finally：兜底结束流式状态、释放 controller，并刷新会话列表与统计（忽略刷新失败）。
  */
@@ -399,10 +400,11 @@ async function send() {
     streaming: true,
     error: '',
   })
-  const assistantIdx = messages.value.length - 1
+  const msg = messages.value[messages.value.length - 1]
   scrollToBottom()
   streaming.value = true
   controller = new AbortController()
+  const { signal } = controller
 
   try {
     const body: any = {
@@ -416,8 +418,10 @@ async function send() {
       '/api/qa/ask',
       body,
       (event, data) => {
-        const msg = messages.value[assistantIdx]
-        if (!msg) return
+        if (!msg.streaming || signal.aborted) return
+        if (data?.sessionId && activeSession.value?.id !== data.sessionId && ['start', 'end', 'error'].includes(event)) {
+          activeSession.value = { id: data.sessionId, title: question.slice(0, 30) }
+        }
         if (event === 'start') {
           msg.model = data?.model || ''
           msg.toolStatus = { state: 'running', text: '正在检索知识库并生成回答...' }
@@ -444,11 +448,6 @@ async function send() {
           msg.id = data?.messageId || msg.id
           msg.streaming = false
           msg.toolStatus = null
-          if (data?.sessionId) {
-            if (!activeSession.value || activeSession.value.id !== data.sessionId) {
-              activeSession.value = { id: data.sessionId, title: question.length > 30 ? question.slice(0, 30) : question }
-            }
-          }
           scrollToBottom()
         } else if (event === 'error') {
           msg.error = data?.message || '问答执行失败'
@@ -458,23 +457,25 @@ async function send() {
           scrollToBottom()
         }
       },
-      controller.signal,
+      signal,
     )
   } catch (e: any) {
-    const msg = messages.value[assistantIdx]
-    if (msg && msg.streaming) {
+    if (msg.streaming && !signal.aborted) {
       msg.streaming = false
       msg.error = e?.message || '问答请求失败'
       msg.toolStatus = { state: 'failed', text: '请求失败' }
     }
   } finally {
-    const msg = messages.value[assistantIdx]
-    if (msg && msg.streaming) {
-      msg.streaming = false
-      if (msg.toolStatus && msg.toolStatus.state === 'running') msg.toolStatus = null
+    if (!signal.aborted) {
+      if (msg.streaming) {
+        msg.streaming = false
+        msg.error = '问答连接中断，未收到完整回答，请重试。'
+        msg.toolStatus = { state: 'failed', text: '连接中断' }
+        scrollToBottom()
+      }
+      streaming.value = false
+      controller = null
     }
-    streaming.value = false
-    controller = null
     try {
       await Promise.all([loadSessions(), loadStats()])
     } catch {

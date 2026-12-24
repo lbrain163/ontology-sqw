@@ -17,6 +17,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriUtils;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -29,7 +30,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -92,6 +93,8 @@ public class AiServiceClient {
         this.restTemplate = restTemplate;
         this.properties = properties;
         this.httpClient = HttpClient.newBuilder()
+                // Uvicorn 不支持 JDK 明文 HTTP/2 升级，带请求体的 h2c 请求会返回 400。
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
     }
@@ -107,21 +110,20 @@ public class AiServiceClient {
     }
 
     /**
-     * 构建透传上下文的 JSON 请求头。
+     * 普通请求与 SSE 共用同一组上下文请求头。
      *
-     * <p>包含：Content-Type=application/json、Accept=application/json，
-     * 以及来自当前请求上下文的 {@code X-Tenant-Id}、{@code X-User-Id}、{@code X-Data-Scope}、
-     * {@code X-Trace-Id}（优先取 MDC 中的 traceId）。</p>
+     * <p>数据范围是可编辑的中文描述。仅在 HTTP 边界按 UTF-8 百分号编码，
+     * 避免 JDK 拒绝中文头值。下游如需读取原文，应解码一次。</p>
      *
      * @return 请求头对象
      */
-    private HttpHeaders contextHeaders() {
+    private HttpHeaders contextHeaders(MediaType accept) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.setAccept(java.util.List.of(MediaType.APPLICATION_JSON));
+        headers.setAccept(List.of(accept));
         headers.set("X-Tenant-Id", ContextUtil.tenantId());
         headers.set("X-User-Id", ContextUtil.userId());
-        headers.set("X-Data-Scope", ContextUtil.dataScope());
+        headers.set("X-Data-Scope", UriUtils.encode(ContextUtil.dataScope(), StandardCharsets.UTF_8));
         String traceId = MDC.get("traceId");
         headers.set("X-Trace-Id", traceId == null ? ContextUtil.traceId() : traceId);
         return headers;
@@ -139,7 +141,7 @@ public class AiServiceClient {
     public JsonNode getJson(String path) {
         try {
             ResponseEntity<String> response = restTemplate.exchange(url(path), HttpMethod.GET,
-                    new HttpEntity<>(contextHeaders()), String.class);
+                    new HttpEntity<>(contextHeaders(MediaType.APPLICATION_JSON)), String.class);
             return MAPPER.readTree(response.getBody() == null ? "{}" : response.getBody());
         } catch (Exception e) {
             throw new BusinessException(50020, "AI 服务不可用：" + e.getMessage(), 502);
@@ -163,7 +165,7 @@ public class AiServiceClient {
      */
     public JsonNode postJsonRaw(String path, Object body) {
         try {
-            HttpEntity<String> entity = new HttpEntity<>(MAPPER.writeValueAsString(body), contextHeaders());
+            HttpEntity<String> entity = new HttpEntity<>(MAPPER.writeValueAsString(body), contextHeaders(MediaType.APPLICATION_JSON));
             ResponseEntity<String> response = restTemplate.exchange(url(path), HttpMethod.POST, entity, String.class);
             return MAPPER.readTree(response.getBody() == null ? "{}" : response.getBody());
         } catch (HttpStatusCodeException e) {
@@ -213,8 +215,7 @@ public class AiServiceClient {
      *   <li>将请求体序列化为 JSON，失败抛出错误码 50021 的业务异常。</li>
      *   <li>使用 JDK HttpClient 发送 POST 请求，请求超时 180 秒，Accept 为 {@code text/event-stream}，
      *       并透传租户、用户、数据范围与 traceId 请求头。</li>
-     *   <li>若响应状态码非 200：读取错误响应体，尝试从中提取 {@code message} 字段，
-     *       向输出流写出一条 {@code error} 事件后返回。</li>
+     *   <li>若响应状态码非 200：向事件处理器分发 {@code error}，不向前端回显原始错误页面。</li>
      *   <li>若响应状态码为 200：按 SSE 协议逐行解析上游事件流——遇到 {@code event:} 记录事件名，
      *       遇到 {@code data:} 拼接数据（多行数据以换行连接，去掉冒号后的一个可选空格），
      *       遇到空行时将累积的事件通过 {@link #dispatchSse} 分发出去；流结束时再分发剩余事件。</li>
@@ -240,30 +241,15 @@ public class AiServiceClient {
             // 1. 构建流式 POST 请求：超时 180 秒，透传上下文请求头
             HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url(path)))
                     .timeout(Duration.ofSeconds(180))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .header("X-Tenant-Id", ContextUtil.tenantId())
-                    .header("X-User-Id", ContextUtil.userId())
-                    .header("X-Data-Scope", ContextUtil.dataScope())
-                    .header("X-Trace-Id", MDC.get("traceId") == null ? ContextUtil.traceId() : MDC.get("traceId"))
                     .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8));
+            contextHeaders(MediaType.TEXT_EVENT_STREAM).toSingleValueMap().forEach(builder::header);
             HttpResponse<InputStream> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-            // 2. 非 200 响应：读取错误体，尽量提取 message 字段后以 error 事件通知前端
+            // 2. HTTP 错误也经过事件处理器，使调用方能关联会话并记录失败。
             if (response.statusCode() != 200) {
-                String errBody;
-                try (InputStream is = response.body()) {
-                    errBody = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-                }
-                String msg = errBody;
-                try {
-                    JsonNode node = MAPPER.readTree(errBody);
-                    if (node.has("message")) {
-                        msg = node.path("message").asText(errBody);
-                    }
-                } catch (Exception ignored) {
-                    // keep raw
-                }
-                writeSse(out, "error", MAPPER.writeValueAsString(Map.of("code", 50021, "message", msg)));
+                response.body().close();
+                log.warn("AI SSE request failed path={} status={} traceId={}", path, response.statusCode(), ContextUtil.traceId());
+                dispatchSse(out, handler, "error", JsonUtil.toJson(Map.of(
+                        "code", 50021, "message", "AI 服务请求失败（HTTP " + response.statusCode() + "），请联系管理员。")));
                 return;
             }
             // 3. 200 响应：逐行解析 SSE 协议并转发事件
@@ -302,13 +288,10 @@ public class AiServiceClient {
             throw e;
         } catch (Exception e) {
             // 4. 兜底：记录错误日志并向前端写出 error 事件
-            log.error("AI SSE stream failed", e);
+            log.error("AI SSE stream failed path={} traceId={}", path, ContextUtil.traceId(), e);
             try {
-                String data = MAPPER.writeValueAsString(Map.of("code", 50021, "message", "AI 服务调用失败：" + e.getMessage()));
-                String modified = handler == null ? data : handler.handle("error", data);
-                if (modified != null) {
-                    writeSse(out, "error", modified);
-                }
+                dispatchSse(out, handler, "error", JsonUtil.toJson(Map.of(
+                        "code", 50021, "message", "AI 服务连接异常，请稍后重试。")));
             } catch (Exception ignored) {
                 // ignore
             }
@@ -328,7 +311,7 @@ public class AiServiceClient {
      * @param dataBuf  事件数据缓冲区
      * @throws IOException 写出事件失败时抛出
      */
-    private void dispatchSse(OutputStream out, SseEventHandler handler, String event, StringBuilder dataBuf) throws IOException {
+    private void dispatchSse(OutputStream out, SseEventHandler handler, String event, CharSequence dataBuf) throws IOException {
         if (dataBuf.length() == 0) {
             return;
         }
