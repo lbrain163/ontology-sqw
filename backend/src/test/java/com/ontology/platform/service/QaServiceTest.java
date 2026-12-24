@@ -2,11 +2,13 @@ package com.ontology.platform.service;
 
 import com.ontology.platform.client.AiServiceClient;
 import com.ontology.platform.common.JsonUtil;
+import com.ontology.platform.config.PublicSandbox;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementCreator;
 import org.springframework.jdbc.support.KeyHolder;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayOutputStream;
 import java.util.List;
@@ -21,7 +23,7 @@ class QaServiceTest {
     private final JdbcTemplate db = mock(JdbcTemplate.class);
     private final AuditService audit = mock(AuditService.class);
     private final AiServiceClient client = mock(AiServiceClient.class);
-    private final QaService service = new QaService(db, client, audit, mock(ModelConfigService.class));
+    private final QaService service = new QaService(db, client, audit, mock(ModelConfigService.class), new PublicSandbox(false));
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     @BeforeEach
@@ -67,13 +69,37 @@ class QaServiceTest {
         Map<String, Object> question = Map.of("role", "user", "content", "上次提问");
         Map<String, Object> answer = Map.of("role", "assistant", "content", "上次回答");
         Map<String, Object> failed = Map.of("role", "user", "content", QUESTION);
-        when(db.queryForObject(contains("COUNT(*) FROM qa_session"), eq(Integer.class), eq(17L))).thenReturn(1);
+        when(db.queryForObject(contains("COUNT(*) FROM qa_session"), eq(Integer.class), eq(17L), eq("default"), eq("system"))).thenReturn(1);
         when(db.queryForList(contains("SELECT role, content"), eq(17L)))
                 .thenReturn(List.of(failed, answer, question, failed));
         service.askStream(Map.of("sessionId", 17, "question", QUESTION), out);
         verify(client).streamSse(eq("/api/ai/rag/ask"), argThat(body ->
                 List.of(question, answer).equals(((Map<?, ?>) body).get("history"))), same(out), any());
         verify(db, never()).update(any(PreparedStatementCreator.class), any(KeyHolder.class));
+    }
+
+    @Test
+    void managedApprovalOnlyComesFromTheServer() {
+        PublicSandbox sandbox = new PublicSandbox(true);
+        ModelConfigService configs = mock(ModelConfigService.class);
+        QaService qa = new QaService(db, client, audit, configs, sandbox);
+        for (boolean enabled : List.of(false, true)) {
+            ReflectionTestUtils.setField(sandbox, "qaManaged", enabled);
+            qa.askStream(Map.of("question", QUESTION, "managed_approved", !enabled, "model", "custom"), out);
+            verify(client).streamSse(eq("/api/ai/rag/ask"), argThat(payload ->
+                    payload instanceof Map<?, ?> p && Boolean.valueOf(enabled).equals(p.get("managed_approved"))
+                            && !p.containsKey("model") && !p.containsKey("model_config")), same(out), any());
+        }
+        verifyNoInteractions(configs);
+    }
+
+    @Test
+    void foreignSessionStartsFreshWithoutReadingMessages() {
+        service.askStream(Map.of("sessionId", 42, "question", QUESTION), out);
+        verify(db).queryForObject(contains("tenant_id = ? AND user_id = ?"), eq(Integer.class), eq(42L), eq("default"), eq("system"));
+        verify(db, never()).queryForList(contains("SELECT role, content"), anyLong());
+        verify(client).streamSse(eq("/api/ai/rag/ask"), argThat(body ->
+                List.of().equals(((Map<?, ?>) body).get("history"))), same(out), any());
     }
 
     @Test

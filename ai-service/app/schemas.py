@@ -102,6 +102,7 @@ class RecallRequest(BaseModel):
         top_k: 返回条数，默认 5。
         threshold: 相似度阈值（余弦相似度），默认 0.0。
         tenant_id: 租户标识，默认 default，用于数据隔离。
+        managed_approved: 公开沙箱内由后端确认本次知识库检索可调用受控向量服务。
         embedding_config: 可选向量模型配置。
         trace_id: 链路追踪 ID，可选。
     """
@@ -111,6 +112,7 @@ class RecallRequest(BaseModel):
     top_k: int = 5
     threshold: float = 0.0
     tenant_id: str = "default"
+    managed_approved: bool = Field(default=False, strict=True)
     embedding_config: Optional[Dict[str, Any]] = None
     trace_id: Optional[str] = None
 
@@ -125,6 +127,7 @@ class RagAskRequest(BaseModel):
         threshold: 相似度阈值，默认 0.3。
         tenant_id: 租户标识，默认 default。
         history: 历史对话消息列表（取最近 6 条注入提示词）。
+        managed_approved: 仅在后端显式允许本次受控问答时为 true。
         model / model_config / model_configs: 模型及配置。
         embedding_config: 向量模型配置。
         trace_id: 链路追踪 ID，可选。
@@ -136,6 +139,7 @@ class RagAskRequest(BaseModel):
     threshold: float = 0.3
     tenant_id: str = "default"
     history: Optional[List[ChatMessage]] = None
+    managed_approved: bool = Field(default=False, strict=True)
     model: Optional[str] = None
     llm_config: Optional[Dict[str, Any]] = Field(default=None, alias="model_config")
     model_configs: Optional[Dict[str, Any]] = None

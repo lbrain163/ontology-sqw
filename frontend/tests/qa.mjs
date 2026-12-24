@@ -18,6 +18,8 @@ const last = page.locator('.qa-messages .msg').last()
 const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 const question = '山东今年光伏发电量日期排名情况'
 let response
+let managedQa = true
+let canApproveManaged = false
 
 await page.addInitScript(() => {
   localStorage.setItem('ontology_token', 'offline')
@@ -32,12 +34,18 @@ await page.route('**/*', async route => {
   }
   const api = url.pathname
   if (api.startsWith('/assets/')) return route.fulfill({ path: path.join(root, api) })
-  if (api === '/qa') return route.fulfill({ path: path.join(root, 'index.html') })
+  if (api === '/qa' || api === '/kb') return route.fulfill({ path: path.join(root, 'index.html') })
   if (!api.startsWith('/api/')) return route.fulfill({ status: 204 })
   const reply = data => route.fulfill({ json: { code: 0, data } })
   if (api === '/api/health') return reply({ status: 'UP' })
-  if (api === '/api/qa/stats') return reply({})
-  if (api === '/api/kb/spaces' || (api === '/api/qa/sessions' && req.method() === 'GET')) return reply([])
+  if (api === '/api/qa/stats') return reply({ managedQa })
+  if (api === '/api/qa/sessions' && req.method() === 'GET') return reply([])
+  if (api === '/api/kb/stats') return reply({ managedQa, canApproveManaged, vectorChunks: 5 })
+  if (api === '/api/kb/spaces') return reply([{ id: 1, name: '测试空间', cfg: {} }])
+  if (api === '/api/kb/spaces/1/docs') {
+    if (req.method() === 'POST') return reply({ status: '已索引', chunks: 1 })
+    return reply([{ id: 7, name: '旧记录', hasOriginal: false, chunks: 0, status: '已索引' }])
+  }
   if (api === '/api/qa/ask' && req.method() === 'POST') {
     if (response === null) return // Leave the request pending until the user stops it.
     return route.fulfill({ contentType: 'text/event-stream', body: response })
@@ -63,6 +71,9 @@ async function ask(sessionId, body, ...expected) {
 
 try {
   await page.goto(origin + '/qa')
+  await page.getByText(/仅可提交公开示例.*硅基流动.*MiniMax/).waitFor()
+  assert.deepEqual((await page.locator('.quick-chip').allTextContents()).map(s => s.split(' ')[0]),
+    ['ESS-02', 'PV-0088', 'P0088', '设备台账有哪些必填信息？'])
   await ask(undefined, sse('error', { code: 60006, sessionId: 45, message: '演示环境未开放模型调用' }),
     '错误码 60006', '演示环境未开放模型调用')
   await ask(45, sse('end', { sessionId: 45, messageId: 7, content: '首次重试成功' }), '首次重试成功', '有用')
@@ -70,7 +81,10 @@ try {
     '已有内容', '错误码 60003', '模型返回错误')
   await ask(45, '', '连接中断', '请重试')
 
+  managedQa = false
   await page.reload()
+  await page.getByText('储能电站电池簇告警如何处置？').waitFor()
+  assert.equal(await page.locator('.managed-notice').count(), 0)
   await ask(undefined, sse('start', { sessionId: 70 }) + sse('delta', { content: '部分内容' }),
     '部分内容', '连接中断', '请重试')
   await ask(70, sse('start', { sessionId: 70 }) + sse('end', { sessionId: 70, messageId: 9, content: '重发成功' }),
@@ -80,8 +94,33 @@ try {
   await ask(undefined, sse('end', { sessionId: 57, messageId: 11, content: '新会话回答' }), '新会话回答', '有用')
   await ask(57, null, '已停止生成')
   assert.doesNotMatch(await last.innerText(), /连接中断|请求失败/)
+  managedQa = true
+  await page.goto(origin + '/kb')
+  await page.getByText('未上传原件', { exact: true }).waitFor()
+  assert.ok(await button('重索引').isDisabled())
+  await page.getByText('已向量化 5 片').waitFor()
+  await button('召回测试').click()
+  await page.getByText(/请勿输入敏感信息.*硅基流动/).waitFor()
+  await page.locator('.modal-close').click()
+  await button('＋ 上传知识文件').click()
+  const approval = page.locator('.modal-box input[type=checkbox]')
+  assert.equal(await approval.count(), 0)
+
+  canApproveManaged = true
+  await page.reload()
+  await button('＋ 上传知识文件').click()
+  const file = page.locator('.modal-box input[type=file]')
+  await file.setInputFiles({ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('A') })
+  assert.equal(await approval.isChecked(), false)
+  await approval.check()
+  await file.setInputFiles({ name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from('B') })
+  assert.equal(await approval.isChecked(), false)
+  await approval.check()
+  const upload = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/kb/spaces/1/docs'))
+  await button('上传').click()
+  assert.match((await upload).postData(), /name="managedApproved"\s+true/)
   assert.deepEqual(errors, [])
-  console.log('PASS QA session reuse, SSE errors, early EOF, success and cancellation')
+  console.log('PASS QA session reuse, SSE errors, early EOF, success, cancellation and managed knowledge approvals')
 } finally {
   await browser.close()
 }

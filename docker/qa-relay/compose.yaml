@@ -1,0 +1,27 @@
+name: sqw-qa-models
+services:
+  qa-relay:
+    build: .
+    image: sqw-qa-relay:${QA_REVISION:?provide reviewed revision}
+    restart: unless-stopped
+    networks: [inference, egress]
+    env_file: [.qa.env]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    volumes:
+      - ./state:/state
+      - ${PROVIDER_FILE:?absolute path to provider file}:/run/secrets/model.env:ro
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import http.client; c=http.client.HTTPConnection('127.0.0.1',8011,timeout=2);c.request('GET','/health');assert c.getresponse().status==204"]
+      interval: 20s
+      start_period: 5s
+      timeout: 4s
+      retries: 3
+networks:
+  inference:
+    name: sqw-qa-private
+    internal: true
+  egress: {}

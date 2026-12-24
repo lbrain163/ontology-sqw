@@ -181,8 +181,9 @@ public class KbController {
      * @return 重建索引结果的统一成功响应
      */
     @PostMapping("/docs/{id}/reindex")
-    public ApiResponse<Map<String, Object>> reindex(@PathVariable long id) {
-        return ApiResponse.ok(kbService.reindex(id));
+    public ApiResponse<Map<String, Object>> reindex(@PathVariable long id,
+                                                    @RequestParam(defaultValue = "false") boolean managedApproved) {
+        return ApiResponse.ok(kbService.reindex(id, managedApproved));
     }
 
     /**

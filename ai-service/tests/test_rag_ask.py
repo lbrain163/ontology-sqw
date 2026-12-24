@@ -20,7 +20,7 @@ class RagAskTests(IsolatedAsyncioTestCase):
         ]
         for sandbox, chat_cfg, embed_cfg, code, reason in cases:
             with self.subTest(code=code), \
-                 patch.multiple(settings, sqw_public_sandbox=sandbox, llm_api_key="", embedding_api_key=""), \
+                 patch.multiple(settings, sqw_public_sandbox=sandbox, sqw_qa_token="", llm_api_key="", embedding_api_key=""), \
                  patch("app.routers.chat.embed_texts") as embed, \
                  patch("app.routers.chat.vector_store.search") as search, \
                  patch("app.routers.chat.stream_chat_events") as generate:

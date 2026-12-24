@@ -8,8 +8,11 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.converter.StringHttpMessageConverter;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestTemplate;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * Tika 文档解析服务客户端。
@@ -42,6 +45,12 @@ public class TikaClient {
         // 读取超时 60 秒（文档解析可能较慢）
         factory.setReadTimeout(60000);
         this.restTemplate = new RestTemplate(factory);
+        // Tika 返回 UTF-8 文本时可能只有 text/plain，避免按 ISO-8859-1 误读中文切片。
+        restTemplate.getMessageConverters().forEach(converter -> {
+            if (converter instanceof StringHttpMessageConverter strings) {
+                strings.setDefaultCharset(StandardCharsets.UTF_8);
+            }
+        });
     }
 
     /**

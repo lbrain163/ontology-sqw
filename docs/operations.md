@@ -94,6 +94,8 @@ python3 docker/check-public.py --revision "$(git rev-parse HEAD)"
 
 共享部署使用 `SQW_ALLOWED_LOGINS` 限定可登录账号，并在后端和 AI 服务同时开启 `SQW_PUBLIC_SANDBOX=true`。业务服务使用隔离网络。保留公开账号时应保持隔离，禁止向此环境放入生产数据或真实服务密钥。更改角色后应使旧会话失效，重新登录核验。
 
+公开智能问答可选用[隔离的模型中继](../docker/qa-relay/README.md)。供应商密钥只挂载到专用容器。切换版本时须单独备份主部署的覆盖文件，并核对已批准文档、索引、模型配置及实际回答。通用模型探测结果不能代替问答实测。
+
 ## 日常操作
 
 下列命令从 `/opt/ontology-sqw/deploy` 运行。操作前确认服务范围，操作后运行 `./ops/check`。
