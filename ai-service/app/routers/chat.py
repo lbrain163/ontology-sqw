@@ -412,7 +412,7 @@ async def rag_ask(req: RagAskRequest):
                     "chunk_id": h["chunk_id"],
                     "space_id": h["space_id"],
                     "score": h["score"],
-                    "snippet": h["content"][:200],
+                    "snippet": h["content"][:managed_qa.MAX_TEXT] if managed else h["content"][:200],
                 }
                 for h in hits
             ]
@@ -475,7 +475,8 @@ async def rag_ask(req: RagAskRequest):
                     "reasoning": "".join(reasoning_parts),
                     "citations": citations,
                     "trace_id": trace_id,
-                    "model": model,
+                    # 未命中时直接返回检索提示，不将其记为对话模型生成的回答。
+                    "model": "" if managed and not hits else model,
                 },
             )
         except AIError as exc:
