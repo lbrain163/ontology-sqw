@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 智能问答服务：提供知识库 RAG 问答会话管理、流式问答、引用溯源、反馈收集与问答统计。
@@ -191,7 +192,7 @@ public class QaService {
      * 处理流程：
      * <ol>
      *   <li>校验问题非空；若传入 sessionId 不存在则视为新建会话；</li>
-     *   <li>新会话以问题前若干字符作为标题创建；已有会话则取最近 6 条消息作为历史（并恢复为时间正序）；</li>
+     *   <li>新会话以问题前若干字符作为标题创建；已有会话取最近 6 条消息中的完整问答对作为历史；</li>
      *   <li>先将用户问题写入 {@code qa_message}（role=user，带 traceId）；</li>
      *   <li>组装请求载荷：问题、知识空间范围（spaceIds/spaceId）、top_k（默认 5）、阈值（默认 0.0）、
      *       tenant_id、history、trace_id、可选 model、解析后的 model_config、model_configs、embedding_config；</li>
@@ -199,7 +200,7 @@ public class QaService {
      *   <li>事件处理：{@code delta} 累积回答内容并原样透传；{@code end} 时补全每个引用的文档名称/分类/版本，
      *       将 assistant 回答（含 citations_json、model、trace_id）写入 {@code qa_message}，更新会话时间，
      *       并在结束事件中回填 {@code sessionId}/{@code messageId}/{@code sessionKey} 后返回；</li>
-     *   <li>流结束后更新 {@code qa_session.updated_at} 并写入“执行智能问答”审计日志。</li>
+     *   <li>开始和错误事件也回填会话 ID，便于用户在原会话重试。仅在回答落库后审计为成功。</li>
      * </ol>
      * 副作用：写入 {@code qa_message}（用户消息 + assistant 回答）、更新 {@code qa_session.updated_at}、
      * 写入 {@code audit_log}；外部调用 ai-service SSE 接口。
@@ -221,28 +222,26 @@ public class QaService {
                 sessionId = 0;
             }
         }
-        List<Map<String, Object>> historyRows = new ArrayList<>();
+        List<Map<String, Object>> history = new ArrayList<>();
         if (sessionId == 0) {
             // 新会话：以问题文本作为标题
             sessionId = insertSession(question);
         } else {
-            // 已有会话：取最近 6 条历史消息（倒序查询后反转为时间正序）
-            historyRows = jdbc.queryForList(
+            // 失败的提问仍保留在会话中，但不重复送入模型。按时间顺序只发送完整的问答对。
+            List<Map<String, Object>> rows = jdbc.queryForList(
                     "SELECT role, content FROM qa_message WHERE session_id = ? ORDER BY id DESC LIMIT 6", sessionId);
-            java.util.Collections.reverse(historyRows);
+            for (int i = rows.size() - 1; i > 0; i--) {
+                if ("user".equals(rows.get(i).get("role")) && "assistant".equals(rows.get(i - 1).get("role"))) {
+                    history.add(rows.get(i));
+                    history.add(rows.get(i - 1));
+                }
+            }
         }
         final long actualSessionId = sessionId;
         // 持久化用户问题（先落库再请求模型，保证即使模型失败也有提问记录）
         jdbc.update("INSERT INTO qa_message (session_id, role, content, trace_id) VALUES (?,?,?,?)",
                 actualSessionId, "user", question, ContextUtil.traceId());
 
-        List<Map<String, Object>> history = new ArrayList<>();
-        for (Map<String, Object> h : historyRows) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("role", h.get("role"));
-            item.put("content", h.get("content"));
-            history.add(item);
-        }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("question", question);
         // 知识空间范围：支持 spaceIds 列表或单个 spaceId
@@ -270,7 +269,14 @@ public class QaService {
         // 模型思考过程累积（reasoning 事件），用于落库与 end 事件回填
         StringBuilder reasoningBuf = new StringBuilder();
         final Map<String, Object> sessionInfo = sessionById(actualSessionId);
+        AtomicBoolean answerSaved = new AtomicBoolean();
         aiClient.streamSse("/api/ai/rag/ask", payload, out, (event, data) -> {
+            if ("start".equals(event) || "error".equals(event)) {
+                // 用户问题已经落库，即使随后断流也可以在本会话重试。
+                Map<String, Object> metadata = JsonUtil.parseMap(data);
+                metadata.put("sessionId", actualSessionId);
+                return JsonUtil.toJson(metadata);
+            }
             if ("reasoning".equals(event)) {
                 // reasoning：累积模型思考过程增量并原样透传给前端
                 try {
@@ -338,9 +344,8 @@ public class QaService {
                         ps.setString(7, ContextUtil.traceId());
                         return ps;
                     }, kh);
+                    answerSaved.set(true);
                     long messageId = kh.getKey() == null ? 0 : kh.getKey().longValue();
-                    // 刷新会话更新时间
-                    jdbc.update("UPDATE qa_session SET updated_at = NOW() WHERE id = ?", actualSessionId);
                     // 在结束事件中回填前端需要的会话与消息标识与思考过程
                     node.put("sessionId", actualSessionId);
                     node.put("messageId", messageId);
@@ -354,9 +359,10 @@ public class QaService {
             }
             return data;
         });
-        // 流结束后再次刷新会话更新时间（即使未收到 end 事件）
+        // HTTP 200 也可能只收到 error 或中途断流。
         jdbc.update("UPDATE qa_session SET updated_at = NOW() WHERE id = ?", actualSessionId);
-        auditService.log("执行智能问答", question.length() > 40 ? question.substring(0, 40) : question, "成功", "会话 " + actualSessionId);
+        auditService.log("执行智能问答", question.length() > 40 ? question.substring(0, 40) : question,
+                answerSaved.get() ? "成功" : "失败", "会话 " + actualSessionId);
     }
 
     /**

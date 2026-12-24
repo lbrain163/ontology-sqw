@@ -48,6 +48,7 @@ flowchart LR
 - **写入** · `POST /api/kb/spaces/{id}/docs` 进入 [KbService](../backend/src/main/java/com/ontology/platform/service/KbService.java)。原件存入 MinIO，Tika 提取文本，后端分段写入 MySQL。AI 服务生成向量并写入 pgvector。若向量化失败，已生成的文本切片仍保留，可在修复配置后重新索引。
 - **查询** · `POST /api/qa/ask` 经 `QaService` 转发到 [知识库问答路由](../ai-service/app/routers/chat.py)。AI 服务将问题向量化，检索相关片段，调用对话模型生成带引用的答案。此流程同时需要向量模型和对话模型。
 - **流式响应** · [sse.ts](../frontend/src/utils/sse.ts) 通过 Fetch 读取 SSE。排查问题时依次查看 `start`、`tool`、`delta`、`end` 等事件。即使 HTTP 连接成功，流内仍可能返回 `error`。
+- **故障定位** · [智能问答故障分析与验收](qa-troubleshooting.md)介绍中文权限范围、HTTP 协议、沙箱限制和模型配置的排查方法。
 
 ### 智能体与工作流
 
