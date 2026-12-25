@@ -31,7 +31,7 @@ class RelatedOntologyTest {
     private final FusekiClient fuseki = mock(FusekiClient.class);
     private final GraphService graph = new GraphService(fuseki, db, new PublicSandbox(true));
     private final RelatedOntologyService related = new RelatedOntologyService(db, graph);
-    private final InternalController controller = new InternalController(db, null, related);
+    private final InternalController controller = new InternalController(db, null, related, null);
 
     private void allow() {
         when(db.queryForObject(contains("FROM sys_user"), eq(Integer.class), eq(6L), eq("全部数据"))).thenReturn(1);
@@ -144,14 +144,16 @@ class RelatedOntologyTest {
 
     @Test
     void legacyMatchAlsoConstrainsTenant() {
+        // 本体匹配查询已委托给 DynamicOntologyService，租户必须取登录上下文而不是请求体里的 tenantId
         MockHttpServletRequest req = new MockHttpServletRequest();
         req.setAttribute("tenantId", "example");
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req));
         try {
-            controller.ontologyQuery(Map.of("keyword", "P1", "tenantId", "other"));
-            var params = ArgumentCaptor.forClass(Object[].class);
-            verify(db).queryForList(contains("WHERE tenant_id = ? AND ("), params.capture());
-            assertEquals("example", params.getValue()[0]);
+            DynamicOntologyService dynamic = mock(DynamicOntologyService.class);
+            when(dynamic.query(eq("example"), anyMap())).thenReturn(Map.of("count", 0));
+            InternalController ctrl = new InternalController(db, null, related, dynamic);
+            ctrl.ontologyQuery(Map.of("keyword", "P1", "tenantId", "other"));
+            verify(dynamic).query(eq("example"), anyMap());
         } finally {
             RequestContextHolder.resetRequestAttributes();
         }

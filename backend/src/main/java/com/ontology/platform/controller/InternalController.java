@@ -4,6 +4,7 @@ import com.ontology.platform.common.ApiResponse;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
+import com.ontology.platform.service.DynamicOntologyService;
 import com.ontology.platform.service.KbService;
 import com.ontology.platform.service.RelatedOntologyService;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -55,6 +56,8 @@ public class InternalController {
     /** 知识库服务，用于召回。 */
     private final KbService kbService;
     private final RelatedOntologyService related;
+    /** 动态本体检索服务：按问题分词匹配 ABox 实例并展开实例关系（供工作流本体节点调用）。 */
+    private final DynamicOntologyService dynamicOntology;
 
     /**
      * 构造器注入 JDBC 模板与知识库服务。
@@ -62,10 +65,12 @@ public class InternalController {
      * @param jdbc     JDBC 模板
      * @param kbService 知识库服务
      */
-    public InternalController(JdbcTemplate jdbc, KbService kbService, RelatedOntologyService related) {
+    public InternalController(JdbcTemplate jdbc, KbService kbService, RelatedOntologyService related,
+                              DynamicOntologyService dynamicOntology) {
         this.jdbc = jdbc;
         this.kbService = kbService;
         this.related = related;
+        this.dynamicOntology = dynamicOntology;
     }
 
     /** 关联问数只信任由内部工作流服务转发的请求身份，业务参数不参与授权。 */
@@ -114,144 +119,11 @@ public class InternalController {
      */
     @PostMapping("/ontology/query")
     public ApiResponse<Map<String, Object>> ontologyQuery(@RequestBody Map<String, Object> body) {
-        String objectType = JsonUtil.str(body, "objectType");
-        String keyword = JsonUtil.str(body, "keyword");
-        // limit 限制在 [1, 50] 区间，默认 20
-        int limit = Math.min(Math.max(JsonUtil.intVal(body, "limit", 20), 1), 50);
-
-        // 0. 解析对象类型编码列表：支持 objectTypes 数组 / 逗号字符串，兼容旧参数 objectType
-        List<String> typeCodes = new ArrayList<>();
-        Object rawTypes = body.get("objectTypes");
-        if (rawTypes instanceof List<?> typeList) {
-            for (Object item : typeList) {
-                String code = item == null ? "" : String.valueOf(item).trim();
-                if (!code.isEmpty() && !typeCodes.contains(code)) {
-                    typeCodes.add(code);
-                }
-            }
-        } else if (rawTypes != null) {
-            for (String part : String.valueOf(rawTypes).split("[,，]")) {
-                String code = part.trim();
-                if (!code.isEmpty() && !typeCodes.contains(code)) {
-                    typeCodes.add(code);
-                }
-            }
-        }
-        // explicitTypes=true 表示调用方显式选择了本体对象类型（工作流“本体匹配”节点）
-        boolean explicitTypes = !typeCodes.isEmpty();
-        if (!explicitTypes && !objectType.isEmpty()) {
-            // 旧语义：单对象类型参数，走 code 精确或 name 模糊
-            typeCodes.add(objectType);
-        }
-
-        // 1. 动态拼接对象类型查询条件
-        StringBuilder sql = new StringBuilder("SELECT * FROM ont_object_type WHERE 1=1");
-        List<Object> args = new ArrayList<>();
-        if (explicitTypes) {
-            // 显式选择对象类型：按 code IN 精确查询，不再用 keyword 过滤对象元数据
-            sql.append(" AND code IN (");
-            for (int i = 0; i < typeCodes.size(); i++) {
-                if (i > 0) {
-                    sql.append(",");
-                }
-                sql.append("?");
-                args.add(typeCodes.get(i));
-            }
-            sql.append(")");
-        } else {
-            if (!objectType.isEmpty()) {
-                sql.append(" AND (code = ? OR name LIKE ?)");
-                args.add(objectType);
-                args.add("%" + objectType + "%");
-            }
-            if (!keyword.isEmpty()) {
-                // 正向模糊匹配 + 反向包含匹配（关键词/问题文本中包含本体对象名称或编码时也算命中）
-                sql.append(" AND (code LIKE ? OR name LIKE ? OR description LIKE ? "
-                        + "OR (name IS NOT NULL AND name <> '' AND ? LIKE CONCAT('%', name, '%')) "
-                        + "OR (code IS NOT NULL AND code <> '' AND ? LIKE CONCAT('%', code, '%')))");
-                args.add("%" + keyword + "%");
-                args.add("%" + keyword + "%");
-                args.add("%" + keyword + "%");
-                args.add(keyword);
-                args.add(keyword);
-            }
-        }
-        sql.append(" ORDER BY id LIMIT ?");
-        args.add(limit);
-
-        List<Map<String, Object>> objectRows = jdbc.queryForList(sql.toString(), args.toArray());
-        List<Map<String, Object>> objectTypes = new ArrayList<>();
-        for (Map<String, Object> row : objectRows) {
-            long id = ((Number) row.get("id")).longValue();
-            String code = String.valueOf(row.get("code"));
-            // 2. 组装单个对象类型及其属性、关系、规则
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", id);
-            item.put("code", code);
-            item.put("name", row.get("name"));
-            item.put("parent", row.get("parent"));
-            item.put("description", row.get("description"));
-            item.put("attributes", jdbc.queryForList(
-                    "SELECT attr_key, name, base_type, required_flag, rule_expr, description FROM ont_attribute WHERE object_type_id = ? ORDER BY sort_order, id",
-                    id));
-            item.put("relations", jdbc.queryForList(
-                    "SELECT relation_key, name, subject_type, object_type, cardinality, description FROM ont_relation WHERE subject_type = ? OR object_type = ? ORDER BY id LIMIT 15",
-                    code, code));
-            item.put("rules", jdbc.queryForList(
-                    "SELECT name, rule_type, expression, level, fail_msg, description FROM ont_rule WHERE enabled = 1 AND (domain_type = ? OR domain_type = '' OR domain_type IS NULL) ORDER BY id LIMIT 15",
-                    code));
-            objectTypes.add(item);
-        }
-
-        // 3. 关键字非空时，补充查询图谱节点元数据（显式选择对象类型时限定 node_type）
-        List<Map<String, Object>> nodes = new ArrayList<>();
-        if (!keyword.isEmpty()) {
-            String like = "%" + keyword + "%";
-            StringBuilder nodeSql = new StringBuilder(
-                    "SELECT node_uri, node_type, label, props_json FROM graph_node_meta "
-                            + "WHERE tenant_id = ? AND (label LIKE ? OR props_json LIKE ? OR node_type LIKE ? "
-                            + "OR (label IS NOT NULL AND label <> '' AND ? LIKE CONCAT('%', label, '%')))");
-            List<Object> nodeArgs = new ArrayList<>();
-            nodeArgs.add(ContextUtil.tenantId());
-            nodeArgs.add(like);
-            nodeArgs.add(like);
-            nodeArgs.add(like);
-            // 反向包含匹配：关键词/问题文本中包含节点 label 时也算命中
-            nodeArgs.add(keyword);
-            if (explicitTypes) {
-                nodeSql.append(" AND node_type IN (");
-                for (int i = 0; i < typeCodes.size(); i++) {
-                    if (i > 0) {
-                        nodeSql.append(",");
-                    }
-                    nodeSql.append("?");
-                    nodeArgs.add(typeCodes.get(i));
-                }
-                nodeSql.append(")");
-            }
-            nodeSql.append(" ORDER BY id LIMIT ?");
-            nodeArgs.add(limit);
-            List<Map<String, Object>> nodeRows = jdbc.queryForList(nodeSql.toString(), nodeArgs.toArray());
-            for (Map<String, Object> r : nodeRows) {
-                Map<String, Object> n = new LinkedHashMap<>();
-                n.put("nodeUri", r.get("node_uri"));
-                n.put("nodeType", r.get("node_type"));
-                n.put("label", r.get("label"));
-                // props_json 解析为 Map，解析失败时返回空 Map
-                n.put("props", JsonUtil.parseMap(String.valueOf(r.get("props_json") == null ? "" : r.get("props_json"))));
-                nodes.add(n);
-            }
-        }
-
-        // 4. 汇总结果并返回
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("objectType", objectType);
-        result.put("selectedObjectTypes", typeCodes);
-        result.put("keyword", keyword);
-        result.put("objectTypes", objectTypes);
-        result.put("nodes", nodes);
-        result.put("count", objectTypes.size() + nodes.size());
-        return ApiResponse.ok(result);
+        // 统一委托给动态本体检索服务：
+        // 1) 按问题分词匹配任意自建本体对象/实例/关系（不再依赖整句 LIKE 与固定对象类型）；
+        // 2) 返回 objectTypes（对象类型元数据）、nodes（实例及属性）、edges（实例关系）供 LLM 组织回答；
+        // 3) 旧字段 objectType/selectedObjectTypes/keyword/count 保持兼容。
+        return ApiResponse.ok(dynamicOntology.query(ContextUtil.tenantId(), body));
     }
 
     /**

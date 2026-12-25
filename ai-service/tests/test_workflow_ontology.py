@@ -40,6 +40,71 @@ class WorkflowOntologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output["count"], 1)
         self.assertEqual(output["objectTypes"][0]["code"], "StorageCabinet")
 
+    def test_format_ontology_block_includes_instance_props_and_edges(self):
+        """动态本体检索结果应把实例属性与实例关系一并注入上下文，而不仅输出 label/type。"""
+        out = {
+            "mode": "match",
+            "objectTypes": [
+                {"code": "ChargePile", "name": "充电桩", "attributes": [{"name": "编号"}]},
+            ],
+            "nodes": [
+                {
+                    "nodeUri": "urn:ontology:abox:default:CP-9001",
+                    "nodeType": "ChargePile",
+                    "nodeTypeName": "充电桩",
+                    "label": "CP-9001",
+                    "props": {"status": "运行中", "code": "CP-9001"},
+                    "matched": True,
+                },
+                {
+                    "nodeUri": "urn:ontology:abox:default:CO-9001",
+                    "nodeType": "ChargeOrder",
+                    "nodeTypeName": "充电订单",
+                    "label": "CO-9001",
+                    "props": {"amount": "88.5", "status": "已完成"},
+                    "matched": False,
+                },
+            ],
+            "edges": [
+                {
+                    "source": "urn:ontology:abox:default:CP-9001",
+                    "target": "urn:ontology:abox:default:CO-9001",
+                    "sourceLabel": "CP-9001",
+                    "targetLabel": "CO-9001",
+                    "label": "产生订单",
+                },
+            ],
+        }
+        text, count = WorkflowRunner._format_ontology_block(out)
+        # 1 个对象类型 + 2 个实例 + 1 条关系 = 4 条上下文
+        self.assertEqual(count, 4)
+        self.assertIn("对象：充电桩（ChargePile）", text)
+        self.assertIn("实例：CP-9001（充电桩）", text)
+        self.assertIn("status=运行中", text)
+        self.assertIn("（关联实例）", text)
+        self.assertIn("关系：CP-9001 -[产生订单]-> CO-9001", text)
+
+    async def test_ontology_match_node_passes_edges_and_matched_terms(self):
+        """本体匹配节点应透传动态检索返回的 edges 与 matchedTerms，支持关联证据回答。"""
+        runner = WorkflowRunner({}, AsyncMock())
+        runner._call_backend = AsyncMock(
+            return_value={
+                "objectTypes": [{"code": "ChargePile", "name": "充电桩"}],
+                "nodes": [{"label": "CP-9001"}],
+                "edges": [{"source": "u1", "target": "u2", "label": "产生订单"}],
+                "matchedTerms": ["cp-9001", "充电订单"],
+            }
+        )
+        output, _ = await runner._execute_node(
+            {"id": "o", "type": "ontology", "config": {"mode": "match", "keyword": "{{question}}"}},
+            {"inputs": {"question": "CP-9001 产生了哪张充电订单？"}},
+        )
+        self.assertEqual(output["count"], 2)
+        self.assertEqual(output["edges"][0]["label"], "产生订单")
+        self.assertEqual(output["matchedTerms"], ["cp-9001", "充电订单"])
+        # 兼容旧模板引用 rows
+        self.assertEqual(output["rows"], output["nodes"])
+
     async def test_preview_injects_ontology_block_from_sparql_rows(self):
         """Prompt 预览应把上游本体节点的 SPARQL rows 注入到 User 消息与上下文统计中。"""
         definition = {

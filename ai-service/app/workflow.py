@@ -487,7 +487,9 @@ class WorkflowRunner:
             return "\n".join([out["answer"], *out["evidence"]]), out["count"]
         object_types = out.get("objectTypes") if isinstance(out, dict) else []
         nodes = out.get("nodes") if isinstance(out, dict) else []
-        for obj in (object_types or [])[:5]:
+        edges = out.get("edges") if isinstance(out, dict) else []
+        # 对象类型元数据：最多展示 8 个对象，含属性、关系与规则，便于模型理解自建本体结构
+        for obj in (object_types or [])[:8]:
             if not isinstance(obj, dict):
                 continue
             name = obj.get("name") or obj.get("code") or ""
@@ -496,11 +498,11 @@ class WorkflowRunner:
             attrs = obj.get("attributes") or []
             attr_names = [str(a.get("name") or a.get("attr_key") or "") for a in attrs if isinstance(a, dict)]
             if attr_names:
-                parts.append("属性：" + "、".join(attr_names[:6]))
+                parts.append("属性：" + "、".join(attr_names[:8]))
             rels = obj.get("relations") or []
             rel_parts = [
                 f"{r.get('subject_type', '')}→{r.get('object_type', '')}（{r.get('name') or r.get('relation_key') or ''}）"
-                for r in rels[:4]
+                for r in rels[:6]
                 if isinstance(r, dict)
             ]
             if rel_parts:
@@ -511,10 +513,44 @@ class WorkflowRunner:
                 parts.append("规则：" + "；".join(rule_names))
             lines.append("；".join(parts))
             count += 1
-        for node in (nodes or [])[:5]:
-            if isinstance(node, dict):
-                lines.append(f"实例：{node.get('label') or node.get('nodeUri')}（{node.get('nodeType') or ''}）")
-                count += 1
+        # 实例：最多展示 12 个，附带属性键值与是否直接命中标记；
+        # 动态检索会把邻近关联实例一并返回（matched=false），用于回答“关联到哪张工单/订单”类问题。
+        node_labels: Dict[str, str] = {}
+        for node in (nodes or [])[:12]:
+            if not isinstance(node, dict):
+                continue
+            uri = str(node.get("nodeUri") or node.get("id") or "")
+            label = str(node.get("label") or node.get("localId") or uri)
+            if uri:
+                node_labels[uri] = label
+            type_name = str(node.get("nodeTypeName") or node.get("nodeType") or "")
+            parts = [f"实例：{label}（{type_name}）"]
+            props = node.get("props") if isinstance(node.get("props"), dict) else {}
+            prop_items: List[str] = []
+            for k, v in list(props.items())[:8]:
+                if v is None or str(v).strip() == "":
+                    continue
+                text = str(v).strip()
+                if len(text) > 60:
+                    text = text[:60] + "…"
+                prop_items.append(f"{k}={text}")
+            if prop_items:
+                parts.append("属性：" + "，".join(prop_items))
+            if node.get("matched") is False:
+                parts.append("（关联实例）")
+            lines.append("；".join(parts))
+            count += 1
+        # 实例关系：最多展示 20 条边，格式“源实例 -[关系名]-> 目标实例”
+        for edge in (edges or [])[:20]:
+            if not isinstance(edge, dict):
+                continue
+            source_uri = str(edge.get("source") or "")
+            target_uri = str(edge.get("target") or "")
+            source = node_labels.get(source_uri) or str(edge.get("sourceLabel") or source_uri)
+            target = node_labels.get(target_uri) or str(edge.get("targetLabel") or target_uri)
+            relation = str(edge.get("label") or edge.get("relationKey") or "")
+            lines.append(f"关系：{source} -[{relation}]-> {target}")
+            count += 1
         # SPARQL 模式兜底：节点输出只有 rows 三元组（无 objectTypes/nodes），
         # 按 s/p/o 或任意列值格式化为可读文本，避免本体节点结果被静默丢弃。
         if not lines:
@@ -1191,12 +1227,18 @@ class WorkflowRunner:
                     )
                     object_types = (data.get("objectTypes") if isinstance(data, dict) else None) or []
                     nodes = (data.get("nodes") if isinstance(data, dict) else None) or []
+                    # 动态检索会在实例节点之外返回实例之间的关系边（含关系中文名与两端标签），
+                    # 供 LLM 在回答中给出关联依据；旧后端不返回时默认为空列表保持兼容。
+                    edges = (data.get("edges") if isinstance(data, dict) else None) or []
+                    matched_terms = (data.get("matchedTerms") if isinstance(data, dict) else None) or []
                     output = {
                         "mode": "match",
                         "keyword": keyword,
                         "selectedObjectTypes": selected_types,
+                        "matchedTerms": matched_terms,
                         "objectTypes": object_types,
                         "nodes": nodes,
+                        "edges": edges,
                         # rows 兼容旧模板 {{nodeId.rows}} 引用，返回匹配到的图谱实例节点
                         "rows": nodes,
                         "count": len(object_types) + len(nodes),
@@ -1208,8 +1250,10 @@ class WorkflowRunner:
                         "mode": "match",
                         "keyword": keyword,
                         "selectedObjectTypes": selected_types,
+                        "matchedTerms": [],
                         "objectTypes": [],
                         "nodes": [],
+                        "edges": [],
                         "rows": [],
                         "count": 0,
                         "warning": f"本体匹配失败：{exc}",

@@ -305,8 +305,8 @@
                   <div class="field mb12">
                     <label>匹配方式</label>
                     <select v-model="selectedNode.data.config.mode" class="txt" @change="changeOntologyMode(selectedNode.data.config)">
-                      <option value="related">关联查询（项目、站点与设备）</option>
-                      <option value="match">按本体匹配（选择本体对象类型 + 关键词）</option>
+                      <option value="match">动态本体检索（按本体对象与实例匹配）</option>
+                      <option value="related">内置关联查询（项目、站点与设备，固定范围）</option>
                       <option value="sparql">自定义 SPARQL（只读）</option>
                     </select>
                   </div>
@@ -320,7 +320,7 @@
                       <span class="wb-muted">{{ scopeWarning(selectedNode.data.config.objectTypes) }}</span>
                     </div>
                     <div v-else class="field mb12">
-                      <label>本体对象类型（不选表示匹配全部对象类型）</label>
+                      <label>本体对象类型（不选表示按问题自动匹配全部本体对象与实例）</label>
                       <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px">
                         <label
                           v-for="o in ontologyObjects"
@@ -332,11 +332,12 @@
                         </label>
                         <div v-if="!ontologyObjects.length" class="fs12 muted">暂无本体对象类型</div>
                       </div>
+                      <div class="fs12 muted">列表实时读取本体对象维护：新建对象类型后此处可直接勾选；不勾选时自动在全部本体对象中识别。</div>
                     </div>
                     <div class="field mb12">
-                      <label>匹配关键词模板（用于匹配图谱实例节点）</label>
+                      <label>检索问题模板（用于匹配本体对象、实例及其关联关系）</label>
                       <input v-model="selectedNode.data.config.keyword" class="txt" placeholder="{{question}}" />
-                      <div class="fs12 muted" v-pre>支持模板变量，如 {{question}}、{{a1.question}}；留空默认取 {{question}}</div>
+                      <div class="fs12 muted" v-pre>支持模板变量，如 {{question}}、{{a1.question}}；留空默认取 {{question}}。会从问题中提取编号与业务词，命中实例后自动带入其关联实例与关系。</div>
                     </div>
                     <div class="field mb12">
                       <label>返回条数（1~50）</label>
@@ -1496,7 +1497,7 @@ const paletteGroups = [
     items: [
       { kind: 'llm', label: '大模型', icon: 'LLM', color: '#7C5CFC', desc: '调用 LLM 生成内容' },
       { kind: 'kb', label: '知识检索', icon: '知', color: '#2E7CF6', desc: 'pgvector 向量召回' },
-      { kind: 'ontology', label: '本体查询', icon: '本', color: '#0EA5A5', desc: '关联查询 / 只读 SPARQL' },
+      { kind: 'ontology', label: '本体查询', icon: '本', color: '#0EA5A5', desc: '动态本体检索 / 内置关联查询 / SPARQL' },
       { kind: 'skill', label: 'Skill 注入', icon: '技', color: '#22A06B', desc: '命中 Skills 并注入提示词' },
       { kind: 'agent_auto', label: '自主工具智能体', icon: '智', color: '#B87516', desc: '自主调用内置工具 / MCP / Skills' },
     ],
@@ -1555,7 +1556,7 @@ function defaultNodeConfig(kind: string): any {
         keyword: '{{question}}',
         limit: 20,
         sparql: 'SELECT ?s ?p ?o WHERE { GRAPH <urn:ontology:schema> { ?s ?p ?o } } LIMIT 20',
-        description: '匹配本体对象类型与图谱实例',
+        description: '按问题动态检索本体对象、实例属性与关联关系',
       }
     case 'skill':
       return { skillIds: [], prompt: '', description: '仅匹配并注入勾选的 Skills 提示词' }
