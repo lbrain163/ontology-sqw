@@ -36,6 +36,7 @@ class ChatRequest(BaseModel):
         trace_id: 链路追踪 ID，可选。
     """
 
+    managed_approved: bool = Field(default=False, strict=True)
     messages: Optional[List[ChatMessage]] = None
     prompt: Optional[str] = None
     model: Optional[str] = None
@@ -173,7 +174,14 @@ class WorkflowEdge(BaseModel):
     targetHandle: Optional[str] = None
 
 
-class WorkflowRunRequest(BaseModel):
+class WorkflowRequest(BaseModel):
+    """由 Java 在请求顶层填写授权和租户，不能由工作流变量或节点配置覆盖。"""
+
+    managed_approved: bool = Field(default=False, strict=True)
+    tenant_id: str = ""
+
+
+class WorkflowRunRequest(WorkflowRequest):
     """工作流运行请求体。
 
     字段：
@@ -193,7 +201,7 @@ class WorkflowRunRequest(BaseModel):
     trace_id: Optional[str] = None
 
 
-class WorkflowPreviewRequest(BaseModel):
+class WorkflowPreviewRequest(WorkflowRequest):
     """工作流 LLM 节点 Prompt 预览请求体。
 
     字段：
@@ -209,7 +217,7 @@ class WorkflowPreviewRequest(BaseModel):
     trace_id: Optional[str] = None
 
 
-class WorkflowResumeRequest(BaseModel):
+class WorkflowResumeRequest(WorkflowRequest):
     """工作流恢复（人工审核）请求体。
 
     字段：
@@ -246,6 +254,7 @@ class AgentChatRequest(BaseModel):
         trace_id: 链路追踪 ID，可选。
     """
 
+    managed_approved: bool = Field(default=False, strict=True)
     agent_name: Optional[str] = None
     agent_id: Optional[int] = None
     session_id: Optional[int] = None
@@ -313,6 +322,7 @@ class AlarmJudgeRequest(BaseModel):
         trace_id: 链路追踪 ID，可选。
     """
 
+    managed_approved: bool = Field(default=False, strict=True)
     device: str
     evidence: Optional[Dict[str, Any]] = None
     llm_config: Optional[Dict[str, Any]] = Field(default=None, alias="model_config")

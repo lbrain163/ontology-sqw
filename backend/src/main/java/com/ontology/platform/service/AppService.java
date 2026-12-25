@@ -5,6 +5,7 @@ import com.ontology.platform.client.AiServiceClient;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
+import com.ontology.platform.config.PublicSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -51,6 +52,7 @@ public class AppService {
     private final AuditService auditService;
     /** AI 服务客户端，用于告警研判与知识召回等 JSON 接口调用。 */
     private final AiServiceClient aiClient;
+    private final PublicSandbox sandbox;
 
     /**
      * 构造应用中心服务。
@@ -60,11 +62,13 @@ public class AppService {
      * @param auditService 审计服务
      * @param aiClient     AI 服务客户端
      */
-    public AppService(JdbcTemplate jdbc, AgentService agentService, AuditService auditService, AiServiceClient aiClient) {
+    public AppService(JdbcTemplate jdbc, AgentService agentService, AuditService auditService,
+                      AiServiceClient aiClient, PublicSandbox sandbox) {
         this.jdbc = jdbc;
         this.agentService = agentService;
         this.auditService = auditService;
         this.aiClient = aiClient;
+        this.sandbox = sandbox;
     }
 
     // ==================== 本体应用 ====================
@@ -179,7 +183,7 @@ public class AppService {
         payload.put("agentName", app.get("name"));
         payload.put("config", config);
         // 未显式指定系统提示词时使用应用自带 prompt
-        if (JsonUtil.str(payload, "systemPrompt").isEmpty()) {
+        if (sandbox.managedQa() || JsonUtil.str(payload, "systemPrompt").isEmpty()) {
             payload.put("systemPrompt", app.get("prompt"));
         }
         // 调用次数 +1
@@ -518,10 +522,12 @@ public class AppService {
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("device", q);
             payload.put("evidence", evidence);
-            // 传递模型配置：默认对话模型、可用模型集合、默认 Embedding 配置
-            payload.put("model_config", agentService.defaultModelConfig());
-            payload.put("model_configs", agentService.usableModelConfigs());
-            payload.put("embedding_config", agentService.defaultEmbeddingConfig());
+            sandbox.authorizeManagedQa(payload);
+            if (!sandbox.enabled()) {
+                payload.put("model_config", agentService.defaultModelConfig());
+                payload.put("model_configs", agentService.usableModelConfigs());
+                payload.put("embedding_config", agentService.defaultEmbeddingConfig());
+            }
             payload.put("trace_id", ContextUtil.traceId());
             JsonNode node = aiClient.postJsonRaw("/api/ai/alarm/judge", payload);
             // 仅当返回成功且存在非空 steps 时采纳 LLM 研判结果
@@ -614,9 +620,11 @@ public class AppService {
         evidence.put("device", q);
         evidence.put("inferredObjectType", objectType);
 
-        // 查询匹配的本体对象类型，并附带其属性、关系与启用规则
+        // 托管研判只读取对象、关系和规则的结构信息，不外发自由文本描述、表达式、图谱原始属性等内容。
+        boolean managed = sandbox.managedQa();
         List<Map<String, Object>> objectRows = jdbc.queryForList(
-                "SELECT id, code, name, parent, description FROM ont_object_type WHERE code = ? OR name LIKE ? OR name LIKE ? ORDER BY id LIMIT 3",
+                "SELECT id, code, name, parent" + (managed ? "" : ", description") +
+                        " FROM ont_object_type WHERE code = ? OR name LIKE ? OR name LIKE ? ORDER BY id LIMIT 3",
                 objectType, "%" + objectLabel + "%", "%" + objectType + "%");
         List<Map<String, Object>> objects = new ArrayList<>();
         for (Map<String, Object> row : objectRows) {
@@ -626,18 +634,21 @@ public class AppService {
             obj.put("code", code);
             obj.put("name", row.get("name"));
             obj.put("parent", row.get("parent"));
-            obj.put("description", row.get("description"));
+            if (!managed) obj.put("description", row.get("description"));
             // 对象属性（前 20 个）
             obj.put("attributes", jdbc.queryForList(
-                    "SELECT attr_key, name, base_type, required_flag, rule_expr, description FROM ont_attribute WHERE object_type_id = ? ORDER BY sort_order LIMIT 20",
+                    "SELECT attr_key, name, base_type, required_flag" + (managed ? "" : ", rule_expr, description") +
+                            " FROM ont_attribute WHERE object_type_id = ? ORDER BY sort_order LIMIT 20",
                     id));
             // 对象作为主语或宾语的关系（前 12 个）
             obj.put("relations", jdbc.queryForList(
-                    "SELECT relation_key, name, subject_type, object_type, cardinality, description FROM ont_relation WHERE subject_type = ? OR object_type = ? ORDER BY id LIMIT 12",
+                    "SELECT relation_key, name, subject_type, object_type, cardinality" + (managed ? "" : ", description") +
+                            " FROM ont_relation WHERE subject_type = ? OR object_type = ? ORDER BY id LIMIT 12",
                     code, code));
             // 已启用且属于该领域（或通用领域）的规则（前 12 个）
             obj.put("rules", jdbc.queryForList(
-                    "SELECT name, rule_type, expression, level, fail_msg, description FROM ont_rule WHERE enabled = 1 AND (domain_type = ? OR domain_type = '' OR domain_type IS NULL) ORDER BY id LIMIT 12",
+                    "SELECT name, rule_type, level" + (managed ? "" : ", expression, fail_msg, description") +
+                            " FROM ont_rule WHERE enabled = 1 AND (domain_type = ? OR domain_type = '' OR domain_type IS NULL) ORDER BY id LIMIT 12",
                     code));
             objects.add(obj);
         }
@@ -646,15 +657,18 @@ public class AppService {
         // 图谱节点证据：按设备关键字模糊匹配 label 或属性 JSON
         String like = "%" + q + "%";
         List<Map<String, Object>> nodeRows = jdbc.queryForList(
-                "SELECT node_uri, node_type, label, props_json FROM graph_node_meta WHERE label LIKE ? OR props_json LIKE ? ORDER BY id LIMIT 8",
-                like, like);
+                "SELECT node_type, label" + (managed ? "" : ", node_uri, props_json") +
+                        " FROM graph_node_meta WHERE tenant_id = ? AND (label LIKE ? OR props_json LIKE ?) ORDER BY id LIMIT 8",
+                ContextUtil.tenantId(), like, like);
         List<Map<String, Object>> nodes = new ArrayList<>();
         for (Map<String, Object> r : nodeRows) {
             Map<String, Object> n = new LinkedHashMap<>();
-            n.put("nodeUri", r.get("node_uri"));
             n.put("nodeType", r.get("node_type"));
             n.put("label", r.get("label"));
-            n.put("props", JsonUtil.parseMap(String.valueOf(r.get("props_json") == null ? "" : r.get("props_json"))));
+            if (!managed) {
+                n.put("nodeUri", r.get("node_uri"));
+                n.put("props", JsonUtil.parseMap(String.valueOf(r.get("props_json") == null ? "" : r.get("props_json"))));
+            }
             nodes.add(n);
         }
         evidence.put("graphNodes", nodes);
@@ -664,11 +678,12 @@ public class AppService {
             List<Long> spaceIds = jdbc.queryForList("SELECT id FROM kb_space WHERE tenant_id = ?", Long.class, ContextUtil.tenantId());
             Map<String, Object> recallPayload = new LinkedHashMap<>();
             recallPayload.put("query", q + " 告警 处置 运维手册");
-            recallPayload.put("spaceIds", spaceIds);
-            recallPayload.put("topK", 3);
+            recallPayload.put("space_ids", spaceIds);
+            recallPayload.put("top_k", 3);
             recallPayload.put("threshold", 0.0);
             recallPayload.put("tenant_id", ContextUtil.tenantId());
-            recallPayload.put("embedding_config", agentService.defaultEmbeddingConfig());
+            sandbox.authorizeManagedQa(recallPayload);
+            if (!sandbox.enabled()) recallPayload.put("embedding_config", agentService.defaultEmbeddingConfig());
             JsonNode recall = aiClient.postJsonRaw("/api/ai/recall", recallPayload);
             if (recall.path("code").asInt(-1) == 0) {
                 List<Map<String, Object>> kb = new ArrayList<>();

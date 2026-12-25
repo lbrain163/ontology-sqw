@@ -221,6 +221,8 @@ async def chat(req: ChatRequest):
         ``EventSourceResponse``，心跳间隔 15 秒。
     """
     trace_id = req.trace_id or f"ai-{int(time.time() * 1000)}"
+    managed = settings.managed_qa_configured and req.managed_approved
+    model = managed_qa.MODEL if managed else req.model or settings.llm_model
     messages: List[Dict[str, str]] = []
     if req.messages:
         messages = [{"role": m.role, "content": m.content} for m in req.messages]
@@ -232,8 +234,11 @@ async def chat(req: ChatRequest):
     async def gen() -> AsyncIterator[Dict[str, str]]:
         """SSE 事件生成器：start → delta* → end / error。"""
         # 首个事件：告知前端追踪 ID 与当前默认模型
-        yield sse_event("start", {"trace_id": trace_id, "model": settings.llm_model})
-        if not settings.llm_configured:
+        yield sse_event("start", {"trace_id": trace_id, "model": model})
+        if settings.sqw_public_sandbox and not managed:
+            yield error_event(ERR_SANDBOX_RESTRICTED, "当前环境未启用受控对话。")
+            return
+        if not managed and not settings.llm_configured:
             yield error_event(
                 ERR_LLM_NOT_CONFIGURED,
                 "未配置大模型服务，请设置 LLM_BASE_URL、LLM_API_KEY 与 LLM_MODEL",
@@ -242,12 +247,13 @@ async def chat(req: ChatRequest):
         full: List[str] = []
         reasoning_parts: List[str] = []
         try:
-            async for ev in stream_chat_events(
-                messages,
-                temperature=req.temperature,
-                max_tokens=req.max_tokens,
-                model=req.model,
-            ):
+            if managed:
+                events = managed_qa.chat_events(messages, purpose="chat")
+            else:
+                events = stream_chat_events(
+                    messages, temperature=req.temperature, max_tokens=req.max_tokens, model=req.model,
+                )
+            async for ev in events:
                 if ev.get("type") == "reasoning":
                     # 思考过程增量：单独以 reasoning 事件推送
                     reasoning_delta = ev.get("content") or ""
@@ -265,7 +271,7 @@ async def chat(req: ChatRequest):
                 {
                     "content": "".join(full),
                     "reasoning": "".join(reasoning_parts),
-                    "model": req.model or settings.llm_model,
+                    "model": model,
                     "trace_id": trace_id,
                 },
             )
@@ -831,7 +837,10 @@ async def alarm_judge(req: AlarmJudgeRequest):
     返回：
         规范化后的六步研判结果字典；失败时返回 ``{"code": 错误码, "message": 错误信息}``。
     """
-    if not llm_available(None, req.llm_config, req.model_configs):
+    managed = settings.managed_qa_configured and req.managed_approved
+    if settings.sqw_public_sandbox and not managed:
+        return {"code": ERR_SANDBOX_RESTRICTED, "message": "当前环境未启用受控研判。"}
+    if not managed and not llm_available(None, req.llm_config, req.model_configs):
         return {
             "code": ERR_LLM_NOT_CONFIGURED,
             "message": "未配置大模型服务，无法执行智能研判",
@@ -857,16 +866,23 @@ async def alarm_judge(req: AlarmJudgeRequest):
         "请输出六步证据链与可执行处置建议。"
     )
     try:
-        text = await complete_chat(
-            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            temperature=0.2,
-            model_config=req.llm_config,
-            model_configs=req.model_configs,
-        )
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+        if managed:
+            text = "".join([ev["content"] async for ev in managed_qa.chat_events(messages, purpose="alarm")])
+        else:
+            text = await complete_chat(
+                messages, temperature=0.2, model_config=req.llm_config, model_configs=req.model_configs,
+            )
         data = parse_json_object(text)
         steps = data.get("steps")
         if not isinstance(steps, list) or not steps:
             return {"code": ERR_MODEL_CALL_FAILED, "message": "模型未返回有效的六步证据链"}
+        if managed:
+            if [s.get("key") for s in steps if isinstance(s, dict)] != [
+                "signal", "performance", "topology", "rules", "cause", "action"
+            ] or len(steps) != 6:
+                return {"code": ERR_MODEL_CALL_FAILED, "message": "研判步骤不完整。"}
+            data["model"] = managed_qa.MODEL
         # 规范化字段，兼容模型可能省略的字段
         for idx, step in enumerate(steps):
             if not isinstance(step, dict):
@@ -899,5 +915,8 @@ async def alarm_judge(req: AlarmJudgeRequest):
     except AIError as exc:
         return {"code": exc.code, "message": exc.message}
     except Exception as exc:  # noqa: BLE001
+        if managed:
+            logger.warning("managed alarm analysis failed (%s)", type(exc).__name__)
+            return {"code": ERR_MODEL_CALL_FAILED, "message": "研判结果无法解析。"}
         logger.exception("alarm judge failed")
         return {"code": ERR_MODEL_CALL_FAILED, "message": f"告警研判生成失败：{exc}"}

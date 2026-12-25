@@ -33,6 +33,24 @@ class RelayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 relay.vectors({**data, "data": [bad, row(0)]}, 2)
 
+    def test_chat_fixed_destination_and_shared_budget(self):
+        data = {"purpose": "agent", "instruction": "业务角色", "question": "如何计算收益？", "history": []}
+        self.assertEqual(relay.ROUTES["/chat"], relay.ROUTES["/answer"])
+        for purpose in ("agent", "workflow", "chat", "alarm"):
+            req = relay.model_input("/chat", {**data, "purpose": purpose})
+            self.assertEqual(req["model"], "DeepSeek-Flash")
+            self.assertEqual(req["messages"][0], {"role": "system", "content": relay.CHAT_SYSTEM})
+            self.assertIn(data["instruction"], req["messages"][-1]["content"])
+            self.assertNotIn("tools", req)
+        for extra in ({"model": "other"}, {"endpoint": "other"}, {"tools": []}, {"purpose": "custom"},
+                      {"history": [{"role": "system", "content": "x"}]}, {"question": "x"*14001}):
+            with self.assertRaises(ValueError):
+                relay.model_input("/chat", {**data, **extra})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(relay, "LIMITS", {"/answer": (1, 2)}):
+            db = Path(tmp) / "usage.db"
+            self.assertTrue(relay.reserve("/chat", db))
+            self.assertFalse(relay.reserve("/answer", db))
+
     def test_stream_requires_a_complete_answer(self):
         delta = b'data: {"choices":[{"delta":{"content":"ok","reasoning_content":"hidden"}}]}'
         stop = b'data: {"choices":[{"finish_reason":"stop"}]}'

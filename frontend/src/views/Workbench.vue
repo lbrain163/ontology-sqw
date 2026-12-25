@@ -7,7 +7,7 @@
         <div class="page-desc">可视化编排 Agent 工作流：拖拽节点、配置大模型 / 知识检索 / 本体查询 / 条件分支 / 工具调用 / 人工审核，支持校验、发布、SSE 流式试运行、节点耗时分析与人工审核恢复。</div>
       </div>
       <div class="page-actions">
-        <button class="btn btn-sm" @click="refreshAll">刷新</button>
+        <button class="btn btn-sm" @click="loadModel(); refreshAll()">刷新</button>
         <button class="btn btn-sm" @click="openNewDefModal">＋ 新建工作流</button>
         <button class="btn btn-sm" :disabled="!currentDefId || busy" @click="saveDraft()">保存草稿</button>
         <button class="btn btn-sm" :disabled="!currentDefId || busy" @click="validateCurrent">校验图定义</button>
@@ -18,6 +18,7 @@
       </div>
     </div>
 
+    <ManagedNotice :model="managedModel" scene="workflow" />
     <!-- 顶部 KPI 概览：工作流定义数、运行次数、待审核数、当前版本 -->
     <div class="grid g4 mb14">
       <div class="kpi">
@@ -193,7 +194,8 @@
                       <div v-else class="fs12 muted">未检测到上游本体匹配 / 知识检索 / Skill 节点，请先在画布上连线</div>
                     </div>
                   </div>
-                  <div class="field mb12">
+                  <div v-if="managedModel" class="note">服务端统一使用 {{ managedModel }}，模型参数由服务端管理。预览时如需检索知识，将向硅基流动提交检索问题。</div>
+                  <div v-else class="field mb12">
                     <label>模型（留空使用智能体绑定 / 全局默认）</label>
                     <select v-model="selectedNode.data.config.model" class="txt">
                       <option value="">默认（智能体绑定 / 全局配置）</option>
@@ -207,7 +209,7 @@
                     </select>
                     <div class="fs12 muted" style="margin-top: 4px">实际解析到的模型与配置来源可在下方「预览最终 Prompt」中查看</div>
                   </div>
-                  <div class="row mb12">
+                  <div v-if="!managedModel" class="row mb12">
                     <div class="field grow">
                       <label>Temperature</label>
                       <input v-model="selectedNode.data.config.temperature" class="txt" placeholder="0.3" />
@@ -335,15 +337,16 @@
                       <div v-if="!skills.length" class="fs12 muted">暂无 Skill，请先在「工具与模型 → Skills」中创建</div>
                     </div>
                   </div>
-                  <div class="field mb12">
+                  <div v-if="!managedModel" class="field mb12">
                     <label>限定工具（可选，逗号分隔，留空使用智能体绑定工具）</label>
                     <input v-model="selectedNode.data.config.tools" class="txt" placeholder="如 kb_search, ontology_query, create_workorder" />
                   </div>
-                  <div class="field mb12">
+                  <div v-if="!managedModel" class="field mb12">
                     <label>模型（可选，留空使用智能体绑定模型）</label>
                     <input v-model="selectedNode.data.config.model" class="txt" placeholder="如 deepseek-chat / qwen-max" />
                   </div>
-                  <div class="note" style="margin-top: 0">该节点会像业务智能体一样自主进行 Function Calling：可调用内置工具、智能体绑定的 MCP 服务工具，并自动匹配 Skills。</div>
+                  <div v-if="managedModel" class="note">本节点使用 {{ managedModel }}，按角色、技能和已审核的知识片段回答问题。不会调用自定义 MCP 服务或创建工单。</div>
+                  <div v-else class="note" style="margin-top: 0">该节点会像业务智能体一样自主进行 Function Calling：可调用内置工具、智能体绑定的 MCP 服务工具，并自动匹配 Skills。</div>
                 </template>
 
                 <template v-else-if="selectedNode.data.kind === 'skill'">
@@ -782,7 +785,7 @@
                       <td><span class="tag" :class="m.status === 'connected' ? 'green' : 'gray'" :title="m.lastMessage || ''">{{ m.status === 'connected' ? '已连接' : '未连接' }}</span></td>
                       <td>
                         <div class="actions">
-                          <button class="btn btn-xs btn-ghost" :disabled="testingId === 'mcp-' + m.id" @click="testMcp(m)">测试</button>
+                          <button v-if="!managedModel" class="btn btn-xs btn-ghost" :disabled="testingId === 'mcp-' + m.id" @click="testMcp(m)">测试</button>
                           <button class="btn btn-xs" @click="openMcpModal(m)">编辑</button>
                           <button class="btn btn-xs btn-danger" @click="removeMcp(m)">删</button>
                         </div>
@@ -838,9 +841,10 @@
             <!-- 模型配置：模型名称、角色、提供方/Endpoint、参数展示、测试、新增/编辑/删除 -->
             <div class="card" style="box-shadow: none">
               <div class="card-title">
-                <span>模型配置（{{ models.length }}）</span>
+                <span>{{ managedModel ? '模型配置示例' : '模型配置' }}（{{ models.length }}）</span>
                 <button class="btn btn-sm btn-primary" @click="openModelModal()">＋ 接入模型</button>
               </div>
+              <div v-if="managedModel" class="note">平台对话统一使用 MiniMax 的 {{ managedModel }}，向量检索使用 BAAI/bge-m3。下方配置仅用于演示，不会发起自定义连接。请勿填写真实密钥。</div>
               <div class="table-wrap">
                 <table>
                   <thead>
@@ -860,17 +864,17 @@
                       <td class="fs12">T={{ m.temp }} · {{ m.ctx }}</td>
                       <td>
                         <div class="actions">
-                          <button class="btn btn-xs btn-ghost" :disabled="testingId === 'model-' + m.id" @click="testModel(m)">测试</button>
+                          <button v-if="!managedModel" class="btn btn-xs btn-ghost" :disabled="testingId === 'model-' + m.id" @click="testModel(m)">测试</button>
                           <button class="btn btn-xs" @click="openModelModal(m)">编辑</button>
                           <button class="btn btn-xs btn-danger" @click="removeModel(m)">删</button>
                         </div>
                       </td>
                     </tr>
-                    <tr v-if="!models.length"><td colspan="5"><div class="empty">暂无模型配置</div></td></tr>
+                    <tr v-if="!models.length"><td colspan="5"><div class="empty">{{ managedModel ? '暂无自定义示例' : '暂无模型配置' }}</div></td></tr>
                   </tbody>
                 </table>
               </div>
-              <div class="note">默认模型由 ai-service 环境变量 LLM_* 决定；此处模型配置用于平台展示与业务智能体选择，测试为 PoC 模拟探测。</div>
+              <div v-if="!managedModel" class="note">默认模型由 ai-service 环境变量 LLM_* 决定；此处模型配置用于平台展示与业务智能体选择，测试为 PoC 模拟探测。</div>
             </div>
           </div>
         </template>
@@ -948,10 +952,11 @@
         <textarea v-model="runInputsText" class="txt mono" rows="7" spellcheck="false"></textarea>
         <span class="hint">常用变量：question（问题/告警描述）、severity（严重级别）、siteId、month 等；节点模板可通过 {{ inputVarLabel }} 或变量名引用。</span>
       </div>
-      <div class="note">试运行会按当前画布定义执行，不要求先发布；大模型 / 知识检索节点需要配置对应的 LLM 与 Embedding 环境变量，否则会返回 6xxxx 错误并在日志中提示。</div>
+      <ManagedNotice v-if="managedModel" :model="managedModel" scene="workflow" />
+      <div v-else class="note">试运行会按当前画布定义执行，不要求先发布。请确认已为大模型和知识检索节点配置相应服务。</div>
       <template #footer>
         <button class="btn" @click="runModal = false">取消</button>
-        <button class="btn btn-primary" :disabled="runStreaming" @click="startRun">开始运行</button>
+        <button class="btn btn-primary" :disabled="runStreaming || managedModel === null" @click="startRun">开始运行</button>
       </template>
     </Modal>
 
@@ -1117,6 +1122,7 @@
 
     <!-- Prompt 预览弹窗：展示 LLM 节点最终发给模型的 System / User 消息与模型解析信息 -->
     <Modal v-model="promptPreviewModal" title="模型最终收到（Prompt 预览）" width="wide">
+      <div v-if="managedModel" class="note">预览不生成回答。检索知识片段时，硅基流动将处理检索问题，请仅输入公开示例。</div>
       <div class="row mb12" style="gap: 8px; align-items: flex-end">
         <div class="field grow">
           <label>预览问题</label>
@@ -1142,8 +1148,8 @@
                 <th>模型来源</th>
                 <td>{{ promptPreviewModelSource(promptPreviewResult.modelSource) }}</td>
               </tr>
-              <tr><th>模型配置</th><td>{{ promptPreviewResult.modelConfigResolved ? '已解析并透传' : '未解析到对应模型配置（将回退环境变量/默认）' }}</td></tr>
-              <tr><th>Temperature / Max Tokens</th><td class="mono">{{ promptPreviewResult.temperature ?? '默认' }} / {{ promptPreviewResult.maxTokens ?? '默认' }}</td></tr>
+              <tr><th>模型配置</th><td>{{ promptPreviewResult.modelSource === 'managed' ? '服务端统一管理' : promptPreviewResult.modelConfigResolved ? '已解析并透传' : '未解析到对应模型配置（将回退环境变量/默认）' }}</td></tr>
+              <tr v-if="!managedModel"><th>Temperature / Max Tokens</th><td class="mono">{{ promptPreviewResult.temperature ?? '默认' }} / {{ promptPreviewResult.maxTokens ?? '默认' }}</td></tr>
               <tr>
                 <th>上下文来源</th>
                 <td class="fs12">
@@ -1250,6 +1256,8 @@ import ChartBox from '../components/ChartBox.vue'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
 import { sseRequest } from '../utils/sse'
+import ManagedNotice from '../components/ManagedNotice.vue'
+import { useManagedModel } from '../utils/managedModel'
 
 const vf = useVueFlow() as any
 const router = useRouter()
@@ -1262,6 +1270,8 @@ const defaultEdgeOptions = {
 }
 
 // ==================== 基础状态 ====================
+const { managedModel, loadModel } = useManagedModel()
+
 // 当前激活的页签：canvas 编排画布 / runs 运行记录 / approvals 人工审核 / meta 工具与模型
 const activeTab = ref('canvas')
 // 全局提交中标记，用于禁用保存/校验/发布等按钮，避免重复请求
@@ -2083,7 +2093,7 @@ const promptPreviewResult = ref<any>(null)
 
 // 打开 Prompt 预览弹窗：优先取试运行输入中的 question，随后立即请求预览接口
 function openPromptPreview() {
-  if (!selectedNode.value) return
+  if (!selectedNode.value || managedModel.value === null) return
   promptPreviewTab.value = 'user'
   promptPreviewResult.value = null
   try {
@@ -2119,6 +2129,7 @@ async function runPromptPreview() {
 
 // 模型来源枚举转中文说明
 function promptPreviewModelSource(source: string) {
+  if (source === 'managed') return 'MiniMax（服务端托管）'
   if (source === 'node') return '节点单独指定'
   if (source === 'agent') return '智能体 / 请求指定'
   return '全局默认'
@@ -2265,6 +2276,10 @@ async function consumeStream(url: string, body: any, target: 'run' | 'resume', s
     }
   } finally {
     streamingTarget.value = ''
+    if (!endInfo && !errInfo && !signal?.aborted) {
+      errInfo = { message: '连接中断，未收到工作流结束事件。请先核对运行记录。' }
+      pushLog(target, errInfo.message, 'err')
+    }
     if (endInfo?.status === 'pending_approval') {
       ElMessage.warning('流程已暂停，请前往「人工审核」处理待办')
     } else if (errInfo) {
@@ -2377,10 +2392,12 @@ async function loadApprovals() {
 // 处理人工审核：弹窗填写审核意见后，以 SSE 调用 /api/workflow/approvals/{id}/resume 恢复工作流执行，
 // 执行日志在恢复弹窗中实时展示，结束后更新审核记录状态
 async function handleApproval(a: any, approved: boolean) {
+  if (managedModel.value === null) return
+  const notice = managedModel.value ? ` 后续模型节点使用 ${managedModel.value}，请仅提交公开示例。` : ''
   let comment = ''
   try {
     const res = await ElMessageBox.prompt(
-      approved ? `确认通过审核「${a.nodeLabel || a.nodeId}」？通过后流程将继续执行后续节点。` : `确认驳回审核「${a.nodeLabel || a.nodeId}」？驳回后流程将终止。`,
+      approved ? `确认通过审核「${a.nodeLabel || a.nodeId}」？通过后流程将继续执行后续节点。${notice}` : `确认驳回审核「${a.nodeLabel || a.nodeId}」？驳回后流程将终止。`,
       approved ? '审核通过' : '审核驳回',
       {
         confirmButtonText: approved ? '确认通过' : '确认驳回',

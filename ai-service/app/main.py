@@ -30,7 +30,7 @@ from .config import settings
 from .errors import AIError, ERR_INTERNAL
 from .routers import chat as chat_router
 from .routers import workflow as workflow_router
-from . import vector_store
+from . import managed_qa, vector_store
 
 # 全局日志配置：INFO 级别，时间精确到毫秒，格式含时间、级别、模块名与消息
 logging.basicConfig(
@@ -139,7 +139,7 @@ async def health():
         "llm_configured": settings.llm_configured,
         "embedding_configured": settings.embedding_configured,
         "managed_qa_configured": settings.managed_qa_configured,
-        "llm_model": settings.llm_model,
+        "llm_model": managed_qa.MODEL if settings.managed_qa_configured else settings.llm_model,
         "embedding_model": settings.embedding_model,
         "pgvector": {"status": "UP" if vector_ok else "DOWN", **vector_stats},
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),

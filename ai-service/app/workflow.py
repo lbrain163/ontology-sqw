@@ -52,7 +52,8 @@ from .llm import embed_texts, embedding_available, stream_chat_events
 from .sse import error_event, sse_event
 from .agent_runtime import match_skills, run_agent_stream
 from .mcp_client import MCPClient
-from . import vector_store
+from . import managed_qa, vector_store
+from .schemas import RecallRequest
 
 logger = logging.getLogger("ai-service.workflow")
 
@@ -113,6 +114,27 @@ class WFState(TypedDict, total=False):
 # 全局内存检查点存储器：用于保存人工审核挂起时的图状态，按 thread_id 恢复。
 # LangGraph 不可用时为 None，在构建图时抛出 60005。
 _CHECKPOINTER = MemorySaver() if MemorySaver is not None else None
+
+
+# 共享沙箱的模板只能使用公开业务数据。尤其是默认的 {{input}}，不应序列化连接配置、
+# 工具定义、全部 Skills 或未筛选的会话历史。显式变量引用与整对象渲染使用同一份投影。
+_PRIVATE_PROMPT_FIELDS = {
+    "managedapproved", "tenantid", "model", "modelconfig", "modelconfigs", "embeddingconfig",
+    "tools", "mcpservers", "skills", "history", "systemprompt", "metadata", "definition",
+    "headers", "authorization", "auth", "credentials", "key", "apikey", "token", "accesstoken",
+    "password", "secret", "secretkey", "connection", "conn", "endpoint", "baseurl",
+}
+
+
+def _prompt_values(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _prompt_values(v) for k, v in value.items()
+            if re.sub(r"[-_]", "", str(k).lower()) not in _PRIVATE_PROMPT_FIELDS
+        }
+    if isinstance(value, list):
+        return [_prompt_values(v) for v in value]
+    return value
 
 
 def _count_records(value: Any) -> int:
@@ -308,7 +330,7 @@ class WorkflowRunner:
     - ``execute``：首次运行或从人工审核检查点恢复运行。
     """
 
-    def __init__(self, definition: Dict[str, Any], emit):
+    def __init__(self, definition: Dict[str, Any], emit, *, managed_approved: bool = False, tenant_id: str = ""):
         """初始化工作流执行器。
 
         参数：
@@ -322,6 +344,31 @@ class WorkflowRunner:
         # 节点 ID → 节点定义 的索引映射
         self.node_map = {str(n.get("id")): n for n in self.nodes if n.get("id") is not None}
         self.emit = emit
+        # 授权只在本次执行器上生效。恢复时重新检查 Java 顶层参数，不读取检查点中的授权。
+        self.tenant_id = tenant_id.strip()
+        self.managed = settings.managed_qa_configured and managed_approved is True and bool(self.tenant_id)
+
+    def _tenant(self, inputs: Dict[str, Any]) -> str:
+        if settings.sqw_public_sandbox:
+            return self.tenant_id or "default"
+        return str(inputs.get("tenantId") or inputs.get("tenant_id") or "default")
+
+    async def _search_knowledge(
+        self, query: str, inputs: Dict[str, Any], space_ids: Optional[List[int]], top_k: int, threshold: float,
+    ) -> List[Dict[str, Any]]:
+        """知识节点和内置知识检索工具共用检索路径，受控查询只访问已核准的索引。"""
+        if self.managed:
+            return await managed_qa.retrieve(RecallRequest(
+                query=query, tenant_id=self.tenant_id, space_ids=space_ids, top_k=top_k,
+                threshold=threshold, managed_approved=True,
+            ))
+        if not embedding_available(inputs.get("embedding_config")):
+            raise AIError(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，知识检索无法执行")
+        vectors = await embed_texts([query], embedding_config=inputs.get("embedding_config"))
+        return vector_store.search(
+            tenant_id=self._tenant(inputs), query_embedding=vectors[0],
+            space_ids=space_ids, top_k=top_k, threshold=threshold,
+        )
 
     async def _call_backend(self, method: str, path: str, **kwargs: Any) -> Any:
         """调用后端服务 HTTP 接口（工作流节点内部使用）。
@@ -613,7 +660,11 @@ class WorkflowRunner:
         ctx.setdefault("question", inputs.get("question") or inputs.get("query") or inputs.get("prompt") or "")
 
         # 1. 自动装配上游知识库 / 本体上下文块
-        blocks, sources_meta, warnings = self._collect_context_sources(node_id, state, config)
+        if self.managed:
+            ctx = _prompt_values(ctx)
+        blocks, sources_meta, warnings = self._collect_context_sources(
+            node_id, _prompt_values(state) if self.managed else state, config,
+        )
 
         # 2. System Prompt：基础提示词 + 已命中 Skills
         system_prompt = (
@@ -672,7 +723,7 @@ class WorkflowRunner:
         )
         user_text = _render_template(prompt, ctx)
         if not user_text.strip():
-            user_text = json.dumps(inputs, ensure_ascii=False)
+            user_text = json.dumps(ctx["input"], ensure_ascii=False)
         if blocks:
             block_text = "\n\n".join(f"{b['title']}\n{b['text']}" for b in blocks)
             user_text = f"{block_text}\n\n{user_text}"
@@ -680,13 +731,14 @@ class WorkflowRunner:
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_text}]
         history = inputs.get("history")
         if isinstance(history, list):
-            for item in history[-10:]:
+            limit = 6 if self.managed else 10
+            for item in history[-limit:]:
                 if not isinstance(item, dict):
                     continue
                 role = str(item.get("role") or "")
                 content = item.get("content")
                 if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-                    messages.append({"role": role, "content": content})
+                    messages.append({"role": role, "content": content[:800] if self.managed else content})
         messages.append({"role": "user", "content": user_text})
 
         # 4. 模型解析：节点指定 > 智能体/请求指定 > 全局默认
@@ -720,6 +772,11 @@ class WorkflowRunner:
         model_config_resolved = bool(model_config) or bool(
             isinstance(model_configs, dict) and resolved_model in model_configs
         )
+        if self.managed:
+            model = resolved_model = managed_qa.MODEL
+            model_source = "managed"
+            model_config = model_configs = None
+            model_config_resolved = True
         return {
             "nodeId": node_id,
             "nodeLabel": str(node.get("label") or node_id),
@@ -784,6 +841,8 @@ class WorkflowRunner:
         ctx: Dict[str, Any] = {**inputs, **variables, "input": inputs}
         # question 缺省回退链：inputs.question → inputs.query → inputs.prompt
         ctx.setdefault("question", inputs.get("question") or inputs.get("query") or inputs.get("prompt") or "")
+        if self.managed:
+            ctx = _prompt_values(ctx)
         context_list = list(state.get("context") or [])
 
         output: Dict[str, Any] = {}
@@ -800,7 +859,9 @@ class WorkflowRunner:
                 nid = str(n.get("id"))
                 if nid == node_id:
                     continue
-                if str(n.get("type") or "").lower() in ("llm", "agent", "chatflow"):
+                if str(n.get("type") or "").lower() in (
+                    "llm", "agent", "chatflow", "agent_auto", "tool_agent", "autonomous", "auto_agent",
+                ):
                     out = variables.get(nid)
                     if isinstance(out, dict) and out.get("content"):
                         answer = str(out.get("content"))
@@ -896,9 +957,15 @@ class WorkflowRunner:
                 "model_config": inputs.get("model_config") if use_input_model_config else None,
                 "model_configs": inputs.get("model_configs") if isinstance(inputs.get("model_configs"), dict) else None,
                 "kb_top_k": inputs.get("kbTopK") or inputs.get("kb_top_k") or 5,
-                "tenant_id": inputs.get("tenantId") or inputs.get("tenant_id") or "default",
+                "tenant_id": self._tenant(inputs),
                 "trace_id": inputs.get("traceId") or inputs.get("trace_id") or "",
             }
+            if self.managed:
+                node_model = managed_qa.MODEL
+                agent_payload.update(
+                    model=node_model, managed_approved=True, model_config=None, model_configs=None,
+                    mcp_servers=[], tools=[],
+                )
             full: List[str] = []
             tool_calls: List[Any] = []
             skills_hit: List[Any] = []
@@ -947,14 +1014,18 @@ class WorkflowRunner:
             req = self._build_llm_request(node, state)
             full: List[str] = []
             reasoning_parts: List[str] = []
-            async for ev in stream_chat_events(
-                req["messages"],
-                temperature=req["temperature"],
-                max_tokens=req["maxTokens"],
-                model=req["model"],
-                model_config=req["modelConfig"],
-                model_configs=req["modelConfigs"],
-            ):
+            if self.managed:
+                events = managed_qa.chat_events(req["messages"], purpose="workflow")
+            else:
+                events = stream_chat_events(
+                    req["messages"],
+                    temperature=req["temperature"],
+                    max_tokens=req["maxTokens"],
+                    model=req["model"],
+                    model_config=req["modelConfig"],
+                    model_configs=req["modelConfigs"],
+                )
+            async for ev in events:
                 if ev.get("type") == "reasoning":
                     # 模型思考过程增量：以 reasoning 事件推送（含 node_id）
                     reasoning_delta = ev.get("content") or ""
@@ -1023,15 +1094,11 @@ class WorkflowRunner:
         elif node_type in ("kb", "knowledge", "retrieval"):
             # 知识检索节点：模板渲染查询 → Embedding → pgvector 相似度检索
             query_tpl = config.get("query") or config.get("queryTemplate") or "{{question}}"
-            query = _render_template(query_tpl, ctx).strip() or str(inputs.get("question") or "")
-            if not embedding_available(inputs.get("embedding_config")):
-                raise AIError(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，知识检索节点无法执行")
-            vectors = await embed_texts([query], embedding_config=inputs.get("embedding_config"))
+            query = _render_template(query_tpl, ctx).strip() or str(ctx.get("question") or "")
             top_k = int(config.get("topK") or config.get("top_k") or 5)
             threshold = float(config.get("threshold") or 0.0)
-            hits = vector_store.search(
-                tenant_id=str(inputs.get("tenantId") or inputs.get("tenant_id") or "default"),
-                query_embedding=vectors[0],
+            hits = await self._search_knowledge(
+                query, inputs,
                 space_ids=config.get("spaceIds") or config.get("space_ids") or inputs.get("spaceIds") or inputs.get("space_ids"),
                 top_k=top_k,
                 threshold=threshold,
@@ -1045,7 +1112,7 @@ class WorkflowRunner:
             # 1) match（按本体匹配）：选择本体对象类型 + 关键词模板，调用内部结构化查询接口，
             #    返回选中对象类型的属性/关系/规则 + 匹配到的图谱实例节点；
             # 2) sparql（自定义 SPARQL）：保留原有只读 SPARQL 查询方式。
-            tenant = str(inputs.get("tenantId") or inputs.get("tenant_id") or "default")
+            tenant = self._tenant(inputs)
             # 解析本体对象类型列表：支持数组或逗号/空格分隔字符串
             raw_types = config.get("objectTypes") or config.get("object_types") or []
             if isinstance(raw_types, str):
@@ -1274,16 +1341,14 @@ class WorkflowRunner:
                 params = json.loads(_render_template(params, ctx))
             except Exception:  # noqa: BLE001
                 params = {}
-        tenant = str(inputs.get("tenantId") or inputs.get("tenant_id") or "default")
+        tenant = self._tenant(inputs)
         if tool_name in ("kb_search", "knowledge_search", "知识检索"):
             # 知识检索工具：问题优先取 config.query，其次上下文中的 question/input
             query = str(config.get("query") or ctx.get("question") or ctx.get("input") or "")
-            if not embedding_available(inputs.get("embedding_config")):
-                raise AIError(ERR_EMBEDDING_NOT_CONFIGURED, "未配置 Embedding 服务，知识检索工具无法执行")
-            vectors = await embed_texts([query], embedding_config=inputs.get("embedding_config"))
-            hits = vector_store.search(
-                tenant_id=tenant,
-                query_embedding=vectors[0],
+            if self.managed and config.get("query"):
+                query = _render_template(config["query"], ctx).strip() or str(ctx.get("question") or "")
+            hits = await self._search_knowledge(
+                query, inputs,
                 space_ids=config.get("spaceIds") or params.get("spaceIds") or inputs.get("spaceIds") or inputs.get("space_ids"),
                 top_k=int(config.get("topK") or params.get("topK") or 5),
                 threshold=float(config.get("threshold") or params.get("threshold") or 0.0),
@@ -1749,11 +1814,19 @@ class WorkflowRunner:
         """
         graph = self._build_graph()
         # 线程 ID 绑定检查点；recursion_limit=50 限制图的最大递归步数
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 50}
+        checkpoint_id = json.dumps([self.tenant_id, thread_id]) if self.managed else thread_id
+        config = {"configurable": {"thread_id": checkpoint_id}, "recursion_limit": 50}
+
+        async def pending_interrupts() -> list:
+            snapshot = await graph.aget_state(config)
+            return [item for task in snapshot.tasks for item in task.interrupts]
+
         if resume_decision is not None:
             # 恢复模式：用 Command(resume=...) 唤醒挂起的人工审核节点
             if Command is None:
                 raise AIError(ERR_WORKFLOW_FAILED, "LangGraph Command 不可用，无法恢复运行")
+            if not await pending_interrupts():
+                raise AIError(ERR_WORKFLOW_FAILED, "未找到可恢复的审核检查点，请检查租户和运行状态。")
             result = await graph.ainvoke(Command(resume=resume_decision), config)
         else:
             # 首次运行：预处理输入与全局 Skills 匹配
@@ -1805,7 +1878,15 @@ class WorkflowRunner:
                 "error_routes": {},
             }
             result = await graph.ainvoke(initial, config)
-        return dict(result)
+        result = dict(result)
+        # LangGraph 0.3 的 ainvoke 可能只返回挂起前的状态，审核信号保存在检查点中。
+        if not result.get("__interrupt__") and any(
+            str(node.get("type") or "").lower() in ("human", "approval", "review") for node in self.nodes
+        ):
+            interrupts = await pending_interrupts()
+            if interrupts:
+                result["__interrupt__"] = interrupts
+        return result
 
 
 def _serialize_interrupt(result: Dict[str, Any]) -> Any:
@@ -1840,6 +1921,8 @@ async def workflow_stream(
     run_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     timeout_sec: Optional[int] = None,
+    managed_approved: bool = False,
+    tenant_id: str = "",
 ):
     """执行工作流并以 SSE 推送 start / delta / tool / end / error。
 
@@ -1879,7 +1962,7 @@ async def workflow_stream(
         """事件发射回调：将 (事件名, 数据) 放入队列，由 SSE 生成器消费。"""
         await queue.put((event, data))
 
-    runner = WorkflowRunner(definition, emit)
+    runner = WorkflowRunner(definition, emit, managed_approved=managed_approved, tenant_id=tenant_id)
 
     async def producer() -> None:
         """后台生产者任务：执行工作流并将 start / end / error 事件写入队列。"""
@@ -1894,9 +1977,6 @@ async def workflow_stream(
                     "mode": "resume" if resume_decision is not None else "run",
                 },
             )
-            if settings.llm_configured is False:
-                # 纯非 LLM 工作流仍可执行；LLM 节点会在调用时抛出 60001
-                pass
             # 配置了正数超时时间时，用 asyncio.wait_for 包裹整体执行
             if timeout_sec and int(timeout_sec) > 0:
                 try:
@@ -1986,6 +2066,7 @@ async def preview_llm_node(
     definition: Dict[str, Any],
     node_id: str,
     inputs: Optional[Dict[str, Any]] = None,
+    *, managed_approved: bool = False, tenant_id: str = "",
 ) -> Dict[str, Any]:
     """预览指定 LLM 节点的最终输入（不调用大模型、不产生外部写操作）。
 
@@ -2008,7 +2089,7 @@ async def preview_llm_node(
     异常：
         AIError: 节点不存在或不是 LLM 节点（60005）。
     """
-    runner = WorkflowRunner(definition, _noop_emit)
+    runner = WorkflowRunner(definition, _noop_emit, managed_approved=managed_approved, tenant_id=tenant_id)
     target = runner.node_map.get(str(node_id))
     if not target:
         raise AIError(ERR_WORKFLOW_FAILED, f"节点不存在：{node_id}")

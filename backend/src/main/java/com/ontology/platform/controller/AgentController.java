@@ -481,6 +481,7 @@ public class AgentController {
         // 复制请求体并补充 agentId，避免直接修改原请求体
         Map<String, Object> payload = new LinkedHashMap<>(body);
         payload.put("agentId", id);
+        payload.put("agentType", "biz");
         return sse(payload);
     }
 
