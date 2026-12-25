@@ -68,6 +68,21 @@ class RelatedQueryTest(unittest.TestCase):
         for name in ["能源一期", "南京点", "BP-01"]:
             self.assertIn(name, response["evidence"][0])
 
+    def test_reverse_followup_uses_only_the_site_on_the_device_path(self):
+        history = [{"role": "user", "content": "BP-01 属于哪个站点和项目？"}]
+        for history_tail in [[], [{"role": "assistant", "ontologyCodes": ["PR1"], "content": "苏州点"}]]:
+            result = self.graph.query("这个站点有哪些设备？", history + history_tail)
+            self.assertEqual([n["code"] for n in result["nodes"]], ["BP-01", "DG2"])
+            self.assertEqual(result["deviceCounts"], {"备电设备": 1, "油机": 1})
+        history.append({"role": "assistant", "ontologyCodes": ["PR2"]})
+        self.assertEqual(self.graph.query("这个站点有哪些设备？", history)["nodes"][0]["code"], "SC1")
+
+    def test_multi_site_path_does_not_pick_a_random_site(self):
+        data = {**DATA, "edges": [*DATA["edges"], edge("P2", "DG2")]}
+        history = [{"role": "user", "content": "BP-01和DG2归属哪个项目？"}]
+        result = QuestionGraph(data, 20).query("这个站点有哪些设备？", history)
+        self.assertEqual(result["status"], "clarify")
+
     def test_business_is_not_device_type(self):
         self.assertEqual(self.graph.query("备电站点有几个", [])["count"], 2)
         self.assertEqual(self.graph.query("所有备电设备", [])["count"], 1)
@@ -113,6 +128,9 @@ class RelatedQueryTest(unittest.TestCase):
         result = graph.query("所有项目", [])
         self.assertEqual((result["count"], len(result["nodes"])), (2, 1))
         self.assertEqual(graph.query("P1哪些设备离线", [])["nodes"][0]["code"], "DG2")
+        result = graph.query("南京点有哪些设备", [])
+        self.assertIn("备电设备 1 台、油机 1 台", result["answer"])
+        self.assertEqual(len(result["evidence"]), 1)
 
 
 class RelatedWorkflowTest(unittest.IsolatedAsyncioTestCase):
@@ -135,12 +153,18 @@ class RelatedWorkflowTest(unittest.IsolatedAsyncioTestCase):
             preview = await preview_workflow_llm(WorkflowPreviewRequest(node_id="llm", **args), request)
             self.assertEqual(preview["contextCounts"]["ontology"], 1)
             self.assertIn("南京点", preview["user"])
-            for question, expected in [("BP-01属于哪个项目", "PR1"), ("BP-999的状态", "未找到")]:
+            for question, expected in [("BP-01属于哪个项目", "PR1"), ("BP-999的状态", "未找到"),
+                                       ("南京点有哪些设备", "备电设备 1 台、油机 1 台")]:
                 args["inputs"]["question"] = question
                 response = await run_workflow(WorkflowRunRequest(**args), request)
                 events = [(e["event"], json.loads(e["data"])) async for e in response.body_iterator]
                 self.assertEqual(events[-1][0], "end", events[-1])
                 self.assertIn(expected, events[-1][1]["output"]["content"])
+                if question == "南京点有哪些设备":
+                    answer = events[-1][1]["output"]["content"]
+                    self.assertIn("DG2", answer)
+                    self.assertIn("BP-01", answer)
+                    self.assertIn("实时", answer)
             for call in callback.await_args_list:
                 self.assertEqual(call.args[1], "/api/internal/ontology/related")
                 self.assertEqual(call.kwargs["headers"], CALLER)
