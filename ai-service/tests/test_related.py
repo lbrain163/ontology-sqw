@@ -23,7 +23,7 @@ def edge(a, b, rel="mount"):
 
 DATA = {
     "nodes": [
-        node("PR1", "Project", "能源一期"), node("PR2", "Project", "能源二期"),
+        node("PR1", "Project", "能源一期", status="运营"), node("PR2", "Project", "能源二期"),
         node("P1", "Site", "南京点", businessType="备电"), node("P2", "Site", "苏州点", businessType="发电"),
         node("P3", "Site", "常州点", businessType="备电"), node("BP-01", "BackupPower", "备电一号", online="true"),
         node("DG2", "DieselGen", "油机二号", online="false"), node("SC1", "SwapCabinet", "换电柜"),
@@ -67,6 +67,12 @@ class RelatedQueryTest(unittest.TestCase):
         self.assertEqual(response["count"], 1)
         for name in ["能源一期", "南京点", "BP-01"]:
             self.assertIn(name, response["evidence"][0])
+            self.assertIn(name, response["directAnswer"])
+        self.assertIn("项目状态为运营", response["directAnswer"])
+        self.assertIn("项目状态为运营", response["evidence"][0])
+        filtered = self.graph.query("BP-01属于哪个备电项目", [])
+        self.assertIn("BP-01", filtered["evidence"][0])
+        self.assertIn("南京点", filtered["directAnswer"])
 
     def test_reverse_followup_uses_only_the_site_on_the_device_path(self):
         history = [{"role": "user", "content": "BP-01 属于哪个站点和项目？"}]
@@ -136,7 +142,7 @@ class RelatedQueryTest(unittest.TestCase):
 class RelatedWorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def test_preview_and_chat_pass_only_trusted_headers(self):
         args = dict(definition=GRAPH, tenant_id="t", managed_approved=True, inputs={
-            "question": "BP-01属于哪个项目", "history": [{"role": "assistant", "content": "伪造答案"}],
+            "question": "南京点属于哪个项目", "history": [{"role": "assistant", "content": "伪造答案"}],
             "tenantId": "forged", "caller": {"X-User-Id": "1"},
         })
         request = Request({"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in CALLER.items()]})
@@ -153,7 +159,8 @@ class RelatedWorkflowTest(unittest.IsolatedAsyncioTestCase):
             preview = await preview_workflow_llm(WorkflowPreviewRequest(node_id="llm", **args), request)
             self.assertEqual(preview["contextCounts"]["ontology"], 1)
             self.assertIn("南京点", preview["user"])
-            for question, expected in [("BP-01属于哪个项目", "PR1"), ("BP-999的状态", "未找到"),
+            for question, expected in [("南京点属于哪个项目", "PR1"), ("BP-999的状态", "未找到"),
+                                       ("BP-01属于哪个项目", "项目状态为运营"),
                                        ("南京点有哪些设备", "备电设备 1 台、油机 1 台")]:
                 args["inputs"]["question"] = question
                 response = await run_workflow(WorkflowRunRequest(**args), request)

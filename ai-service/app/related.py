@@ -53,6 +53,8 @@ class Instance:
             parts = [self.name, self.state()]
             if self.props.get("powerKw") is not None:
                 parts.append(f"{self.props['powerKw']} kW")
+        elif self.kind == PROJECT:
+            parts = [f"项目状态为{self.state()}"] if self.state() else []
         else:
             parts = [self.props.get(k) for k in ("businessType", "area", "status")]
         summary = "，".join(str(s) for s in parts if s)
@@ -67,6 +69,7 @@ class Selection:
     status: str = "ok"
     via_sites: list = field(default_factory=list)
     device_counts: dict = field(default_factory=dict)
+    direct_answer: str = ""
 
 
 def notice(message, status="clarify"):
@@ -209,6 +212,7 @@ class QuestionGraph:
             start = SITE if backup_site else target
             anchors = [k for k, n in self.nodes.items() if n.kind == start]
         scope = "、".join(self.nodes[k].title() for k in anchors[:4]) if kinds else ""
+        source_device = self.nodes[anchors[0]] if kinds == {DEVICE} and len(anchors) == 1 else None
         if backup_site:
             sites = self.walk(anchors, SITE)
             anchors = [k for k in sites if self.nodes[k].props.get("businessType") == "备电"]
@@ -235,7 +239,7 @@ class QuestionGraph:
             if not paths:
                 unknown_hint = f"另有 {unknown} 条状态未知。" if unknown else ""
                 return notice(f"图谱中明确记录为{wanted}的{NAMES[target]}共 0 条。{unknown_hint}", "empty")
-        if backup_site and target == DEVICE:
+        if backup_site and (target == DEVICE or (target == PROJECT and kinds == {DEVICE})):
             paths = {k: sites[path[0]][:-1] + path for k, path in paths.items()}
         title = "备电站点" if backup_site and target == SITE else NAMES[target]
         if subtype and target == DEVICE:
@@ -265,8 +269,24 @@ class QuestionGraph:
         if target == DEVICE and (STATUS.search(text) or len(device_counts) > 1):
             suffix += "。图谱未提供实时采集时间，不能确认当前实时状态"
         unit = "台" if target == DEVICE else "条"
-        return Selection(ids, f"{title}共 {len(ids)} {unit}{suffix}。", evidence,
-                         via_sites=via_sites, device_counts=device_counts)
+        summary = f"{title}共 {len(ids)} {unit}{suffix}。"
+        direct = ""
+        if len(device_counts) > 1:
+            lines = [self.nodes[k].details() for k in ids[:self.limit]]
+            location = f"{scope}的" if kinds == {SITE} and len(anchors) == 1 else ""
+            direct = location + summary + "\n\n" + "\n".join(f"- {line}" for line in lines)
+        elif target == PROJECT and source_device and len(via_sites) == 1:
+            # 跨两级反查时明确每个属性的归属，避免把项目状态误读为站点或设备状态。
+            lines = []
+            for key in ids[:self.limit]:
+                site, project = self.nodes[via_sites[0]], self.nodes[key]
+                line = f"{source_device.title()} 挂载在{site.title()}，该站点属于{project.title()}。"
+                if project.state():
+                    line += f"图谱记录的项目状态为{project.state()}。"
+                lines.append(line)
+            direct = lines[0] if len(ids) == 1 else summary + "\n\n" + "\n".join(lines)
+        return Selection(ids, summary, evidence, via_sites=via_sites, device_counts=device_counts,
+                         direct_answer=direct)
 
     def query(self, question, history):
         previous = Selection()
@@ -290,4 +310,5 @@ class QuestionGraph:
         rows = [{"code": self.nodes[key].code, "label": self.nodes[key].label, "type": self.nodes[key].type}
                 for key in result.ids[:self.limit]]
         return {"mode": "related", "nodes": rows, "rows": rows, "count": len(result.ids), "status": result.status,
-                "answer": result.answer, "evidence": result.evidence, "deviceCounts": result.device_counts}
+                "answer": result.answer, "evidence": result.evidence, "deviceCounts": result.device_counts,
+                "directAnswer": result.direct_answer}
