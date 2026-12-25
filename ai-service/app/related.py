@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .errors import AIError, ERR_WORKFLOW_FAILED
@@ -11,6 +12,7 @@ NAMES = {PROJECT: "项目", SITE: "站点", DEVICE: "设备"}
 # 同一个业务词可以描述站点业务，也可以描述具体设备类型，两者不能互推。
 DEVICE_NAMES = {"备电设备": "BackupPower", "油机": "DieselGen", "储能柜": "StorageCabinet",
                 "充电桩": "ChargePile", "换电柜": "SwapCabinet", "光伏站点": "PvStation"}
+DEVICE_LABELS = {code: label for label, code in DEVICE_NAMES.items()}
 CODE = re.compile(r"(?<![a-z0-9])[a-z]{1,16}[-_]?\d[\w-]*", re.ASCII)
 ANAPHORA = re.compile(r"其中|它们?|这些|这个|这[个些台座]|该|上述|刚才|前面|那个|那些|里面|这里|该站|该点")
 SINGLE = re.compile(r"这个|这台|这座|那个|该|它(?!们)")
@@ -63,6 +65,8 @@ class Selection:
     answer: str = ""
     evidence: list = field(default_factory=list)
     status: str = "ok"
+    via_sites: list = field(default_factory=list)
+    device_counts: dict = field(default_factory=dict)
 
 
 def notice(message, status="clarify"):
@@ -81,7 +85,8 @@ class QuestionGraph:
         for row in snapshot["nodes"]:
             props = row.get("props") or {}
             code = str(props.get("code") or row.get("localId") or row["id"].split(":")[-1])
-            node = Instance(row["id"], row["type"], row.get("label") or code, props, code, row.get("typeName") or "设备")
+            name = row.get("typeName") or DEVICE_LABELS.get(row["type"], "设备")
+            node = Instance(row["id"], row["type"], row.get("label") or code, props, code, name)
             self.nodes[node.id] = node
             self.links[node.id] = set()
         for edge in snapshot["edges"]:
@@ -151,7 +156,10 @@ class QuestionGraph:
         if not anchors and (pronoun or ANAPHORA.search(text) or (previous.ids and (indirect or
                 (not any((asks_site, asks_project, asks_device)) and STATUS.search(text))))):
             anchors = previous.ids
-            if pronoun:
+            if pronoun and ref[pronoun[1]] == SITE and previous.via_sites:
+                # 设备反查项目后，“这个站点”指路径上的站点，不能展开该项目下的其他站点。
+                anchors = previous.via_sites
+            elif pronoun:
                 anchors = list(self.walk(anchors, ref[pronoun[1]]))
             if not anchors:
                 return notice("请先指定项目、站点或设备的名称或编号，再继续追问。")
@@ -231,7 +239,7 @@ class QuestionGraph:
             paths = {k: sites[path[0]][:-1] + path for k, path in paths.items()}
         title = "备电站点" if backup_site and target == SITE else NAMES[target]
         if subtype and target == DEVICE:
-            title = next(k for k, v in DEVICE_NAMES.items() if v == subtype)
+            title = DEVICE_LABELS[subtype]
         if not paths:
             extra = "（属于备电业务站点）" if kinds == {SITE} and backup_site and anchors else ""
             return notice(f"{scope}{extra}在当前图谱中未查到对应的{title}记录或关联，请核对本体范围和关系。", "empty")
@@ -242,11 +250,23 @@ class QuestionGraph:
             parts = [self.nodes[k].title() for k in path[:-1]] + [self.nodes[key].details()]
             evidence.append(" → ".join(parts))
         suffix = f"（仅列前 {self.limit} 条）" if len(ids) > self.limit else ""
+        via_sites = []
+        if target == PROJECT and kinds in ({DEVICE}, {SITE}):
+            via_sites = sorted(k for k in self.walk(anchors, SITE)
+                               if self.links[k].intersection(paths))
+        device_counts = {}
+        if target == DEVICE:
+            # 按全量匹配计算，不能把站点业务类型当作设备类型，或仅统计展示的前几条。
+            device_counts = dict(Counter(self.nodes[k].name for k in ids))
+            if len(device_counts) > 1:
+                suffix += "，其中" + "、".join(f"{name} {count} 台" for name, count in device_counts.items())
         if unknown:
             suffix += f"。另有 {unknown} 条状态未知"
-        if target == DEVICE and STATUS.search(text):
+        if target == DEVICE and (STATUS.search(text) or len(device_counts) > 1):
             suffix += "。图谱未提供实时采集时间，不能确认当前实时状态"
-        return Selection(ids, f"{title}共 {len(ids)} 条{suffix}。", evidence)
+        unit = "台" if target == DEVICE else "条"
+        return Selection(ids, f"{title}共 {len(ids)} {unit}{suffix}。", evidence,
+                         via_sites=via_sites, device_counts=device_counts)
 
     def query(self, question, history):
         previous = Selection()
@@ -261,9 +281,13 @@ class QuestionGraph:
             if turn.get("role") == "assistant" and isinstance(codes, list) and len(codes) <= 50:
                 wanted = {code for code in codes if isinstance(code, str)}
                 ids = [k for k, n in self.nodes.items() if n.code in wanted]
-                previous = Selection(ids) if len(ids) == len(wanted) == len(codes) else Selection()
+                # 只沿用本次授权图谱上重算且与历史结果一致的路径，不从历史回答提取站点。
+                if len(ids) != len(wanted) or len(ids) != len(codes):
+                    previous = Selection()
+                elif set(ids) != set(previous.ids):
+                    previous = Selection(ids)
         result = self.ask(question, previous)
         rows = [{"code": self.nodes[key].code, "label": self.nodes[key].label, "type": self.nodes[key].type}
                 for key in result.ids[:self.limit]]
         return {"mode": "related", "nodes": rows, "rows": rows, "count": len(result.ids), "status": result.status,
-                "answer": result.answer, "evidence": result.evidence}
+                "answer": result.answer, "evidence": result.evidence, "deviceCounts": result.device_counts}
