@@ -2,11 +2,14 @@ package com.ontology.platform.controller;
 
 import com.ontology.platform.common.ApiResponse;
 import com.ontology.platform.common.BusinessException;
+import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import com.ontology.platform.service.KbService;
+import com.ontology.platform.service.RelatedOntologyService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -51,6 +54,7 @@ public class InternalController {
     private final JdbcTemplate jdbc;
     /** 知识库服务，用于召回。 */
     private final KbService kbService;
+    private final RelatedOntologyService related;
 
     /**
      * 构造器注入 JDBC 模板与知识库服务。
@@ -58,9 +62,20 @@ public class InternalController {
      * @param jdbc     JDBC 模板
      * @param kbService 知识库服务
      */
-    public InternalController(JdbcTemplate jdbc, KbService kbService) {
+    public InternalController(JdbcTemplate jdbc, KbService kbService, RelatedOntologyService related) {
         this.jdbc = jdbc;
         this.kbService = kbService;
+        this.related = related;
+    }
+
+    /** 关联问数只信任由内部工作流服务转发的请求身份，业务参数不参与授权。 */
+    @PostMapping("/ontology/related")
+    public ApiResponse<Map<String, Object>> related(
+            @RequestHeader(value = "X-Tenant-Id", defaultValue = "") String tenant,
+            @RequestHeader(value = "X-User-Id", defaultValue = "") String userId,
+            @RequestHeader(value = "X-Data-Scope", defaultValue = "") String scope,
+            @RequestBody Map<String, Object> body) {
+        return ApiResponse.ok(related.read(tenant, userId, scope, body.get("objectTypes")));
     }
 
     /**
@@ -194,9 +209,10 @@ public class InternalController {
             String like = "%" + keyword + "%";
             StringBuilder nodeSql = new StringBuilder(
                     "SELECT node_uri, node_type, label, props_json FROM graph_node_meta "
-                            + "WHERE (label LIKE ? OR props_json LIKE ? OR node_type LIKE ? "
+                            + "WHERE tenant_id = ? AND (label LIKE ? OR props_json LIKE ? OR node_type LIKE ? "
                             + "OR (label IS NOT NULL AND label <> '' AND ? LIKE CONCAT('%', label, '%')))");
             List<Object> nodeArgs = new ArrayList<>();
+            nodeArgs.add(ContextUtil.tenantId());
             nodeArgs.add(like);
             nodeArgs.add(like);
             nodeArgs.add(like);

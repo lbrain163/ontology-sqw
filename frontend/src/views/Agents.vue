@@ -4,7 +4,7 @@
     <div class="page-head">
       <div>
         <div class="page-title">业务智能体</div>
-        <div v-if="managedModel" class="page-desc">业务智能体通过 {{ managedModel }} 回答问题，结合已审核的知识片段与匹配的技能提供分析建议。对话不会调用自定义 MCP 服务或创建工单。</div>
+        <div v-if="managedModel" class="page-desc">智能体负责对话与会话历史。可直接使用 {{ managedModel }}，或引用 AI 工作台发布的工作流。对话不会调用自定义 MCP 服务或创建工单。</div>
         <div v-else class="page-desc">面向能源运营场景沉淀业务智能体：设备健康诊断、光伏发电预测、储能运行策略、智能调度、结算稽核与知识问答，支持工具调用、Skills 注入、MCP 工具接入与会话持久化。</div>
       </div>
       <div class="page-actions">
@@ -44,7 +44,7 @@
         <option value="">全部类别</option>
         <option v-for="c in categories" :key="c" :value="c">{{ c }}</option>
       </select>
-      <input v-model="keyword" class="txt w220" placeholder="搜索智能体名称 / 描述" />
+      <input v-model="keyword" class="txt w220" placeholder="搜索智能体 / 工作流" />
       <span style="flex: 1"></span>
       <span class="chip">共 {{ filteredAgents.length }} 个智能体</span>
     </div>
@@ -60,11 +60,11 @@
               <div class="bold" style="color: var(--text)">{{ a.name }}</div>
               <div class="row wrap mt8" style="gap: 5px">
                 <span class="tag">{{ a.category }}</span>
-                <span v-if="a.agentKind === 'workflow'" class="tag blue">编排应用 {{ a.workflowVersion || '' }}</span>
+                <span v-if="a.agentKind === 'workflow'" class="tag cyan">工作流 {{ a.workflowVersion }}</span>
                 <span class="tag" :class="a.status === '运行中' ? 'green' : 'gray'">{{ a.status }}</span>
                 <span v-if="managedModel" class="tag blue">{{ managedModel }}</span>
                 <span v-else class="tag blue">{{ (a.tools || []).length || '默认' }} 工具</span>
-                <span class="tag cyan">{{ (a.skills || []).length || '全部' }} Skills</span>
+                <span v-if="!a.workflowDefId" class="tag cyan">{{ (a.skills || []).length || '全部' }} Skills</span>
               </div>
             </div>
           </div>
@@ -75,9 +75,12 @@
         </div>
         <div class="agent-desc">{{ a.desc || '暂无描述' }}</div>
         <div class="fs12 muted ellipsis" :title="a.systemPrompt">提示词：{{ a.systemPrompt || '—' }}</div>
-        <div class="fs12 muted ellipsis">
-          <template v-if="a.agentKind === 'workflow'">编排版本：{{ a.workflowVersion || '—' }} · 节点图由 AI 工作台发布</template>
-          <template v-else>绑定：{{ (a.spaceIds || []).length ? `${a.spaceIds.length} 个知识空间` : '全部知识空间' }} · <template v-if="managedModel">仅检索已审核资料</template><template v-else>{{ a.model || '默认模型' }} · {{ (a.mcpIds || []).length }} 个 MCP</template></template>
+        <router-link v-if="a.workflowDefId" class="workflow-link" :to="{ path: '/workbench', query: { defId: a.workflowDefId } }">
+          <span class="ellipsis">{{ a.workflowName || '工作流 #' + a.workflowDefId }}</span>
+          <span>编辑工作流 ↗</span>
+        </router-link>
+        <div v-else class="fs12 muted ellipsis">
+          绑定：{{ (a.spaceIds || []).length ? `${a.spaceIds.length} 个知识空间` : '全部知识空间' }} · <template v-if="managedModel">仅检索已审核资料</template><template v-else>{{ a.model || '默认模型' }} · {{ (a.mcpIds || []).length }} 个 MCP</template>
         </div>
         <div class="row-between">
           <button class="btn btn-sm btn-primary" :disabled="a.status !== '运行中'" @click="openChat(a)">开始对话</button>
@@ -95,14 +98,30 @@
     <!-- 智能体编辑弹窗：基础信息、模型/TopK/知识空间/提示词、工具/Skills/MCP 服务勾选；
          若为工作流编排发布的智能体，顶部提示模型与工具等作为编排节点默认参数 -->
     <Modal v-model="agentModal" :title="agentForm.id ? '编辑业务智能体' : '新建业务智能体'" width="wide">
-      <div v-if="agentForm.workflowDefId && !managedModel" class="note" style="margin-top: 0; margin-bottom: 12px">
-        该智能体由工作流编排发布（版本 {{ agentForm.workflowVersion || '—' }}）。模型、知识空间、工具与 Skills 将作为编排节点的默认参数；修改节点图请在「AI 工作台」编辑并重新发布。
-      </div>
       <div class="form-grid">
         <div class="field"><label>智能体名称 *</label><input v-model="agentForm.name" class="txt" placeholder="如 设备健康诊断助手" /></div>
         <div class="field">
           <label>业务类别</label>
           <select v-model="agentForm.category"><option v-for="c in categories" :key="c" :value="c">{{ c }}</option></select>
+        </div>
+        <div class="field full workflow-field">
+          <div class="row-between">
+            <label for="workflow-version">引用工作流（可选）</label>
+            <button v-if="agentForm.workflowDefId" type="button" class="unbind" @click="changeWorkflow(null)">解除引用</button>
+          </div>
+          <el-select id="workflow-version" :model-value="agentForm.workflowVersionId" filterable clearable
+                     aria-label="引用工作流" placeholder="不引用，使用智能体自身配置" :loading="workflowLoading"
+                     no-data-text="尚无已发布工作流" no-match-text="未找到匹配的工作流"
+                     @change="changeWorkflow">
+            <el-option v-if="agentForm.workflowVersionId && !hasCurrentVersion" :value="agentForm.workflowVersionId"
+                       :label="agentForm.workflowName + ' · ' + agentForm.workflowVersion" disabled />
+            <el-option v-for="w in workflowOptions" :key="w.versionId" :value="w.versionId"
+                       :label="w.name + ' · ' + w.version + '  (#' + w.defId + ')'" />
+          </el-select>
+          <div v-if="workflowError" class="binding-error">工作流列表加载失败。<button type="button" class="unbind" @click="loadWorkflowOptions">重试</button></div>
+          <div v-else-if="agentForm.workflowDefId && !workflowLoading && !hasCurrentVersion" class="binding-error">原版本不可用，请重新选择或解除引用。</div>
+          <div v-else-if="agentForm.workflowDefId" class="hint">对话按选定版本运行。工作台草稿不会影响已发布的对话，解除引用后保留会话记录。</div>
+          <div v-else class="hint">选择 AI 工作台发布的版本后，工作流将处理每次提问，智能体保存对话历史。</div>
         </div>
         <div class="field"><label>图标文字</label><input v-model="agentForm.icon" class="txt" maxlength="2" placeholder="单个汉字或字符" /></div>
         <div class="field">
@@ -213,13 +232,14 @@
                   <div class="empty" style="padding: 30px 10px">
                     与「{{ chatAgent?.name }}」开始对话<br />
                     <template v-if="chatAgent?.agentKind === 'workflow'">
-                      编排版本：{{ chatAgent?.workflowVersion || '—' }} · 按编排节点执行本体/知识库/模型/Skill 等能力<br />
+                      使用工作流「{{ chatAgent.workflowName }}」{{ chatAgent.workflowVersion }}<br />
+                      <template v-if="backupAssistant">可以按项目、站点或设备提问，再沿用上次结果继续追问。<br /></template>
                     </template>
                     <template v-else-if="managedModel">可检索已审核的知识片段，回答将自动保存到当前会话。<br /></template>
                     <template v-else>
                       可用工具：{{ agentToolNames }}<br />
                     </template>
-                    系统提示词：{{ chatAgent?.systemPrompt }}
+                    <template v-if="!chatAgent?.workflowDefId">系统提示词：{{ chatAgent?.systemPrompt }}</template>
                   </div>
                   <div class="quick-chips" style="justify-content: center">
                     <span v-for="q in quickPrompts" :key="q" class="quick-chip" @click="askQuick(q)">{{ q }}</span>
@@ -240,6 +260,7 @@
                 </div>
                 <div class="chat-hint">
                   <span>智能体：{{ chatAgent?.name }}</span>
+                  <span v-if="chatAgent?.workflowDefId">工作流 {{ chatAgent.workflowVersion }}</span>
                   <span>{{ currentSessionId ? '继续历史会话' : '新会话（自动保存）' }}</span>
                   <span v-if="!managedModel">工具调用与 Skills 命中会实时展示并入库</span>
                 </div>
@@ -276,7 +297,7 @@ const skills = ref<any[]>([])
 const models = ref<any[]>([])
 const mcps = ref<any[]>([])
 // 业务类别与主题色可选项
-const categories = ['运维', '经营', '优化', '运营', '通用']
+const categories = ['运维', '经营', '优化', '运营', '通用', '编排应用']
 const colorOptions = ['#7C5CFC', '#2E7CF6', '#22A06B', '#F2A93B', '#0EA5A5', '#E5484D']
 
 // 列表筛选条件：业务类别与关键字
@@ -295,7 +316,7 @@ const filteredAgents = computed(() => {
   return agents.value.filter((a) => {
     if (categoryFilter.value && a.category !== categoryFilter.value) return false
     if (!kw) return true
-    return [a.name, a.desc, a.category].some((v) => String(v || '').toLowerCase().includes(kw))
+    return [a.name, a.desc, a.category, a.workflowName].some((v) => String(v || '').toLowerCase().includes(kw))
   })
 })
 
@@ -352,6 +373,8 @@ const agentModal = ref(false)
 const agentForm = reactive<any>({
   id: 0,
   workflowDefId: null,
+  workflowVersionId: null,
+  workflowName: '',
   workflowVersion: '',
   name: '',
   category: '运维',
@@ -368,11 +391,47 @@ const agentForm = reactive<any>({
   kbTopK: 5,
 })
 
+type PublishedWorkflow = { defId: number; versionId: number; name: string; version: string }
+const workflowOptions = ref<PublishedWorkflow[]>([])
+const workflowLoading = ref(false)
+const workflowError = ref(false)
+const hasCurrentVersion = computed(() => workflowOptions.value.some(w =>
+  w.defId === agentForm.workflowDefId && w.versionId === agentForm.workflowVersionId))
+let workflowChanged = false
+
+async function loadWorkflowOptions() {
+  if (workflowLoading.value) return
+  workflowLoading.value = true
+  workflowError.value = false
+  workflowOptions.value = []
+  try {
+    workflowOptions.value = await http.get<PublishedWorkflow[]>('/api/workflow/published')
+  } catch {
+    workflowError.value = true
+  } finally {
+    workflowLoading.value = false
+  }
+}
+
+function changeWorkflow(versionId?: number | null) {
+  const selected = workflowOptions.value.find(w => w.versionId === versionId)
+  if (versionId && !selected) return
+  workflowChanged = true
+  agentForm.workflowDefId = selected?.defId ?? null
+  agentForm.workflowVersionId = selected?.versionId ?? null
+  agentForm.workflowName = selected?.name || ''
+  agentForm.workflowVersion = selected?.version || ''
+}
+
 // 打开智能体弹窗：传入 a 为编辑（回填绑定配置与编排信息），否则新建并使用默认提示词与主题色
 function openAgentModal(a?: any) {
+  workflowChanged = false
+  loadWorkflowOptions()
   Object.assign(agentForm, {
     id: a?.id || 0,
     workflowDefId: a?.workflowDefId || null,
+    workflowVersionId: a?.workflowVersionId || null,
+    workflowName: a?.workflowName || '',
     workflowVersion: a?.workflowVersion || '',
     name: a?.name || '',
     category: a?.category || '运维',
@@ -403,7 +462,10 @@ async function submitAgent() {
   }
   busy.value = true
   try {
-    const payload = { ...agentForm, name: agentForm.name.trim() }
+    // 只改普通字段时不提交打开表单时的旧版本，避免覆盖其他人刚发布的新版本。
+    const { workflowDefId, workflowVersionId, workflowName, workflowVersion, ...fields } = agentForm
+    const payload = { ...fields, name: agentForm.name.trim(),
+      ...(workflowChanged ? { workflowDefId, workflowVersionId } : {}) }
     if (agentForm.id) await http.put(`/api/agent/biz/${agentForm.id}`, payload)
     else await http.post('/api/agent/biz', payload)
     ElMessage.success('智能体已保存')
@@ -439,7 +501,11 @@ const {
 } = useAgentChat('biz', managedModel, loadAll)
 
 // 根据当前智能体业务类别返回空态快捷提问示例
+const backupAssistant = computed(() => chatAgent.value?.workflowDefId
+  && /备电/.test(chatAgent.value?.workflowName + chatAgent.value?.name))
 const quickPrompts = computed(() => {
+  if (backupAssistant.value) return ['智慧能源一期有哪些站点？', '南京江宁备电点有哪些设备？', 'BP-01 属于哪个站点和项目？']
+  if (chatAgent.value?.workflowDefId) return []
   const cat = chatAgent.value?.category
   if (managedModel.value) {
     if (cat === '经营') return ['PV-0088 发生了什么告警？', '计算光伏发电收益需要哪些数据？', 'P0088 的电价方案有什么问题？']
@@ -514,12 +580,57 @@ onMounted(async () => {
   const openId = Number(route.query.agentId || 0)
   if (openId) {
     const target = agents.value.find((a: any) => Number(a.id) === openId)
-    if (target) openChat(target)
+    if (target?.status === '运行中') openChat(target)
+    else ElMessage.warning(target ? '该智能体已停用，请启用后开始对话' : '未找到该智能体')
   }
 })
 </script>
 
 <style scoped>
+.agent-card {
+  min-width: 0;
+}
+.agent-card > .row-between:last-child {
+  margin-top: auto;
+}
+.workflow-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--primary);
+  text-decoration: none;
+  font-size: 12px;
+}
+.workflow-link span:last-child {
+  flex: none;
+}
+.workflow-link:hover span:last-child,
+.unbind:hover {
+  text-decoration: underline;
+}
+.workflow-field {
+  padding: 12px;
+  border-radius: 9px;
+  background: #f7f6ff;
+  border: 1px solid var(--line);
+}
+.workflow-field .hint {
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.unbind {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--primary);
+  cursor: pointer;
+  font-size: 12px;
+}
+.binding-error {
+  color: var(--red);
+}
+
 .agent-drawer {
   width: 920px;
   max-width: 96vw;

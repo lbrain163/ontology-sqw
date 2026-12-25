@@ -74,6 +74,12 @@ public class WorkflowController {
         return ApiResponse.ok(workflowService.listDefs());
     }
 
+    /** 仅列出可供业务智能体引用的已发布快照。 */
+    @GetMapping("/published")
+    public ApiResponse<Object> publishedOptions() {
+        return ApiResponse.ok(workflowService.publishedOptions());
+    }
+
     /**
      * 保存工作流定义（新建或更新）。
      *

@@ -15,6 +15,7 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -48,7 +49,7 @@ import java.util.concurrent.Executors;
  *   <li>图校验 {@link #validateGraph}：校验节点 id 唯一性、唯一开始节点、结束节点、连线端点存在性、
  *       条件节点分支目标及默认目标、孤立不可达节点；</li>
  *   <li>版本发布 {@link #publishDef}：校验图后生成递增版本号写入 {@code wf_version}，将定义状态置为“已发布”，
- *       并同步创建/更新一个绑定的对话智能体（{@code biz_agent}）；</li>
+ *       并可按指定目标新建或更新引用该版本的对话智能体（{@code biz_agent}）；</li>
  *   <li>试运行/恢复 {@link #runStream}/{@link #resumeApproval}：创建 {@code wf_run}，通过 ai-service
  *       {@code /api/ai/workflow/run} 或 {@code /api/ai/workflow/resume} 以 SSE 流式执行工作流图，
  *       并在事件回调中持久化节点运行记录 {@code wf_node_run}、人工审核待办 {@code wf_approval} 与运行状态；</li>
@@ -78,6 +79,7 @@ public class WorkflowService {
     private static final Logger log = LoggerFactory.getLogger(WorkflowService.class);
     /** JSON 映射器（复用全局配置），用于读写 SSE 事件 JSON 与构造审批载荷。 */
     private static final ObjectMapper MAPPER = JsonUtil.mapper();
+    private static final Set<String> RELATED_TYPES = Set.of("Project", "Site", "Device", "BackupPower");
 
     /** JDBC 模板，用于访问工作流定义、版本、运行、节点运行、审核与智能体表。 */
     private final JdbcTemplate jdbc;
@@ -122,7 +124,7 @@ public class WorkflowService {
      * 查询工作流定义列表。
      * <p>
      * 联表统计每个定义的运行次数（{@code wf_run}）、最新版本号（{@code wf_version}），
-     * 并关联查询首个绑定智能体的 id/名称（{@code biz_agent}）；将 {@code graph_json} 解析为结构化 Map，
+     * 并关联查询全部引用该工作流的智能体（{@code biz_agent}）；将 {@code graph_json} 解析为结构化 Map，
      * 同时返回调度配置（Cron、启用状态、下次/上次运行时间）、事件配置、重试与超时配置。
      * 只读操作，无副作用。
      *
@@ -134,10 +136,10 @@ public class WorkflowService {
                         "DATE_FORMAT(d.next_run_at, '%Y-%m-%d %H:%i:%s') AS next_run_fmt, " +
                         "DATE_FORMAT(d.last_run_at, '%Y-%m-%d %H:%i:%s') AS last_run_fmt, " +
                         "(SELECT COUNT(*) FROM wf_run r WHERE r.def_id = d.id) AS runs_count, " +
-                        "(SELECT version FROM wf_version v WHERE v.def_id = d.id ORDER BY v.id DESC LIMIT 1) AS latest_version, " +
-                        "(SELECT a.id FROM biz_agent a WHERE a.workflow_def_id = d.id ORDER BY a.id LIMIT 1) AS agent_id, " +
-                        "(SELECT a.name FROM biz_agent a WHERE a.workflow_def_id = d.id ORDER BY a.id LIMIT 1) AS agent_name " +
-                        "FROM wf_def d ORDER BY d.id");
+                        "v.id AS latest_version_id, v.version AS latest_version, v.graph_json AS published_graph " +
+                        "FROM wf_def d LEFT JOIN wf_version v ON v.id = " +
+                        "(SELECT MAX(id) FROM wf_version WHERE def_id = d.id AND status = '已发布') ORDER BY d.id");
+        Map<Long, List<Map<String, Object>>> references = agentReferences(null);
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -152,8 +154,10 @@ public class WorkflowService {
             m.put("graphJson", r.get("graph_json"));
             m.put("runsCount", r.get("runs_count"));
             m.put("latestVersion", r.get("latest_version") == null ? "" : r.get("latest_version"));
-            m.put("agentId", r.get("agent_id"));
-            m.put("agentName", r.get("agent_name") == null ? "" : r.get("agent_name"));
+            m.put("latestVersionId", r.get("latest_version_id"));
+            m.put("draftChanged", r.get("latest_version_id") != null
+                    && !m.get("graph").equals(JsonUtil.parseMap(JsonUtil.str(r, "published_graph"))));
+            addReferences(m, references.getOrDefault(JsonUtil.lng(r, "id", 0), List.of()));
             m.put("scheduleCron", r.get("schedule_cron") == null ? "" : r.get("schedule_cron"));
             m.put("scheduleEnabled", r.get("schedule_enabled") != null && ((Number) r.get("schedule_enabled")).intValue() == 1);
             m.put("nextRunAt", r.get("next_run_fmt") == null ? "" : r.get("next_run_fmt"));
@@ -172,7 +176,7 @@ public class WorkflowService {
     /**
      * 查询单个工作流定义详情，包含版本历史与最近运行记录。
      * <p>
-     * 读取 {@code wf_def} 并格式化 next_run_at/last_run_at；查询绑定的首个智能体（{@code biz_agent}，
+     * 读取 {@code wf_def} 并格式化 next_run_at/last_run_at；查询所有引用该工作流的智能体（{@code biz_agent}，
      * 按 workflow_def_id 匹配）的 id/name/status/workflow_version；附带 {@link #versions} 版本列表与
      * {@link #listRuns} 最近 30 条运行记录。
      * 只读操作，无副作用。
@@ -208,24 +212,52 @@ public class WorkflowService {
         m.put("maxRetries", r.get("max_retries") == null ? 0 : r.get("max_retries"));
         m.put("retryIntervalSec", r.get("retry_interval_sec") == null ? 5 : r.get("retry_interval_sec"));
         m.put("timeoutSec", r.get("timeout_sec") == null ? 0 : r.get("timeout_sec"));
-        // 查询绑定的对话智能体（若有）
-        List<Map<String, Object>> agentRows = jdbc.queryForList(
-                "SELECT id, name, status, workflow_version FROM biz_agent WHERE workflow_def_id = ? ORDER BY id LIMIT 1", id);
-        if (!agentRows.isEmpty()) {
-            m.put("agentId", agentRows.get(0).get("id"));
-            m.put("agentName", agentRows.get(0).get("name"));
-            m.put("agentStatus", agentRows.get(0).get("status"));
-            m.put("agentVersion", agentRows.get(0).get("workflow_version"));
-        } else {
-            m.put("agentId", null);
-            m.put("agentName", "");
-            m.put("agentStatus", "");
-            m.put("agentVersion", "");
-        }
-        // 附带版本历史与最近 30 条运行记录
-        m.put("versions", versions(id));
+        addReferences(m, agentReferences(id).getOrDefault(id, List.of()));
+        List<Map<String, Object>> versions = versions(id);
+        Map<String, Object> latest = versions.stream().filter(v -> "已发布".equals(v.get("status")))
+                .findFirst().orElse(Map.of());
+        m.put("latestVersionId", latest.get("id"));
+        m.put("latestVersion", latest.getOrDefault("version", ""));
+        m.put("draftChanged", !latest.isEmpty() && !m.get("graph").equals(latest.get("graph")));
+        m.put("versions", versions);
         m.put("runs", listRuns(id, 30));
         return m;
+    }
+
+    /** 智能体编辑器只需选择版本，无须下载所有工作流的节点、提示词和调度输入。 */
+    public List<Map<String, Object>> publishedOptions() {
+        return jdbc.queryForList("SELECT d.id AS defId, d.name AS name, v.id AS versionId, v.version AS version " +
+                "FROM wf_def d JOIN wf_version v ON v.def_id = d.id WHERE v.status = '已发布' " +
+                "ORDER BY d.id DESC, v.id DESC");
+    }
+
+    private Map<Long, List<Map<String, Object>>> agentReferences(Long defId) {
+        String sql = "SELECT id, name, status, workflow_def_id, workflow_version_id, workflow_version " +
+                "FROM biz_agent WHERE workflow_def_id ";
+        List<Map<String, Object>> rows = defId == null
+                ? jdbc.queryForList(sql + "IS NOT NULL ORDER BY id")
+                : jdbc.queryForList(sql + "= ? ORDER BY id", defId);
+        Map<Long, List<Map<String, Object>>> result = new HashMap<>();
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", row.get("id"));
+            item.put("name", row.get("name"));
+            item.put("status", row.get("status"));
+            item.put("workflowVersionId", row.get("workflow_version_id"));
+            item.put("workflowVersion", JsonUtil.str(row, "workflow_version"));
+            result.computeIfAbsent(JsonUtil.lng(row, "workflow_def_id", 0), k -> new ArrayList<>()).add(item);
+        }
+        return result;
+    }
+
+    private void addReferences(Map<String, Object> def, List<Map<String, Object>> agents) {
+        def.put("agents", agents);
+        // 旧版详情字段仅用于展示，不作为发布更新目标。
+        Map<String, Object> first = agents.isEmpty() ? Map.of() : agents.get(0);
+        def.put("agentId", first.get("id"));
+        def.put("agentName", first.getOrDefault("name", ""));
+        def.put("agentStatus", first.getOrDefault("status", ""));
+        def.put("agentVersion", first.getOrDefault("workflowVersion", ""));
     }
 
     /**
@@ -391,20 +423,22 @@ public class WorkflowService {
         return getDef(id);
     }
 
-    /**
-     * 删除工作流定义及其关联数据。
-     * <p>
-     * 依次删除该定义的全部版本（{@code wf_version}）、定义本身（{@code wf_def}）以及绑定在其上的对话智能体
-     * （{@code biz_agent}）；不删除历史运行记录 {@code wf_run}。
-     * 副作用：删除上述三张表的记录，并写入审计日志“删除工作流”。
-     *
-     * @param id 工作流定义 ID
-     */
+    /** 与发布、绑定使用相同的定义锁，避免在检查引用到删除之间产生新绑定。 */
+    @Transactional
     public void deleteDef(long id) {
+        lockDefinition(id);
+        if (!jdbc.queryForList("SELECT id FROM biz_agent WHERE workflow_def_id = ? LIMIT 1 FOR UPDATE", id).isEmpty()) {
+            throw new BusinessException(43004, "工作流仍被智能体引用，请先在业务智能体中更换或解除引用", 409);
+        }
         jdbc.update("DELETE FROM wf_version WHERE def_id = ?", id);
         jdbc.update("DELETE FROM wf_def WHERE id = ?", id);
-        jdbc.update("DELETE FROM biz_agent WHERE workflow_def_id = ?", id);
-        auditService.log("删除工作流", String.valueOf(id), "成功", "同时移除关联对话智能体");
+        auditService.log("删除工作流", String.valueOf(id), "成功", "保留历史运行记录");
+    }
+
+    private Map<String, Object> lockDefinition(long id) {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM wf_def WHERE id = ? FOR UPDATE", id);
+        if (rows.isEmpty()) throw new BusinessException(43000, "工作流定义不存在");
+        return rows.get(0);
     }
 
     /**
@@ -450,6 +484,18 @@ public class WorkflowService {
                 errors.add("节点 id 重复：" + id);
             }
             nodeMap.put(id, n);
+            if ("ontology".equals(type) || "sparql".equals(type)) {
+                Map<String, Object> cfg = JsonUtil.asMap(n.get("config"));
+                if ("related".equalsIgnoreCase(JsonUtil.str(cfg, "mode", JsonUtil.str(cfg, "matchMode")))) {
+                    String node = "本体查询节点「" + JsonUtil.str(n, "label", id) + "」";
+                    if (!(cfg.get("objectTypes") instanceof List<?> types) || types.isEmpty()
+                            || types.stream().anyMatch(t -> !(t instanceof String) || !RELATED_TYPES.contains(t))) {
+                        errors.add(node + "请从项目、站点、设备和备电设备中至少选择一种对象类型");
+                    }
+                    long limit = cfg.containsKey("limit") ? JsonUtil.lng(cfg, "limit", -1) : 20;
+                    if (limit < 1 || limit > 50) errors.add(node + "返回条数须为 1 至 50 的整数");
+                }
+            }
             if ("start".equals(type)) {
                 if (startId != null) {
                     errors.add("存在多个开始节点");
@@ -544,37 +590,23 @@ public class WorkflowService {
     }
 
     /**
-     * 发布工作流版本：校验图定义、生成新版本记录、更新定义状态并同步绑定对话智能体。
-     * <p>
-     * 处理流程：
-     * <ol>
-     *   <li>读取 {@code wf_def}（不存在抛 43000）；若请求体带 {@code graph}，先更新 {@code wf_def.graph_json}；</li>
-     *   <li>调用 {@link #validateGraph} 校验图定义，不通过抛 43001（拼接全部错误）；</li>
-     *   <li>读取已有版本列表，按主版本号.次版本号递增生成下一版本号（解析失败时回退 V1.版本数）；</li>
-     *   <li>向 {@code wf_version} 插入新版本记录（状态“已发布”），获取版本 ID；</li>
-     *   <li>将 {@code wf_def.status} 更新为“已发布”；</li>
-     *   <li>调用 {@link #ensureConversationAgent} 创建/更新绑定的对话智能体；</li>
-     *   <li>写入审计日志“发布工作流版本”，返回本次发布的版本信息（含 agentId/agentName/agentVersion）。</li>
-     * </ol>
-     * 副作用：更新 {@code wf_def}、插入 {@code wf_version}、写入/更新 {@code biz_agent}、写入审计日志。
-     * 异常：{@link BusinessException}——43000（定义不存在）、43001（图定义校验失败）。
-     *
-     * @param id   工作流定义 ID
-     * @param body 发布请求体，可包含 {@code graph}（发布前覆盖图）、{@code note}（版本说明）、
-     *             {@code systemPrompt}（智能体系统提示词）
-     * @return 本次发布的版本信息 Map（含 agentId、agentName、agentVersion）
+     * 发布快照。定义锁串行化版本号分配；校验或绑定失败，草稿、版本、智能体一同回滚。
+     * 新版显式传入 none/create/update，旧客户端只有在目标唯一时才可原位更新。
      */
+    @Transactional
     public Map<String, Object> publishDef(long id, Map<String, Object> body) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM wf_def WHERE id = ?", id);
-        if (rows.isEmpty()) {
-            throw new BusinessException(43000, "工作流定义不存在");
+        Map<String, Object> def = lockDefinition(id);
+        String requestId = JsonUtil.str(body, "requestId");
+        if (!requestId.isEmpty()) {
+            if (!requestId.matches("[A-Za-z0-9_.:-]{1,96}")) {
+                throw new BusinessException(43005, "发布请求标识无效");
+            }
+            List<Long> existing = jdbc.queryForList(
+                    "SELECT id FROM wf_version WHERE def_id = ? AND publish_request_id = ?", Long.class, id, requestId);
+            if (!existing.isEmpty()) return publishedResult(id, existing.get(0));
         }
-        String graphJson = String.valueOf(rows.get(0).get("graph_json") == null ? "" : rows.get(0).get("graph_json"));
-        // 请求体携带 graph 时先覆盖定义图
-        if (body != null && body.get("graph") != null) {
-            graphJson = JsonUtil.toJson(body.get("graph"));
-            jdbc.update("UPDATE wf_def SET graph_json = ? WHERE id = ?", graphJson, id);
-        }
+        String graphJson = body != null && body.get("graph") != null
+                ? JsonUtil.toJson(body.get("graph")) : JsonUtil.str(def, "graph_json");
         Map<String, Object> definition = JsonUtil.parseMap(graphJson);
         Map<String, Object> validation = validateGraph(definition);
         if (!Boolean.TRUE.equals(validation.get("valid"))) {
@@ -603,150 +635,122 @@ public class WorkflowService {
         KeyHolder versionKh = new GeneratedKeyHolder();
         jdbc.update(con -> {
             PreparedStatement ps = con.prepareStatement(
-                    "INSERT INTO wf_version (def_id, version, graph_json, status, note) VALUES (?,?,?,?,?)",
+                    "INSERT INTO wf_version (def_id, version, graph_json, status, note, publish_request_id) VALUES (?,?,?,?,?,?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setLong(1, id);
             ps.setString(2, version);
             ps.setString(3, finalGraph);
             ps.setString(4, "已发布");
             ps.setString(5, note);
+            ps.setString(6, requestId.isEmpty() ? null : requestId);
             return ps;
         }, versionKh);
-        long versionId = versionKh.getKey() == null ? 0 : versionKh.getKey().longValue();
-        jdbc.update("UPDATE wf_def SET status = '已发布' WHERE id = ?", id);
-        // 同步创建/更新绑定该工作流的对话智能体
-        Map<String, Object> agent = ensureConversationAgent(id, versionId, version, rows.get(0), body);
-        auditService.log("发布工作流版本", version, "成功", "定义 " + id + "，智能体 " + agent.get("name"));
-        // 从版本列表中回查本次版本并补充智能体信息
-        Map<String, Object> result = versions(id).stream().filter(v -> version.equals(v.get("version"))).findFirst().orElse(new LinkedHashMap<>());
-        result.put("agentId", agent.get("id"));
-        result.put("agentName", agent.get("name"));
-        result.put("agentVersion", version);
+        if (versionKh.getKey() == null) throw new BusinessException(43005, "未获取发布版本编号");
+        long versionId = versionKh.getKey().longValue();
+        jdbc.update("UPDATE wf_def SET status = '已发布', graph_json = ? WHERE id = ?", finalGraph, id);
+        Long agentId = publishToAgent(id, versionId, version, def, body);
+        if (agentId != null) {
+            jdbc.update("UPDATE wf_version SET published_agent_id = ? WHERE id = ?", agentId, versionId);
+        }
+        auditService.log("发布工作流版本", version, "成功", "定义 " + id +
+                (agentId == null ? "，仅发布" : "，智能体 " + agentId));
+        return publishedResult(id, versionId);
+    }
+
+    private Map<String, Object> publishedResult(long defId, long versionId) {
+        Map<String, Object> row = jdbc.queryForMap(
+                "SELECT v.id, v.def_id, v.version, v.status, v.note, v.graph_json, " +
+                "DATE_FORMAT(v.published_at, '%Y-%m-%d %H:%i:%s') AS published_at, " +
+                "v.published_agent_id, a.name AS agent_name FROM wf_version v " +
+                "LEFT JOIN biz_agent a ON a.id = v.published_agent_id WHERE v.id = ? AND v.def_id = ?",
+                versionId, defId);
+        Map<String, Object> result = versionMap(row);
+        result.put("agentId", row.get("published_agent_id"));
+        result.put("agentName", JsonUtil.str(row, "agent_name"));
+        result.put("agentVersion", row.get("published_agent_id") == null ? "" : row.get("version"));
         return result;
     }
 
-    /**
-     * 发布工作流时同步创建/更新一个独立的对话智能体应用。
-     * 一个工作流编排对应一个业务智能体，智能体通过 workflow_def_id 绑定当前发布版本。
-     * <p>
-     * 处理逻辑：以工作流名称/描述作为智能体名称/描述（描述为空时生成默认说明）；
-     * 若该工作流已存在绑定智能体（按 {@code workflow_def_id} 查询），则更新其名称、描述、版本 ID 与版本号并将状态置为“运行中”；
-     * 否则新建一条 {@code biz_agent} 记录（分类“编排应用”、颜色 #7C5CFC、图标“编”、状态“运行中”、调用次数 0）。
-     * 副作用：写入/更新 {@code biz_agent} 表。
-     *
-     * @param defId     工作流定义 ID
-     * @param versionId 本次发布的版本 ID（写入 workflow_version_id）
-     * @param version   本次发布的版本号（写入 workflow_version）
-     * @param defRow    工作流定义行（读取 name、description）
-     * @param body      发布请求体（读取 systemPrompt，仅新建智能体时使用）
-     * @return 包含 id、name、version 的智能体摘要 Map
-     */
-    private Map<String, Object> ensureConversationAgent(long defId, long versionId, String version,
-                                                       Map<String, Object> defRow, Map<String, Object> body) {
-        String name = String.valueOf(defRow.get("name") == null ? "工作流智能体" : defRow.get("name"));
-        String desc = String.valueOf(defRow.get("description") == null ? "" : defRow.get("description"));
-        if (desc.isBlank()) {
-            desc = "由工作流编排「" + name + "」发布的对话智能体应用";
+    private Long publishToAgent(long defId, long versionId, String version,
+                                Map<String, Object> def, Map<String, Object> body) {
+        String action = JsonUtil.str(body, "agentAction");
+        if ("none".equals(action)) return null;
+        long target = JsonUtil.lng(body, "agentId", 0);
+        if (action.isEmpty()) {
+            List<Long> bound = jdbc.queryForList("SELECT id FROM biz_agent WHERE workflow_def_id = ? FOR UPDATE",
+                    Long.class, defId);
+            if (bound.size() > 1) throw new BusinessException(43005, "请明确选择要更新的智能体");
+            action = bound.isEmpty() ? "create" : "update";
+            if (!bound.isEmpty()) target = bound.get(0);
         }
-        String systemPrompt = JsonUtil.str(body, "systemPrompt", "你是由工作流编排驱动的对话智能体，请严格按照编排节点处理用户问题。");
-        final String agentName = name;
-        final String agentDesc = desc;
-        final String agentPrompt = systemPrompt;
-        // 查询该工作流是否已绑定对话智能体
-        List<Map<String, Object>> existing = jdbc.queryForList(
-                "SELECT id, name FROM biz_agent WHERE workflow_def_id = ? ORDER BY id LIMIT 1", defId);
-        long agentId;
-        if (!existing.isEmpty()) {
-            // 已存在：更新绑定版本信息并确保状态为运行中
-            agentId = ((Number) existing.get(0).get("id")).longValue();
-            jdbc.update("UPDATE biz_agent SET name = ?, description = ?, workflow_version_id = ?, workflow_version = ?, status = '运行中' WHERE id = ?",
-                    name, desc, versionId, version, agentId);
-        } else {
-            // 不存在：新建编排应用类型的业务智能体
-            KeyHolder kh = new GeneratedKeyHolder();
-            jdbc.update(con -> {
-                PreparedStatement ps = con.prepareStatement(
-                        "INSERT INTO biz_agent (name, category, description, color, icon, status, system_prompt, call_count, workflow_def_id, workflow_version_id, workflow_version) " +
-                                "VALUES (?,?,?,?,?,?,?,0,?,?,?)",
-                        Statement.RETURN_GENERATED_KEYS);
-                ps.setString(1, agentName);
-                ps.setString(2, "编排应用");
-                ps.setString(3, agentDesc);
-                ps.setString(4, "#7C5CFC");
-                ps.setString(5, "编");
-                ps.setString(6, "运行中");
-                ps.setString(7, agentPrompt);
-                ps.setLong(8, defId);
-                ps.setLong(9, versionId);
-                ps.setString(10, version);
-                return ps;
-            }, kh);
-            agentId = kh.getKey() == null ? 0 : kh.getKey().longValue();
-        }
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("id", agentId);
-        result.put("name", name);
-        result.put("version", version);
-        return result;
-    }
-
-    /**
-     * 获取对话智能体执行所需的工作流图定义：优先使用智能体绑定的发布版本，其次最新版本，最后草稿。
-     * <p>
-     * 读取顺序：
-     * <ol>
-     *   <li>若提供了有效的 {@code versionId}，按 {@code id + def_id} 从 {@code wf_version} 读取对应版本图定义；</li>
-     *   <li>否则取该定义最新一条版本记录（按 id 倒序）；</li>
-     *   <li>均无版本时回退读取 {@code wf_def.graph_json}（草稿）。</li>
-     * </ol>
-     * 只读操作，无副作用。
-     * 异常：{@link BusinessException}——43000（工作流定义不存在或草稿图为空）。
-     *
-     * @param defId     工作流定义 ID
-     * @param versionId 期望使用的版本 ID，可为 null/≤0
-     * @return 解析后的图定义 Map
-     */
-    public Map<String, Object> getConversationDefinition(long defId, Long versionId) {
-        // 1. 优先按绑定版本读取
-        if (versionId != null && versionId > 0) {
-            List<String> graphs = jdbc.queryForList(
-                    "SELECT graph_json FROM wf_version WHERE id = ? AND def_id = ?", String.class, versionId, defId);
-            if (!graphs.isEmpty() && graphs.get(0) != null) {
-                return JsonUtil.parseMap(graphs.get(0));
+        if ("update".equals(action)) {
+            // 限定原绑定，避免其他用户已更换工作流时覆盖其新配置。
+            if (target <= 0 || jdbc.update(
+                    "UPDATE biz_agent SET workflow_version_id = ?, workflow_version = ? " +
+                    "WHERE id = ? AND workflow_def_id = ?", versionId, version, target, defId) != 1) {
+                throw new BusinessException(43005, "目标智能体未引用当前工作流，请刷新后重新选择", 409);
             }
+            return target;
         }
-        // 2. 其次取最新版本
-        List<Map<String, Object>> verRows = jdbc.queryForList(
-                "SELECT id, graph_json FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", defId);
-        if (!verRows.isEmpty() && verRows.get(0).get("graph_json") != null) {
-            return JsonUtil.parseMap(String.valueOf(verRows.get(0).get("graph_json")));
-        }
-        // 3. 最后回退草稿图
-        List<String> graphs = jdbc.queryForList("SELECT graph_json FROM wf_def WHERE id = ?", String.class, defId);
-        if (graphs.isEmpty() || graphs.get(0) == null) {
-            throw new BusinessException(43000, "工作流定义不存在");
-        }
-        return JsonUtil.parseMap(graphs.get(0));
+        if (!"create".equals(action)) throw new BusinessException(43005, "请选择有效的发布方式");
+        String name = JsonUtil.str(body, "agentName", JsonUtil.str(def, "name", "工作流智能体"));
+        checkAgentName(name, 0);
+        String desc = JsonUtil.str(def, "description", "使用「" + def.get("name") + "」工作流回答问题");
+        String prompt = JsonUtil.str(body, "systemPrompt", "你是业务问答助手，请根据工作流查询到的证据回答，缺少信息时说明原因。");
+        KeyHolder kh = new GeneratedKeyHolder();
+        jdbc.update(con -> {
+            PreparedStatement ps = con.prepareStatement(
+                    "INSERT INTO biz_agent (name, category, description, color, icon, status, system_prompt, " +
+                    "workflow_def_id, workflow_version_id, workflow_version) VALUES (?,'编排应用',?,?,?,'运行中',?,?,?,?)",
+                    Statement.RETURN_GENERATED_KEYS);
+            ps.setString(1, name);
+            ps.setString(2, desc);
+            ps.setString(3, "#0EA5A5");
+            ps.setString(4, name.substring(0, name.offsetByCodePoints(0, 1)));
+            ps.setString(5, prompt);
+            ps.setLong(6, defId);
+            ps.setLong(7, versionId);
+            ps.setString(8, version);
+            return ps;
+        }, kh);
+        if (kh.getKey() == null) throw new BusinessException(43005, "未获取智能体编号");
+        return kh.getKey().longValue();
     }
 
-    /**
-     * 解析对话智能体实际应执行的版本 ID。
-     * <p>
-     * 优先使用传入的 {@code preferredVersionId}（有效且大于 0）；否则查询该定义最新一条 {@code wf_version}
-     * 记录的 id；没有任何版本时返回 {@code null}。
-     * 只读操作，无副作用。
-     *
-     * @param defId              工作流定义 ID
-     * @param preferredVersionId 智能体绑定的版本 ID，可为 null/≤0
-     * @return 解析后的版本 ID；无可用版本时返回 {@code null}
-     */
-    public Long resolveConversationVersionId(long defId, Long preferredVersionId) {
-        if (preferredVersionId != null && preferredVersionId > 0) {
-            return preferredVersionId;
+    /** 保留已有的同名历史数据。只在新增或改名时检查，绝不按名称更新记录。 */
+    void checkAgentName(String name, long exceptId) {
+        if (name.isBlank() || name.length() > 128) throw new BusinessException(43206, "请输入 1 至 128 字的智能体名称");
+        if (!jdbc.queryForList("SELECT id FROM biz_agent WHERE name = ? AND id <> ? LIMIT 1 FOR UPDATE",
+                name, exceptId).isEmpty()) {
+            throw new BusinessException(43206, "已有同名智能体，请更换名称或编辑已有智能体", 409);
         }
-        List<Long> ids = jdbc.queryForList(
-                "SELECT id FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", Long.class, defId);
-        return ids.isEmpty() ? null : ids.get(0);
+    }
+
+    record Binding(long defId, long versionId, String version) {}
+
+    /** 事务内校验定义及发布快照归属，客户端传来的版本文字不参与写入。 */
+    Binding bindingForSave(long defId, Long versionId) {
+        lockDefinition(defId);
+        String sql = "SELECT id, version FROM wf_version WHERE def_id = ? AND status = '已发布' ";
+        List<Map<String, Object>> versions = versionId == null
+                ? jdbc.queryForList(sql + "ORDER BY id DESC LIMIT 1 FOR UPDATE", defId)
+                : jdbc.queryForList(sql + "AND id = ? FOR UPDATE", defId, versionId);
+        if (versions.isEmpty()) throw missingVersion();
+        return new Binding(defId, JsonUtil.lng(versions.get(0), "id", 0), JsonUtil.str(versions.get(0), "version"));
+    }
+
+    private BusinessException missingVersion() {
+        return new BusinessException(43006, "引用的工作流版本不可用，请编辑智能体并重新选择已发布版本", 409);
+    }
+
+    /** 正式对话只允许读取绑定的发布版本。草稿和其他版本都不能代替失效快照。 */
+    public Map<String, Object> getConversationDefinition(long defId, Long versionId) {
+        if (versionId == null || versionId <= 0) throw missingVersion();
+        List<String> graphs = jdbc.queryForList(
+                "SELECT graph_json FROM wf_version WHERE id = ? AND def_id = ? AND status = '已发布' " +
+                "AND EXISTS (SELECT 1 FROM wf_def d WHERE d.id = wf_version.def_id)", String.class, versionId, defId);
+        if (graphs.isEmpty() || graphs.get(0) == null) throw missingVersion();
+        return JsonUtil.parseMap(graphs.get(0));
     }
 
     /**
@@ -763,19 +767,19 @@ public class WorkflowService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id, def_id, version, status, note, DATE_FORMAT(published_at, '%Y-%m-%d %H:%i:%s') AS published_at, graph_json " +
                         "FROM wf_version WHERE def_id = ? ORDER BY id DESC", defId);
-        List<Map<String, Object>> result = new ArrayList<>();
-        for (Map<String, Object> r : rows) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", r.get("id"));
-            m.put("defId", r.get("def_id"));
-            m.put("version", r.get("version"));
-            m.put("status", r.get("status"));
-            m.put("note", r.get("note"));
-            m.put("publishedAt", r.get("published_at"));
-            m.put("graph", JsonUtil.parseMap(String.valueOf(r.get("graph_json") == null ? "" : r.get("graph_json"))));
-            result.add(m);
-        }
-        return result;
+        return rows.stream().map(this::versionMap).toList();
+    }
+
+    private Map<String, Object> versionMap(Map<String, Object> row) {
+        Map<String, Object> version = new LinkedHashMap<>();
+        version.put("id", row.get("id"));
+        version.put("defId", row.get("def_id"));
+        version.put("version", row.get("version"));
+        version.put("status", row.get("status"));
+        version.put("note", row.get("note"));
+        version.put("publishedAt", row.get("published_at"));
+        version.put("graph", JsonUtil.parseMap(JsonUtil.str(row, "graph_json")));
+        return version;
     }
 
     // ==================== 运行实例 ====================
@@ -910,7 +914,7 @@ public class WorkflowService {
      * <ol>
      *   <li>解析 {@code defId} 与内联图定义（{@code definition} 或 {@code graph}）；</li>
      *   <li>若未提供内联图：按 {@code defId} 优先取最新版本（{@code wf_version}），无版本则取草稿（{@code wf_def}）；
-     *       若提供了内联图且 {@code defId > 0}，仍尝试解析最新版本 ID 用于记录；</li>
+     *       提供内联图时按草稿记录，不关联发布版本；</li>
      *   <li>调用 {@link #validateGraph} 校验图定义，不通过抛 43001；</li>
      *   <li>补全 inputs 中的模型配置：缺失时注入 {@code model_config}（按 inputs.model 解析）、
      *       {@code model_configs}（全部可用模型）、{@code embedding_config}（默认 Embedding 配置）；</li>
@@ -954,7 +958,7 @@ public class WorkflowService {
         long defId = JsonUtil.lng(body, "defId", 0L);
         if ((definition == null || definition.isEmpty()) && defId > 0) {
             List<Map<String, Object>> verRows = jdbc.queryForList(
-                    "SELECT id, graph_json FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", defId);
+                    "SELECT id, graph_json FROM wf_version WHERE def_id = ? AND status = '已发布' ORDER BY id DESC LIMIT 1", defId);
             if (!verRows.isEmpty()) {
                 definition = JsonUtil.parseMap(String.valueOf(verRows.get(0).get("graph_json")));
             } else {
@@ -1158,7 +1162,7 @@ public class WorkflowService {
                 throw new BusinessException(43000, "缺少工作流定义或 defId");
             }
             List<Map<String, Object>> verRows = jdbc.queryForList(
-                    "SELECT id, graph_json FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", defId);
+                    "SELECT id, graph_json FROM wf_version WHERE def_id = ? AND status = '已发布' ORDER BY id DESC LIMIT 1", defId);
             if (!verRows.isEmpty()) {
                 versionId = ((Number) verRows.get(0).get("id")).longValue();
                 definition = JsonUtil.parseMap(String.valueOf(verRows.get(0).get("graph_json")));
@@ -1167,11 +1171,8 @@ public class WorkflowService {
                 String graphJson = jdbc.queryForObject("SELECT graph_json FROM wf_def WHERE id = ?", String.class, defId);
                 definition = JsonUtil.parseMap(graphJson == null ? "" : graphJson);
             }
-        } else if (defId > 0) {
-            // 传了内联图但仍关联定义：记录最新版本 ID
-            List<Long> verIds = jdbc.queryForList("SELECT id FROM wf_version WHERE def_id = ? ORDER BY id DESC LIMIT 1", Long.class, defId);
-            versionId = verIds.isEmpty() ? null : verIds.get(0);
         }
+        // 传入内联图即试运行草稿，不标成最近一次发布的版本。
         Map<String, Object> validation = validateGraph(definition);
         if (!Boolean.TRUE.equals(validation.get("valid"))) {
             @SuppressWarnings("unchecked")

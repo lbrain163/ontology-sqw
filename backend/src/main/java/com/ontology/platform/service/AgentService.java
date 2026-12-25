@@ -13,6 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.io.OutputStream;
 import java.sql.PreparedStatement;
@@ -728,6 +729,9 @@ public class AgentService {
 
     // ==================== 业务智能体 ====================
 
+    private static final String BIZ_AGENT_SQL = "SELECT a.*, d.name AS workflow_name " +
+            "FROM biz_agent a LEFT JOIN wf_def d ON d.id = a.workflow_def_id";
+
     /**
      * 查询业务智能体列表。
      * <p>
@@ -737,7 +741,7 @@ public class AgentService {
      * @return 业务智能体列表
      */
     public List<Map<String, Object>> listBizAgents() {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM biz_agent ORDER BY id");
+        List<Map<String, Object>> rows = jdbc.queryForList(BIZ_AGENT_SQL + " ORDER BY a.id");
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             result.add(bizAgentMap(r));
@@ -775,36 +779,42 @@ public class AgentService {
         m.put("kbTopK", r.get("kb_top_k") == null ? 5 : r.get("kb_top_k"));
         Object workflowDefId = r.get("workflow_def_id");
         m.put("workflowDefId", workflowDefId);
+        m.put("workflowName", JsonUtil.str(r, "workflow_name"));
         m.put("workflowVersionId", r.get("workflow_version_id"));
         m.put("workflowVersion", r.get("workflow_version") == null ? "" : r.get("workflow_version"));
         m.put("agentKind", workflowDefId == null ? "config" : "workflow");
         return m;
     }
 
-    /**
-     * 新建或更新业务智能体配置。
-     * <p>
-     * 校验名称非空；tools/skills/mcpIds/spaceIds 在请求体包含该字段时以逗号拼接字符串保存，
-     * 未包含时更新场景下通过 {@code COALESCE(?, 原字段)} 保留原值；kbTopK 小于等于 0 时按 null 处理（保留原值/默认）。
-     * 注意：本方法不记录审计日志（保持既有实现）。
-     * 副作用：写入/更新 {@code biz_agent}。
-     * 异常：{@link BusinessException}——43206（智能体名称为空）。
-     *
-     * @param id   智能体 ID；大于 0 表示更新，否则为新建
-     * @param body 智能体信息体：name、category、desc/description、color、status、icon、systemPrompt/prompt、
-     *             tools、skills、mcpIds、spaceIds、model、kbTopK
-     * @return 按名称回查的智能体视图；未查到返回空 Map
-     */
+    /** 不传工作流时保留原绑定。显式清空时解除绑定，版本号由后端从发布快照读取。 */
+    @Transactional
     public Map<String, Object> saveBizAgent(long id, Map<String, Object> body) {
         String name = JsonUtil.str(body, "name");
-        if (name.isEmpty()) {
-            throw new BusinessException(43206, "智能体名称不能为空");
+        boolean changeBinding = body.containsKey("workflowDefId");
+        WorkflowService.Binding binding = null;
+        if (changeBinding && body.get("workflowDefId") != null) {
+            long defId = JsonUtil.lng(body, "workflowDefId", 0);
+            Long versionId = body.get("workflowVersionId") == null ? null : JsonUtil.lng(body, "workflowVersionId", 0);
+            if (defId <= 0 || (versionId != null && versionId <= 0)) {
+                throw new BusinessException(43006, "请选择有效的已发布工作流");
+            }
+            // 始终先锁定义再锁智能体，顺序与发布和删除一致。
+            binding = workflowService.bindingForSave(defId, versionId);
+        } else if (body.get("workflowVersionId") != null) {
+            throw new BusinessException(43006, "请同时选择工作流和版本");
+        }
+        if (id > 0) {
+            List<String> names = jdbc.queryForList("SELECT name FROM biz_agent WHERE id = ? FOR UPDATE", String.class, id);
+            if (names.isEmpty()) throw new BusinessException(43206, "业务智能体不存在");
+            if (!name.equals(names.get(0))) workflowService.checkAgentName(name, id);
+        } else {
+            workflowService.checkAgentName(name, 0);
         }
         String category = JsonUtil.str(body, "category", "通用");
         String desc = JsonUtil.str(body, "desc", JsonUtil.str(body, "description", ""));
         String color = JsonUtil.str(body, "color", "#7C5CFC");
         String status = JsonUtil.str(body, "status", "运行中");
-        String icon = JsonUtil.str(body, "icon", name.substring(0, 1));
+        String icon = JsonUtil.str(body, "icon", name.substring(0, name.offsetByCodePoints(0, 1)));
         String prompt = JsonUtil.str(body, "systemPrompt", JsonUtil.str(body, "prompt", ""));
         String tools = body.containsKey("tools") ? joinList(body.get("tools")) : null;
         String skills = body.containsKey("skills") ? joinList(body.get("skills")) : null;
@@ -821,10 +831,38 @@ public class AgentService {
                             "space_ids=COALESCE(?, space_ids), model=COALESCE(?, model), kb_top_k=COALESCE(?, kb_top_k) WHERE id=?",
                     name, category, desc, color, status, icon, prompt, tools, skills, mcpIds, spaceIds, model, kbTopK, id);
         } else {
-            jdbc.update("INSERT INTO biz_agent (name, category, description, color, status, icon, system_prompt, tools, skills, mcp_ids, space_ids, model, kb_top_k) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    name, category, desc, color, status, icon, prompt, tools, skills, mcpIds, spaceIds, model, kbTopK);
+            KeyHolder keys = new GeneratedKeyHolder();
+            Integer finalTopK = kbTopK;
+            jdbc.update(con -> {
+                PreparedStatement ps = con.prepareStatement(
+                        "INSERT INTO biz_agent (name, category, description, color, status, icon, system_prompt, tools, skills, " +
+                        "mcp_ids, space_ids, model, kb_top_k) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", Statement.RETURN_GENERATED_KEYS);
+                ps.setString(1, name);
+                ps.setString(2, category);
+                ps.setString(3, desc);
+                ps.setString(4, color);
+                ps.setString(5, status);
+                ps.setString(6, icon);
+                ps.setString(7, prompt);
+                ps.setString(8, tools);
+                ps.setString(9, skills);
+                ps.setString(10, mcpIds);
+                ps.setString(11, spaceIds);
+                ps.setString(12, model);
+                ps.setObject(13, finalTopK);
+                return ps;
+            }, keys);
+            if (keys.getKey() == null) throw new BusinessException(43206, "未获取智能体编号");
+            id = keys.getKey().longValue();
         }
-        return listBizAgents().stream().filter(a -> name.equals(a.get("name"))).findFirst().orElse(new LinkedHashMap<>());
+        if (changeBinding) {
+            jdbc.update("UPDATE biz_agent SET workflow_def_id=?, workflow_version_id=?, workflow_version=? WHERE id=?",
+                    binding == null ? null : binding.defId(), binding == null ? null : binding.versionId(),
+                    binding == null ? null : binding.version(), id);
+            auditService.log("智能体引用工作流", name, "成功", binding == null
+                    ? "已解除引用" : "工作流 " + binding.defId() + " · " + binding.version());
+        }
+        return bizAgentMap(jdbc.queryForMap(BIZ_AGENT_SQL + " WHERE a.id = ?", id));
     }
 
     /**
@@ -1034,6 +1072,7 @@ public class AgentService {
             m.put("role", r.get("role"));
             m.put("content", r.get("content") == null ? "" : r.get("content"));
             m.put("reasoning", r.get("reasoning") == null ? "" : r.get("reasoning"));
+            m.put("workflowVersionId", r.get("workflow_version_id"));
             m.put("toolCalls", JsonUtil.parseMapList(String.valueOf(r.get("tool_calls_json") == null ? "" : r.get("tool_calls_json"))));
             m.put("skills", JsonUtil.parseMapList(String.valueOf(r.get("skills_json") == null ? "" : r.get("skills_json"))));
             m.put("model", r.get("model"));
@@ -1066,11 +1105,11 @@ public class AgentService {
      * @return 新消息自增 ID；获取失败返回 0
      */
     private long insertMessage(long sessionId, String role, String content, String toolCallsJson, String skillsJson,
-                               String model, String traceId, String error) {
+                               String model, String traceId, String error, Long workflowVersionId) {
         KeyHolder kh = new GeneratedKeyHolder();
         jdbc.update(con -> {
             PreparedStatement ps = con.prepareStatement(
-                    "INSERT INTO agent_message (session_id, role, content, tool_calls_json, skills_json, model, trace_id, error_msg) VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO agent_message (session_id, role, content, tool_calls_json, skills_json, model, trace_id, error_msg, workflow_version_id) VALUES (?,?,?,?,?,?,?,?,?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setLong(1, sessionId);
             ps.setString(2, role);
@@ -1080,6 +1119,7 @@ public class AgentService {
             ps.setString(6, model == null ? "" : model);
             ps.setString(7, traceId == null ? "" : traceId);
             ps.setString(8, truncate(error, 1000));
+            ps.setObject(9, workflowVersionId);
             return ps;
         }, kh);
         return kh.getKey() == null ? 0 : kh.getKey().longValue();
@@ -1306,6 +1346,7 @@ public class AgentService {
             if (managed && rows.isEmpty()) throw new BusinessException(43206, "业务智能体不存在");
             if (!rows.isEmpty()) {
                 Map<String, Object> agent = rows.get(0);
+                if ("停用".equals(agent.get("status"))) throw new BusinessException(43206, "该智能体已停用");
                 agentName = String.valueOf(agent.get("name"));
                 if (managed || systemPrompt.isEmpty()) {
                     systemPrompt = String.valueOf(agent.get("system_prompt") == null ? "" : agent.get("system_prompt"));
@@ -1451,12 +1492,12 @@ public class AgentService {
 
         // 历史消息（数据库持久化优先）：已有会话取最近 12 条，新会话取请求体最近 10 条
         List<Map<String, Object>> history = new ArrayList<>();
-        if (managed) {
-            // 托管模式只接受数据库中同一会话的完整问答对，排除失败、断流和客户端伪造的历史。
-            if (!newSession) history = completedHistory(sessionId);
+        if (managed || workflowDefinition != null) {
+            // 托管与编排模式只接受数据库中同一会话、同一版本的完整问答对。
+            if (!newSession) history = completedHistory(sessionId, workflowVersionId);
         } else if (!newSession) {
             List<Map<String, Object>> msgRows = jdbc.queryForList(
-                    "SELECT role, content FROM agent_message WHERE session_id = ? ORDER BY id ASC", sessionId);
+                    "SELECT role, content FROM agent_message WHERE session_id = ? AND workflow_version_id IS NULL ORDER BY id ASC", sessionId);
             int start = Math.max(0, msgRows.size() - 12);
             for (int i = start; i < msgRows.size(); i++) {
                 Map<String, Object> r = msgRows.get(i);
@@ -1487,8 +1528,8 @@ public class AgentService {
 
         // 先落库用户问题与一条空的 assistant 占位消息，后续在 end/error 事件中回填
         String traceId = ContextUtil.traceId();
-        insertMessage(sessionId, "user", question, null, null, model, traceId, "");
-        long assistantMsgId = insertMessage(sessionId, "assistant", "", null, null, model, traceId, "");
+        insertMessage(sessionId, "user", question, null, null, model, traceId, "", workflowVersionId);
+        long assistantMsgId = insertMessage(sessionId, "assistant", "", null, null, model, traceId, "", workflowVersionId);
 
         // 编排型智能体：走工作流图执行路径
         if (workflowDefinition != null) {
@@ -1646,10 +1687,13 @@ public class AgentService {
                 question.length() > 40 ? question.substring(0, 40) : question);
     }
 
-    private List<Map<String, Object>> completedHistory(long sessionId) {
+    private List<Map<String, Object>> completedHistory(long sessionId, Long workflowVersionId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT role, content, error_msg, trace_id FROM agent_message WHERE session_id = ? ORDER BY id DESC LIMIT 6",
-                sessionId);
+                "SELECT role, content, error_msg, trace_id, workflow_version_id, tool_calls_json FROM agent_message " +
+                "WHERE session_id = ? ORDER BY id DESC LIMIT 12", sessionId);
+        // 只读取从最新一轮起连续属于当前版本的消息。切回旧版本也不能串用前一段历史。
+        long version = workflowVersionId == null ? 0 : workflowVersionId;
+        rows = rows.stream().takeWhile(row -> JsonUtil.lng(row, "workflow_version_id", 0) == version).toList();
         List<Map<String, Object>> history = new ArrayList<>();
         for (int i = rows.size() - 1; i > 0; i--) {
             Map<String, Object> q = rows.get(i), a = rows.get(i - 1);
@@ -1658,9 +1702,28 @@ public class AgentService {
                     || !JsonUtil.str(a, "error_msg").isBlank()
                     || JsonUtil.str(q, "content").isBlank() || JsonUtil.str(a, "content").isBlank()) continue;
             history.add(Map.of("role", "user", "content", q.get("content")));
-            history.add(Map.of("role", "assistant", "content", a.get("content")));
+            Map<String, Object> assistant = new LinkedHashMap<>();
+            assistant.put("role", "assistant");
+            assistant.put("content", a.get("content"));
+            if (workflowVersionId != null) {
+                List<Map<String, Object>> calls = JsonUtil.parseMapList(JsonUtil.str(a, "tool_calls_json"));
+                for (int j = calls.size() - 1; j >= 0; j--) {
+                    Map<String, Object> call = calls.get(j);
+                    Map<String, Object> result = JsonUtil.asMap(call.get("result"));
+                    if ("workflow".equals(call.get("toolType")) && "ontology".equals(call.get("server"))
+                            && "completed".equals(call.get("status")) && "related".equals(result.get("mode"))) {
+                        // 只恢复完整结果中的编码。省略、截断或无效数据不能代表整次查询的范围。
+                        if (result.get("ontologyCodes") instanceof List<?> codes
+                                && codes.size() == JsonUtil.intVal(result, "count", -1)) {
+                            assistant.put("ontologyCodes", codes);
+                        }
+                        break;
+                    }
+                }
+            }
+            history.add(assistant);
         }
-        return history;
+        return history.size() > 6 ? history.subList(history.size() - 6, history.size()) : history;
     }
 
     /**
@@ -1668,8 +1731,8 @@ public class AgentService {
      * <p>
      * 处理流程：
      * <ol>
-     *   <li>解析实际执行版本 ID（优先智能体绑定版本，否则最新版本），生成运行编码 {@code WFCHAT-时间戳-随机三位}、
-     *       线程 ID {@code session-会话ID}，并向 {@code wf_run} 插入一条触发方式为“对话智能体”的运行记录；</li>
+     *   <li>记录本次对话实际执行的绑定版本 ID，生成运行编码 {@code WFCHAT-时间戳-随机三位}、
+     *       线程 ID {@code session-会话ID-v版本ID}，并向 {@code wf_run} 插入一条触发方式为“对话智能体”的运行记录；</li>
      *   <li>组装工作流 inputs：问题（question/query）、历史、技能、工具、MCP 服务、模型配置（model_config/
      *       model_configs/embedding_config）、知识空间（spaceIds/space_ids）、模型、系统提示词、智能体/会话/租户 ID；</li>
      *   <li>组装执行载荷（definition、inputs、thread_id、run_id、trace_id）并调用 ai-service
@@ -1729,10 +1792,9 @@ public class AgentService {
                                     Map<String, Object> embeddingConfig,
                                     int kbTopK, String traceId, OutputStream out) {
         // 解析实际执行版本，并创建对话触发的运行实例
-        Long resolvedVersionId = workflowService.resolveConversationVersionId(workflowDefId, workflowVersionId);
         String runCode = "WFCHAT-" + System.currentTimeMillis() + "-" + (int) (Math.random() * 900 + 100);
-        String threadId = "session-" + sessionId;
-        long runId = insertWorkflowChatRun(workflowDefId, resolvedVersionId, runCode, threadId, question);
+        String threadId = "session-" + sessionId + "-v" + workflowVersionId;
+        long runId = insertWorkflowChatRun(workflowDefId, workflowVersionId, runCode, threadId, question);
 
         // 工作流输入参数：对话上下文 + 工具/技能/MCP/模型/知识空间配置
         Map<String, Object> inputs = new LinkedHashMap<>();
@@ -1912,6 +1974,7 @@ public class AgentService {
                         obj.put("runId", finalRunId);
                         obj.put("runCode", finalRunCode);
                         obj.put("workflowDefId", finalWorkflowDefId);
+                        obj.put("workflowVersionId", workflowVersionId);
                         if (sandbox.managedQa()) {
                             obj.put("model", finalModel);
                             obj.put("toolCalls", toolSummary);
@@ -2094,6 +2157,19 @@ public class AgentService {
     private Object compactNodeOutput(Object output) {
         if (output == null) {
             return null;
+        }
+        if (output instanceof Map<?, ?> result && "related".equals(result.get("mode"))) {
+            // 保留可核对的查询路径，不因图谱节点较多而降级为截断的 JSON。
+            Map<String, Object> evidence = new LinkedHashMap<>();
+            for (String key : List.of("mode", "status", "count", "evidence")) {
+                if (result.containsKey(key)) evidence.put(key, result.get(key));
+            }
+            List<Map<String, Object>> nodes = JsonUtil.listOfMaps(result.get("nodes"));
+            if (result.get("count") instanceof Number count && count.intValue() == nodes.size() && nodes.size() <= 50) {
+                List<String> codes = nodes.stream().map(n -> JsonUtil.str(n, "code")).toList();
+                if (codes.stream().noneMatch(String::isEmpty)) evidence.put("ontologyCodes", codes);
+            }
+            return evidence;
         }
         String text = JsonUtil.toJson(output);
         if (text.length() <= 4000) {

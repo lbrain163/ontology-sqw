@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * 图谱服务：封装 Fuseki 三元组库的读写与图分析能力。
@@ -250,7 +251,10 @@ public class GraphService {
     }
 
     private static String identifier(Map<String,Object> row, String field) {
-        String identifier = JsonUtil.str(row,field);
+        return identifier(JsonUtil.str(row,field));
+    }
+
+    private static String identifier(String identifier) {
         if (!identifier.matches("[\\p{L}\\p{N}_.:-]+")) throw new BusinessException(42011,"请核对本体标识：" + identifier);
         return identifier;
     }
@@ -421,6 +425,42 @@ public class GraphService {
         // 单次最多读取 5000 条三元组
         List<Map<String, String>> rows = fuseki.query(PREFIXES +
                 "SELECT ?s ?p ?o WHERE { GRAPH <" + graph + "> { ?s ?p ?o } } LIMIT 5000");
+        return parseInstances(tenant, types, limit, rows);
+    }
+
+    /** 问数只读选中类型的业务属性与两种关联。多取一条检测溢出，避免用截断的图回答数量问题。 */
+    Map<String, Object> relatedInstances(String tenant, Set<String> types) {
+        String graph = aboxGraph(tenant);
+        String classes = types.stream()
+                .map(code -> "<" + classUri(identifier(code)) + ">").collect(Collectors.joining(" "));
+        int maxTriples = 10000;
+        String query = PREFIXES + """
+                PREFIX attr: <urn:ontology:attr:>
+                PREFIX rel: <urn:ontology:rel:>
+                SELECT DISTINCT ?s ?p ?o WHERE {
+                  GRAPH <%s> {
+                    VALUES ?type { %s }
+                    VALUES ?p { rdf:type rdfs:label attr:code attr:name attr:status attr:businessType
+                        attr:area attr:online attr:energyType attr:pointNo attr:powerKw attr:capacityKw
+                        attr:capacityKwh attr:soc attr:slotCount rel:organize rel:mount }
+                    ?s a ?type ; ?p ?o .
+                    FILTER (STRSTARTS(STR(?s), "%s:") && (?p != rdf:type || ?o = ?type))
+                  }
+                } LIMIT %d
+                """.formatted(graph, classes, graph, maxTriples + 1);
+        var rows = fuseki.query(query);
+        if (rows.size() > maxTriples) {
+            throw new BusinessException(41007, "本体问数范围过大，请缩小所选对象类型", 413);
+        }
+        var result = parseInstances(tenant, List.copyOf(types), 0, rows);
+        // 只统计已授权节点及两端都在所选范围内的关系，排除解析时为未选对象创建的临时节点。
+        result.put("totalNodes", ((List<?>) result.get("nodes")).size());
+        result.put("totalEdges", ((List<?>) result.get("edges")).size());
+        return result;
+    }
+
+    private Map<String, Object> parseInstances(String tenant, List<String> types, int limit,
+                                                List<Map<String, String>> rows) {
         Map<String, Map<String, Object>> nodeMap = new LinkedHashMap<>();
         Map<String, Map<String, Object>> edgeMap = new LinkedHashMap<>();
         Map<String, String> relLabels = relationLabelMap();
@@ -706,6 +746,9 @@ public class GraphService {
      */
     public List<String> nodeTypes(String tenant, String nodeUri) {
         String graph = aboxGraph(tenant);
+        if (!nodeUri.startsWith(graph + ":") || !java.net.URI.create(nodeUri).isAbsolute()) {
+            throw new BusinessException(41000, "节点不属于当前租户实例图");
+        }
         List<Map<String, String>> rows = fuseki.query(PREFIXES +
                 "SELECT ?t WHERE { GRAPH <" + graph + "> { <" + nodeUri + "> a ?t } }");
         List<String> types = new ArrayList<>();
@@ -757,7 +800,7 @@ public class GraphService {
      * 在租户 ABox 中创建实例关系边，并校验关系定义与起终点类型兼容性。
      *
      * <p>流程：解析 relationKey（或按 relation/name 匹配 ont_relation）-> 校验起终点非空且节点存在类型 ->
-     * 校验起点类型兼容关系 subject_type、终点类型兼容 object_type -> 删除该起点在此谓词上的旧边 ->
+     * 校验起点类型兼容关系 subject_type、终点类型兼容 object_type -> 按关系基数替换单值端的旧边 ->
      * 插入新边三元组（source -[urn:ontology:rel:{key}]-> target）。
      *
      * @param tenant 租户标识
@@ -789,7 +832,7 @@ public class GraphService {
             throw new BusinessException(41001, "本体中不存在该关系定义：" + (relationKey.isEmpty() ? relationName : relationKey));
         }
         relation = relRows.get(0);
-        String key = String.valueOf(relation.get("relation_key"));
+        String key = identifier(relation, "relation_key");
         String subjectType = String.valueOf(relation.get("subject_type"));
         String objectType = String.valueOf(relation.get("object_type"));
         // 读取起终点节点在 ABox 中的类型，节点不存在时类型列表为空
@@ -810,11 +853,20 @@ public class GraphService {
         }
         String graph = aboxGraph(tenant);
         String predicate = relationPredicate(key);
-        // 同一 source 在同一关系谓词上只保留一条边：先删旧边再插新边
-        String update = PREFIXES
-                + "DELETE WHERE { GRAPH <" + graph + "> { <" + source + "> <" + predicate + "> ?o } } ; "
-                + "INSERT DATA { GRAPH <" + graph + "> { <" + source + "> <" + predicate + "> <" + target + "> } }";
-        fuseki.update(update);
+        // 1:N 可挂载多个设备，同一个设备只归属一个站点。N:N 两端均可复用，RDF 集合自行去重。
+        String cardinality = JsonUtil.str(relation, "cardinality").toUpperCase(java.util.Locale.ROOT);
+        if (!cardinality.matches("[1NM]:[1NM]")) {
+            throw new BusinessException(41002, "关系基数无效，请先检查本体关系定义");
+        }
+        List<String> updates = new ArrayList<>();
+        if (cardinality.endsWith(":1")) {
+            updates.add("DELETE WHERE { GRAPH <" + graph + "> { <" + source + "> <" + predicate + "> ?o } }");
+        }
+        if (cardinality.startsWith("1:")) {
+            updates.add("DELETE WHERE { GRAPH <" + graph + "> { ?s <" + predicate + "> <" + target + "> } }");
+        }
+        updates.add("INSERT DATA { GRAPH <" + graph + "> { <" + source + "> <" + predicate + "> <" + target + "> } }");
+        fuseki.update(PREFIXES + String.join(" ; ", updates));
         Map<String, Object> edge = new LinkedHashMap<>();
         edge.put("id", source + "|" + predicate + "|" + target);
         edge.put("source", source);

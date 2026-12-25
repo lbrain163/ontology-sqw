@@ -13,7 +13,7 @@
   内部通过 LangGraph 编排节点，按需调用 LLM、pgvector、后端内部接口与 MCP 服务。
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from ..errors import AIError
 from ..schemas import WorkflowPreviewRequest, WorkflowResumeRequest, WorkflowRunRequest
@@ -23,8 +23,13 @@ from ..workflow import preview_llm_node, workflow_sse_response
 router = APIRouter(prefix="/api/ai/workflow", tags=["workflow"])
 
 
+def _caller(request: Request) -> dict:
+    # 仅沿用 Java 从登录身份构造的请求头，不允许将用户输入或节点参数当作鉴权信息。
+    return {key: request.headers.get(key, "") for key in ("X-Tenant-Id", "X-User-Id", "X-Data-Scope")} if request else {}
+
+
 @router.post("/run")
-async def run_workflow(req: WorkflowRunRequest):
+async def run_workflow(req: WorkflowRunRequest, request: Request = None):
     """启动工作流执行并返回 SSE 响应。
 
     参数：
@@ -42,12 +47,12 @@ async def run_workflow(req: WorkflowRunRequest):
         trace_id=req.trace_id,
         timeout_sec=req.timeout_sec,
         managed_approved=req.managed_approved,
-        tenant_id=req.tenant_id,
+        tenant_id=req.tenant_id, caller=_caller(request),
     )
 
 
 @router.post("/preview")
-async def preview_workflow_llm(req: WorkflowPreviewRequest):
+async def preview_workflow_llm(req: WorkflowPreviewRequest, request: Request = None):
     """预览指定 LLM 节点最终发给模型的输入（不调用大模型）。
 
     参数：
@@ -60,7 +65,7 @@ async def preview_workflow_llm(req: WorkflowPreviewRequest):
     try:
         result = await preview_llm_node(
             req.definition, req.node_id, req.inputs,
-            managed_approved=req.managed_approved, tenant_id=req.tenant_id,
+            managed_approved=req.managed_approved, tenant_id=req.tenant_id, caller=_caller(request),
         )
         return {"code": 0, "trace_id": req.trace_id or "", **result}
     except AIError as exc:
@@ -70,7 +75,7 @@ async def preview_workflow_llm(req: WorkflowPreviewRequest):
 
 
 @router.post("/resume")
-async def resume_workflow(req: WorkflowResumeRequest):
+async def resume_workflow(req: WorkflowResumeRequest, request: Request = None):
     """恢复被人工审核节点挂起的工作流并返回 SSE 响应。
 
     参数：
@@ -88,5 +93,5 @@ async def resume_workflow(req: WorkflowResumeRequest):
         run_id=req.run_id,
         trace_id=req.trace_id,
         managed_approved=req.managed_approved,
-        tenant_id=req.tenant_id,
+        tenant_id=req.tenant_id, caller=_caller(request),
     )
