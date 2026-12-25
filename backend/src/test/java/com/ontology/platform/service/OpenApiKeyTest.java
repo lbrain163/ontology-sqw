@@ -104,6 +104,10 @@ class OpenApiKeyTest {
         BusinessException forbidden = assertThrows(BusinessException.class, () -> service.create(body));
         assertEquals(40300, forbidden.getCode());
         assertEquals(403, forbidden.getHttpStatus());
+        // 演示操作员（demo 账号）允许管理密钥，但绑定目标不存在时仍返回 43221
+        contextRequest.setAttribute("roleCode", "demo_operator");
+        BusinessException demoMissing = assertThrows(BusinessException.class, () -> service.create(body));
+        assertEquals(43221, demoMissing.getCode());
     }
 
     @Test

@@ -46,8 +46,8 @@ public class OpenApiKeyService {
 
     /** 生成的明文密钥前缀，便于识别来源并防止被其他系统的令牌误用。 */
     private static final String KEY_PREFIX = "sqw_";
-    /** 允许管理 API Key 的角色编码集合：系统管理员与本体工程师。 */
-    private static final Set<String> KEY_ADMIN_ROLES = Set.of("system", "om_engineer");
+    /** 允许管理 API Key 的角色编码集合：系统管理员、本体工程师与演示操作员（demo 账号）。 */
+    private static final Set<String> KEY_ADMIN_ROLES = Set.of("system", "om_engineer", "demo_operator");
     /** 允许创建的密钥绑定目标类型。 */
     private static final Set<String> TARGET_TYPES = Set.of("agent", "app", "workflow");
     /** 安全随机数生成器，用于生成不可预测的密钥正文。 */
