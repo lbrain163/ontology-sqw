@@ -119,9 +119,62 @@ public class AgentService {
             m.put("perms", r.get("permission"));
             m.put("limit", r.get("quota"));
             m.put("on", ((Number) r.get("enabled")).intValue() == 1);
+            // P1-01/T10：补充自建 HTTP 工具字段；列表不回显鉴权值，仅告知是否已配置（hasAuth）
+            m.put("toolType", textOr(r.get("tool_type"), "BUILTIN"));
+            m.put("endpoint", textOr(r.get("endpoint_url"), ""));
+            m.put("method", textOr(r.get("http_method"), "GET"));
+            m.put("headers", textOr(r.get("headers_json"), ""));
+            m.put("bodyTemplate", textOr(r.get("body_template"), ""));
+            m.put("paramsSchema", textOr(r.get("params_schema"), ""));
+            m.put("authType", textOr(r.get("auth_type"), "none"));
+            m.put("hasAuth", !textOr(r.get("auth_value"), "").isEmpty());
+            Object timeout = r.get("timeout_ms");
+            m.put("timeoutMs", timeout instanceof Number ? ((Number) timeout).intValue() : 10000);
             result.add(m);
         }
         return result;
+    }
+
+    /**
+     * 将数据库字段值转为字符串，null 时返回默认值。
+     *
+     * @param value        原始字段值
+     * @param defaultValue 缺省值
+     * @return 字符串结果
+     */
+    private static String textOr(Object value, String defaultValue) {
+        return value == null ? defaultValue : String.valueOf(value);
+    }
+
+    /**
+     * 规范化 JSON 对象字段（请求头、参数 Schema）：接受 Map/List 或 JSON 文本。
+     *
+     * @param value 原始入参
+     * @param label 字段中文名（用于错误提示）
+     * @return 规范化后的 JSON 文本；空值返回空字符串
+     * @throws BusinessException 43200（不是合法 JSON 对象）
+     */
+    private static String normalizeJsonObject(Object value, String label) {
+        if (value == null) {
+            return "";
+        }
+        if (value instanceof Map || value instanceof List) {
+            return JsonUtil.toJson(value);
+        }
+        String text = String.valueOf(value).trim();
+        if (text.isEmpty()) {
+            return "";
+        }
+        try {
+            if (!JsonUtil.mapper().readTree(text).isObject()) {
+                throw new BusinessException(43200, label + "必须是 JSON 对象");
+            }
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(43200, label + "不是合法的 JSON 对象");
+        }
+        return text;
     }
 
     /**
@@ -147,14 +200,51 @@ public class AgentService {
         String perms = JsonUtil.str(body, "perms", JsonUtil.str(body, "permission", "只读"));
         String limit = JsonUtil.str(body, "limit", JsonUtil.str(body, "quota", ""));
         boolean on = JsonUtil.bool(body, "on", JsonUtil.bool(body, "enabled", true));
-        if (id > 0) {
-            jdbc.update("UPDATE agent_tool SET name=?, category=?, description=?, connection=?, permission=?, quota=?, enabled=? WHERE id=?",
-                    name, cat, desc, conn, perms, limit, on ? 1 : 0, id);
-        } else {
-            jdbc.update("INSERT INTO agent_tool (name, category, description, connection, permission, quota, enabled) VALUES (?,?,?,?,?,?,?)",
-                    name, cat, desc, conn, perms, limit, on ? 1 : 0);
+        // P1-01/T10：自建 HTTP 工具字段解析，默认 BUILTIN 保持原有登记类工具行为不变
+        String toolType = JsonUtil.str(body, "toolType", JsonUtil.str(body, "type", "BUILTIN")).trim().toUpperCase();
+        if (!"BUILTIN".equals(toolType) && !"HTTP".equals(toolType)) {
+            throw new BusinessException(43200, "工具类型仅支持 BUILTIN（内置登记）或 HTTP（自建 HTTP 接口）");
         }
-        auditService.log(id > 0 ? "更新工具" : "新建工具", name, "成功", "");
+        String endpoint = JsonUtil.str(body, "endpoint", JsonUtil.str(body, "url", "")).trim();
+        String method = JsonUtil.str(body, "method", "GET").trim().toUpperCase();
+        String headers = normalizeJsonObject(body.get("headers"), "请求头");
+        String bodyTemplate = JsonUtil.str(body, "bodyTemplate", JsonUtil.str(body, "body", ""));
+        String paramsSchema = normalizeJsonObject(body.get("paramsSchema"), "参数 Schema");
+        String authType = JsonUtil.str(body, "authType", "none").trim().toLowerCase();
+        // 更新时留空表示保留原鉴权值（SQL 中用 COALESCE(NULLIF(?, ''), auth_value) 实现）
+        String authValue = JsonUtil.str(body, "authValue", JsonUtil.str(body, "secret", ""));
+        int timeoutMs = JsonUtil.intVal(body, "timeoutMs", 10000);
+        if ("HTTP".equals(toolType)) {
+            // 1) 地址必须是 http/https；2) 方法受限于常见 REST 动词；3) 鉴权方式受限于三种
+            if (endpoint.isEmpty()) {
+                throw new BusinessException(43200, "自建 HTTP 工具必须填写请求地址");
+            }
+            if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
+                throw new BusinessException(43200, "请求地址必须以 http:// 或 https:// 开头");
+            }
+            if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD").contains(method)) {
+                throw new BusinessException(43200, "不支持的 HTTP 方法：" + method);
+            }
+            if (!Set.of("none", "bearer", "api_key").contains(authType)) {
+                throw new BusinessException(43200, "鉴权方式仅支持 none、bearer、api_key");
+            }
+            // 超时毫秒限制在 1~60 秒，避免外部接口过长阻塞对话或过短误失败
+            timeoutMs = Math.max(1000, Math.min(timeoutMs, 60000));
+        }
+        if (id > 0) {
+            jdbc.update("UPDATE agent_tool SET name=?, category=?, description=?, connection=?, permission=?, quota=?, enabled=?, "
+                            + "tool_type=?, endpoint_url=?, http_method=?, headers_json=?, body_template=?, params_schema=?, "
+                            + "auth_type=?, auth_value=COALESCE(NULLIF(?, ''), auth_value), timeout_ms=? WHERE id=?",
+                    name, cat, desc, conn, perms, limit, on ? 1 : 0,
+                    toolType, endpoint, method, headers, bodyTemplate, paramsSchema, authType, authValue, timeoutMs, id);
+        } else {
+            jdbc.update("INSERT INTO agent_tool (name, category, description, connection, permission, quota, enabled, "
+                            + "tool_type, endpoint_url, http_method, headers_json, body_template, params_schema, auth_type, auth_value, timeout_ms) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    name, cat, desc, conn, perms, limit, on ? 1 : 0,
+                    toolType, endpoint, method, headers, bodyTemplate, paramsSchema, authType, authValue, timeoutMs);
+        }
+        auditService.log(id > 0 ? "更新工具" : "新建工具", name, "成功", "HTTP".equals(toolType) ? method + " " + endpoint : "");
         return listTools().stream().filter(t -> name.equals(t.get("name"))).findFirst().orElse(new LinkedHashMap<>());
     }
 
@@ -1394,6 +1484,19 @@ public class AgentService {
             m.put("conn", sandbox.enabled() ? "" : r.get("connection"));
             m.put("perms", r.get("permission"));
             m.put("limit", r.get("quota"));
+            // P1-01/T10：工具类型与 HTTP 工具配置透传给 ai-service；
+            // 沙箱模式（公开演示）下抹掉地址、请求头、请求体与鉴权值，避免敏感信息进入模型上下文
+            String toolType = textOr(r.get("tool_type"), "BUILTIN");
+            m.put("toolType", toolType);
+            m.put("method", textOr(r.get("http_method"), "GET"));
+            Object timeout = r.get("timeout_ms");
+            m.put("timeoutMs", timeout instanceof Number ? ((Number) timeout).intValue() : 10000);
+            m.put("endpoint", sandbox.enabled() ? "" : textOr(r.get("endpoint_url"), ""));
+            m.put("headers", sandbox.enabled() ? "" : textOr(r.get("headers_json"), ""));
+            m.put("bodyTemplate", sandbox.enabled() ? "" : textOr(r.get("body_template"), ""));
+            m.put("paramsSchema", textOr(r.get("params_schema"), ""));
+            m.put("authType", sandbox.enabled() ? "none" : textOr(r.get("auth_type"), "none"));
+            m.put("authValue", sandbox.enabled() ? "" : textOr(r.get("auth_value"), ""));
             toolPayload.add(m);
         }
 
@@ -1533,8 +1636,13 @@ public class AgentService {
 
         // 编排型智能体：走工作流图执行路径
         if (workflowDefinition != null) {
+            // Skill 注入范围以工作流 Skill 节点绑定的 skillIds 为准（getConversationDefinition 已按发布快照解析）。
+            // 若智能体自身没有显式勾选 Skills，则不把「全部启用 Skills」作为 inputs.skills 传给 ai-service，
+            // 避免 Skill 节点未绑定（config.skills 为空）时被回退逻辑误注入全局 Skills（P0-04）。
+            List<Map<String, Object>> workflowSkillPayload = splitList(runtimeConfig.get("skills")).isEmpty()
+                    ? new ArrayList<>() : skillPayload;
             chatWorkflowStream(workflowDefId, workflowVersionId, workflowDefinition, agentName, agentId, agentType,
-                    sessionId, assistantMsgId, question, history, toolPayload, skillPayload, mcpPayload, spaceIds,
+                    sessionId, assistantMsgId, question, history, toolPayload, workflowSkillPayload, mcpPayload, spaceIds,
                     systemPrompt, model, selectedModelConfig, modelConfigs, embeddingConfig, kbTopK, traceId, out);
             return;
         }

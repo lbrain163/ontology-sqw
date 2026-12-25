@@ -81,6 +81,26 @@ public class WorkflowService {
     private static final ObjectMapper MAPPER = JsonUtil.mapper();
     private static final Set<String> RELATED_TYPES = Set.of("Project", "Site", "Device", "BackupPower");
 
+    /**
+     * 允许出现在工作流图中的节点类型白名单（小写）。
+     * <p>
+     * 与前端画布节点面板以及 ai-service {@code WorkflowRunner._execute_node} 的分支保持一致，
+     * 同时保留历史别名（knowledge/retrieval、sparql、skills、branch、agent_auto 的多别名、
+     * approval/review、database），避免旧工作流保存后校验失败。未知类型会在保存/发布/运行前直接拒绝。
+     * </p>
+     */
+    public static final Set<String> ALLOWED_NODE_TYPES = Set.of(
+            "start", "end",
+            "llm", "agent", "chatflow",
+            "kb", "knowledge", "retrieval",
+            "ontology", "sparql",
+            "skill", "skills",
+            "agent_auto", "tool_agent", "autonomous", "auto_agent",
+            "tool",
+            "condition", "branch",
+            "human", "approval", "review",
+            "http", "code", "db", "database");
+
     /** JDBC 模板，用于访问工作流定义、版本、运行、节点运行、审核与智能体表。 */
     private final JdbcTemplate jdbc;
     private final PublicSandbox sandbox;
@@ -472,13 +492,18 @@ public class WorkflowService {
         Map<String, Map<String, Object>> nodeMap = new LinkedHashMap<>();
         String startId = null;
         boolean hasEnd = false;
-        // 第一轮：校验节点 id、识别开始/结束节点
+        // 第一轮：校验节点 id、节点类型（白名单）、识别开始/结束节点
         for (Map<String, Object> n : nodes) {
             String id = JsonUtil.str(n, "id");
             String type = JsonUtil.str(n, "type").toLowerCase();
             if (id.isEmpty()) {
                 errors.add("存在缺少 id 的节点");
                 continue;
+            }
+            // 节点类型白名单校验：拒绝拼写错误或已下线的节点类型，避免保存后运行时被静默透传（P1-09）
+            if (!ALLOWED_NODE_TYPES.contains(type)) {
+                errors.add("不支持的节点类型：" + (type.isEmpty() ? "（空）" : type)
+                        + "（节点「" + JsonUtil.str(n, "label", id) + "」）");
             }
             if (nodeMap.containsKey(id)) {
                 errors.add("节点 id 重复：" + id);
@@ -750,7 +775,13 @@ public class WorkflowService {
                 "SELECT graph_json FROM wf_version WHERE id = ? AND def_id = ? AND status = '已发布' " +
                 "AND EXISTS (SELECT 1 FROM wf_def d WHERE d.id = wf_version.def_id)", String.class, versionId, defId);
         if (graphs.isEmpty() || graphs.get(0) == null) throw missingVersion();
-        return JsonUtil.parseMap(graphs.get(0));
+        Map<String, Object> definition = JsonUtil.parseMap(graphs.get(0));
+        // Skill 节点在画布上只保存 skillIds，发布快照里的 config.skills 通常为空。
+        // 正式对话路径与预览 / 试运行 / 审核恢复保持一致：读取发布版本后按当前 agent_skill 数据
+        // 实时解析一次 skillIds -> 完整 Skill 对象，避免发布后的智能体对话拿不到绑定的 Skill
+        // 而回退到入口传入的全局 Skills（历史缺陷 P0-04）。
+        enrichSkillBindings(definition);
+        return definition;
     }
 
     /**
@@ -1126,6 +1157,12 @@ public class WorkflowService {
     /** 预览和试运行共用模型解析与输入清理，外部连接只允许用于自托管。 */
     private Map<String, Object> workflowInputs(Map<String, Object> body) {
         Map<String, Object> inputs = sandbox.managedInputs(JsonUtil.asMap(body.get("inputs")));
+        // P1-01/T22：工具节点选择自建 HTTP 工具（tool:<id>）时需要完整的工具配置。
+        // 预览与试运行默认注入当前启用的工具清单；调用方已显式传入 tools 时以前端/测试桩为准，不覆盖。
+        Object suppliedTools = inputs.get("tools");
+        if (!(suppliedTools instanceof List) || ((List<?>) suppliedTools).isEmpty()) {
+            inputs.put("tools", buildToolPayload());
+        }
         if (sandbox.enabled()) {
             sandbox.removeRuntimeConnections(inputs);
             inputs.put("tenantId", ContextUtil.tenantId());
@@ -1143,6 +1180,41 @@ public class WorkflowService {
             inputs.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
         }
         return inputs;
+    }
+
+    /**
+     * 组装启用状态的工具清单，供工作流工具节点执行自建 HTTP 工具。
+     *
+     * <p>字段与 {@code AgentService#listTools} 保持一致；沙箱模式下去掉请求地址、请求头、
+     * 请求体与鉴权值，避免凭据通过运行参数泄露。</p>
+     *
+     * @return 工具配置列表（agent_tool 中 enabled=1 的记录）
+     */
+    private List<Map<String, Object>> buildToolPayload() {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM agent_tool WHERE enabled = 1 ORDER BY id");
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> r : rows) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", r.get("id"));
+            m.put("name", r.get("name"));
+            m.put("cat", r.get("category"));
+            m.put("desc", r.get("description"));
+            m.put("conn", sandbox.enabled() ? "" : r.get("connection"));
+            m.put("perms", r.get("permission"));
+            m.put("limit", r.get("quota"));
+            m.put("toolType", r.get("tool_type") == null ? "BUILTIN" : String.valueOf(r.get("tool_type")));
+            m.put("method", r.get("http_method") == null ? "GET" : r.get("http_method"));
+            Object timeout = r.get("timeout_ms");
+            m.put("timeoutMs", timeout instanceof Number ? ((Number) timeout).intValue() : 10000);
+            m.put("endpoint", sandbox.enabled() || r.get("endpoint_url") == null ? "" : r.get("endpoint_url"));
+            m.put("headers", sandbox.enabled() || r.get("headers_json") == null ? "" : r.get("headers_json"));
+            m.put("bodyTemplate", sandbox.enabled() || r.get("body_template") == null ? "" : r.get("body_template"));
+            m.put("paramsSchema", r.get("params_schema") == null ? "" : r.get("params_schema"));
+            m.put("authType", sandbox.enabled() ? "none" : (r.get("auth_type") == null ? "none" : r.get("auth_type")));
+            m.put("authValue", sandbox.enabled() || r.get("auth_value") == null ? "" : r.get("auth_value"));
+            result.add(m);
+        }
+        return result;
     }
 
     public long runStream(Map<String, Object> body, OutputStream out) {

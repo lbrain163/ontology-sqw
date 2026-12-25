@@ -53,7 +53,11 @@
             :class="{ active: activeSession && activeSession.id === s.id }"
             @click="selectSession(s)"
           >
-            <div class="session-title ellipsis">{{ s.title || '新会话' }}</div>
+            <div class="row-between" style="gap: 6px">
+              <div class="session-title ellipsis">{{ s.title || '新会话' }}</div>
+              <!-- 删除会话：阻止冒泡，避免触发选中切换（P2-06 / T31） -->
+              <span class="fs12 muted" title="删除会话" style="cursor: pointer; flex-shrink: 0" @click.stop="removeSession(s)">删</span>
+            </div>
             <div class="fs12 muted mt8">{{ s.updated_at || s.created_at || '' }}</div>
           </div>
         </div>
@@ -181,7 +185,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { http } from '../utils/http'
 import { sseRequest } from '../utils/sse'
 
@@ -262,6 +266,30 @@ async function loadSessions() {
   if (activeSession.value) {
     const found = sessions.value.find((s) => s.id === activeSession.value.id)
     if (found) activeSession.value = found
+  }
+}
+
+/**
+ * 删除会话（P2-06 / T31）：二次确认后调用 DELETE /api/qa/sessions/{id} 清理该会话及其消息；
+ * 删除的是当前会话时同步清空右侧消息区，并刷新会话列表与统计。
+ */
+async function removeSession(s: any) {
+  try {
+    await ElMessageBox.confirm(`确认删除会话「${s.title || '新会话'}」？删除后消息不可恢复。`, '删除确认', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await http.del(`/api/qa/sessions/${s.id}`)
+    ElMessage.success('会话已删除')
+    if (activeSession.value?.id === s.id) {
+      activeSession.value = null
+      messages.value = []
+    }
+    await loadSessions()
+    await loadStats()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '删除失败')
   }
 }
 

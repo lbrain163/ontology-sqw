@@ -52,6 +52,7 @@ from .llm import embed_texts, embedding_available, stream_chat_events
 from .sse import error_event, sse_event
 from .agent_runtime import match_skills, run_agent_stream
 from .mcp_client import MCPClient
+from .tool_http import call_http_tool
 from . import managed_qa, vector_store
 from .schemas import RecallRequest
 from .related import QuestionGraph
@@ -1063,7 +1064,15 @@ class WorkflowRunner:
                 output["reasoning"] = "".join(reasoning_parts)
         elif node_type in ("skill", "skills"):
             # Skills 匹配节点：根据问题匹配 Skills 并生成拼接提示词与工具键，供后续节点使用
-            skills = config.get("skills") or inputs.get("skills") or []
+            # 匹配范围规则（P0-04 修复）：
+            # 1) 节点显式配置了 skills（包括空数组 []）时严格按节点配置匹配，[] 表示该节点不绑定任何 Skill；
+            # 2) 仅当旧版图完全没有配置 skills 字段（None 或空字符串）时，才兼容回退到入口传入的 inputs.skills。
+            #    不能用 `or` 判断，否则 config.skills=[] 会被当成假值而回退到「全部启用 Skills」。
+            configured_skills = config.get("skills")
+            if configured_skills is None or configured_skills == "":
+                skills = inputs.get("skills") or []
+            else:
+                skills = configured_skills
             # 兼容 skills 以 JSON 字符串形式配置
             if isinstance(skills, str):
                 try:
@@ -1371,7 +1380,8 @@ class WorkflowRunner:
         异常：
             AIError: Embedding 未配置（60002）、MCP 服务/工具未配置或调用失败（60005）。
         """
-        tool_name = str(config.get("tool") or config.get("toolName") or config.get("name") or "").lower()
+        raw_tool = str(config.get("tool") or config.get("toolName") or config.get("name") or "").strip()
+        tool_name = raw_tool.lower()
         params = config.get("params") or config.get("arguments") or {}
         # params 为字符串时先模板渲染再按 JSON 解析，解析失败按空字典处理
         if isinstance(params, str):
@@ -1379,6 +1389,40 @@ class WorkflowRunner:
                 params = json.loads(_render_template(params, ctx))
             except Exception:  # noqa: BLE001
                 params = {}
+        # 自建工具分流（P1-01 / T22）：画布上用 "tool:<id>" 选择平台「工具与模型」中的自建工具，
+        # 或通过 toolId/tool_id 指定；工具配置由后端随 inputs.tools 下发（含类型、地址、模板与鉴权）。
+        configured_ref = ""
+        if tool_name.startswith("tool:"):
+            configured_ref = raw_tool[5:].strip()
+        else:
+            configured_ref = str(config.get("toolId") or config.get("tool_id") or "").strip()
+        if configured_ref:
+            candidates = inputs.get("tools") if isinstance(inputs.get("tools"), list) else []
+            configured_tool = next(
+                (t for t in candidates if isinstance(t, dict) and str(t.get("id")) == configured_ref),
+                None,
+            )
+            if configured_tool is None:
+                raise AIError(ERR_WORKFLOW_FAILED, f"工具不存在或未启用：{configured_ref}")
+            tool_type = str(configured_tool.get("toolType") or configured_tool.get("tool_type") or "").upper()
+            if tool_type != "HTTP":
+                raise AIError(ERR_WORKFLOW_FAILED, f"暂不支持的工具类型：{tool_type or 'BUILTIN'}")
+            # 渲染上下文合并工作流上下文与输入参数，供 URL/请求头/请求体模板取值
+            render_ctx = {**ctx, **inputs}
+            success, http_result, http_error = await call_http_tool(
+                configured_tool, params if isinstance(params, dict) else {}, render_ctx
+            )
+            if not success:
+                # 沙箱拦截保留专用错误码与 403 状态码，其余执行失败按工作流失败返回
+                if settings.sqw_public_sandbox:
+                    raise AIError(ERR_SANDBOX_RESTRICTED, http_error, http_status=403)
+                raise AIError(ERR_WORKFLOW_FAILED, http_error)
+            return {
+                "tool": str(configured_tool.get("name") or raw_tool),
+                "toolId": configured_tool.get("id"),
+                "params": params,
+                "result": http_result,
+            }
         tenant = self._tenant(inputs)
         if tool_name in ("kb_search", "knowledge_search", "知识检索"):
             # 知识检索工具：问题优先取 config.query，其次上下文中的 question/input

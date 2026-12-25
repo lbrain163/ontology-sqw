@@ -432,7 +432,17 @@
                       <option value="ontology_query">ontology_query（本体查询）</option>
                       <option value="mcp">mcp（调用 MCP 服务）</option>
                       <option value="custom_tool">custom_tool（自定义工具）</option>
+                      <!-- 自建 HTTP 工具（P1-01/T22）：来自「工具与模型 → 工具」中启用且类型为 HTTP 的配置 -->
+                      <optgroup v-if="customTools.length" label="自建工具（HTTP 接口）">
+                        <option v-for="t in customTools" :key="t.id" :value="'tool:' + t.id">{{ t.name }}（{{ t.method }} {{ t.endpoint }}）</option>
+                      </optgroup>
                     </select>
+                    <div v-if="!customTools.length" class="fs12 muted" style="margin-top: 4px">暂无自建 HTTP 工具，请先到「工具与模型 → 工具」新增并启用</div>
+                  </div>
+                  <!-- 自建工具参数：以 JSON 传入，支持模板变量 -->
+                  <div v-if="String(selectedNode.data.config.tool || '').startsWith('tool:')" class="field mb12">
+                    <label>调用参数（JSON，可选；支持 <span v-pre>{{变量}}</span> 模板）</label>
+                    <textarea v-model="selectedNode.data.config.params" class="txt mono input-sm" rows="2" placeholder='{"deviceId":"D-001"}'></textarea>
                   </div>
                   <template v-if="selectedNode.data.config.tool === 'mcp'">
                     <div class="field mb12">
@@ -791,9 +801,12 @@
                   </thead>
                   <tbody>
                     <tr v-for="t in tools" :key="t.id">
-                      <td class="bold" style="color: var(--text)">{{ t.name }}</td>
+                      <td class="bold" style="color: var(--text)">
+                        {{ t.name }}
+                        <span v-if="t.toolType === 'HTTP'" class="tag cyan" style="margin-left: 4px">HTTP</span>
+                      </td>
                       <td><span class="tag">{{ t.cat }}</span></td>
-                      <td class="fs12">{{ t.conn || '—' }}</td>
+                      <td class="fs12">{{ t.toolType === 'HTTP' ? `${t.method} ${t.endpoint}` : (t.conn || '—') }}</td>
                       <td class="fs12">{{ t.perms }} · {{ t.limit || '—' }}</td>
                       <td><button class="btn btn-xs" :class="t.on ? 'btn-green' : ''" @click="toggleTool(t)">{{ t.on ? '已启用' : '已停用' }}</button></td>
                       <td>
@@ -1064,21 +1077,71 @@
       </template>
     </Modal>
 
-    <!-- 工具弹窗：新增/编辑工具（名称、分类、连接、权限、配额、启用状态） -->
+    <!-- 工具弹窗：新增/编辑工具；支持「内置登记」与「HTTP 接口」两种类型，
+         HTTP 类型可被工作流 tool 节点与智能体 Function Calling 真实调用（P1-01 / T10） -->
     <Modal v-model="toolModal" :title="toolForm.id ? '编辑工具' : '新增工具'" width="wide">
       <div class="form-grid">
         <div class="field"><label>工具名称 *</label><input v-model="toolForm.name" class="txt" /></div>
         <div class="field">
+          <label>工具类型</label>
+          <select v-model="toolForm.toolType">
+            <option value="BUILTIN">内置登记（仅元数据）</option>
+            <option value="HTTP">HTTP 接口（可被工作流/对话真实调用）</option>
+          </select>
+        </div>
+        <div class="field">
           <label>分类</label>
           <select v-model="toolForm.cat"><option>数据库</option><option>Ontology</option><option>业务系统</option><option>分析</option><option>消息</option></select>
         </div>
-        <div class="field full"><label>说明</label><input v-model="toolForm.desc" class="txt" /></div>
-        <div class="field"><label>连接</label><input v-model="toolForm.conn" class="txt" /></div>
-        <div class="field">
-          <label>权限</label>
-          <select v-model="toolForm.perms"><option>只读</option><option>读写</option><option>执行</option><option>发送</option></select>
-        </div>
-        <div class="field"><label>配额</label><input v-model="toolForm.limit" class="txt" placeholder="如 1000 行" /></div>
+        <div class="field"><label>说明</label><input v-model="toolForm.desc" class="txt" /></div>
+        <!-- HTTP 工具配置区：地址、方法、鉴权、模板与超时 -->
+        <template v-if="toolForm.toolType === 'HTTP'">
+          <div class="field full">
+            <label>请求地址 *（支持 <span v-pre>{{变量}}</span> 模板，如 <span v-pre>{{question}}</span>）</label>
+            <input v-model="toolForm.endpoint" class="txt mono" placeholder="https://api.example.com/tickets/deviceId" />
+          </div>
+          <div class="field">
+            <label>请求方法</label>
+            <select v-model="toolForm.method"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option></select>
+          </div>
+          <div class="field">
+            <label>鉴权方式</label>
+            <select v-model="toolForm.authType">
+              <option value="none">无需鉴权</option>
+              <option value="bearer">Bearer Token（Authorization 头）</option>
+              <option value="api_key">API Key（X-API-Key 头）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>鉴权值{{ toolForm.id ? '（留空保留原值）' : '' }}</label>
+            <input v-model="toolForm.authValue" class="txt mono" type="password" autocomplete="new-password" placeholder="Token / API Key" />
+          </div>
+          <div class="field">
+            <label>超时（毫秒，1000~60000）</label>
+            <input v-model.number="toolForm.timeoutMs" type="number" min="1000" max="60000" class="txt" />
+          </div>
+          <div class="field full">
+            <label>请求头（JSON 对象，可选，值支持 <span v-pre>{{变量}}</span>）</label>
+            <textarea v-model="toolForm.headers" class="txt mono" rows="2" placeholder='{"X-Trace": "traceId"}'></textarea>
+          </div>
+          <div class="field full">
+            <label>请求体模板（POST/PUT/PATCH 生效，支持 <span v-pre>{{变量}}</span>）</label>
+            <textarea v-model="toolForm.bodyTemplate" class="txt mono" rows="2" placeholder='{"title": "问题"}'></textarea>
+          </div>
+          <div class="field full">
+            <label>参数 Schema（Function Calling 用 JSON Schema，可选）</label>
+            <textarea v-model="toolForm.paramsSchema" class="txt mono" rows="2" placeholder='{"type":"object","properties":{"deviceId":{"type":"string","description":"设备编号"}}}'></textarea>
+          </div>
+        </template>
+        <!-- 内置登记类型沿用原字段 -->
+        <template v-else>
+          <div class="field"><label>连接</label><input v-model="toolForm.conn" class="txt" /></div>
+          <div class="field">
+            <label>权限</label>
+            <select v-model="toolForm.perms"><option>只读</option><option>读写</option><option>执行</option><option>发送</option></select>
+          </div>
+          <div class="field"><label>配额</label><input v-model="toolForm.limit" class="txt" placeholder="如 1000 行" /></div>
+        </template>
         <div class="field"><label>启用</label><label class="row" style="height: 32px"><input v-model="toolForm.on" type="checkbox" class="checkbox" /> 启用该工具</label></div>
       </div>
       <template #footer>
@@ -1324,13 +1387,20 @@
         </div>
       </div>
       <div class="note" style="margin-top: 0">
-        外部系统可调用 <span class="mono">POST /api/workflow/events/事件标识</span> 触发已启用事件的工作流；定时与事件触发均按最新发布版本执行，失败后按重试配置自动重试。
+        外部系统可携带 API Key 调用 <span class="mono">POST /open/v1/workflows/事件标识/trigger</span>（请求头 <span class="mono">Authorization: Bearer &lt;API Key&gt;</span>）触发已启用事件的工作流；
+        定时与事件触发均按最新发布版本执行，失败后按重试配置自动重试。API Key 需在保存并启用本事件后签发。
+      </div>
+      <div class="row" style="margin-top: 8px">
+        <button class="btn btn-sm" :disabled="!opsForm.eventKey" @click="openEventKeyModal">签发 / 查看事件触发 API Key</button>
+        <span v-if="!opsForm.eventKey" class="fs12 muted">请先填写事件触发标识</span>
       </div>
       <template #footer>
         <button class="btn" @click="opsModal = false">取消</button>
         <button class="btn btn-primary" :disabled="busy" @click="saveOps">保存配置</button>
       </template>
     </Modal>
+    <!-- 事件触发 API Key 弹窗：绑定当前工作流事件标识 -->
+    <OpenAccessModal v-model="eventKeyModal" target-type="workflow" :target-key="opsForm.eventKey" :target-name="currentDefName || '工作流事件'" />
     <Modal :model-value="leaveOpen" title="有未保存的更改" @update:model-value="resolveLeave('cancel')">
       离开前是否保存「{{ currentDefName }}」的草稿？
       <template #footer>
@@ -1354,6 +1424,7 @@ import { VueFlow } from '@vue-flow/core'
 import FlowNode from '../components/FlowNode.vue'
 import ChartBox from '../components/ChartBox.vue'
 import Modal from '../components/Modal.vue'
+import OpenAccessModal from '../components/OpenAccessModal.vue'
 import { http } from '../utils/http'
 import { sseRequest } from '../utils/sse'
 import ManagedNotice from '../components/ManagedNotice.vue'
@@ -2762,6 +2833,12 @@ const ontologyObjects = ref<any[]>([])
 // 知识库空间列表：供“知识检索”节点勾选要检索的知识库（id/name）
 const kbSpaces = ref<any[]>([])
 const testingId = ref('')
+// 事件触发 API Key 弹窗状态：在调度弹窗内打开，绑定当前事件标识
+const eventKeyModal = ref(false)
+function openEventKeyModal() {
+  if (!opsForm.eventKey) return ElMessage.warning('请先填写事件触发标识')
+  eventKeyModal.value = true
+}
 
 // 并行加载智能体相关元数据（工具、MCP、Skills、模型）、本体对象类型与知识库列表，单项失败不影响其他项
 async function loadAgentMeta() {
@@ -2781,20 +2858,38 @@ async function loadAgentMeta() {
   if (ks.status === 'fulfilled') kbSpaces.value = ks.value || []
 }
 
+// 自建工具下拉选项：启用且类型为 HTTP 的工具，工具节点以 tool:<id> 引用（P1-01/T22）
+const customTools = computed(() => tools.value.filter((t) => t.on && t.toolType === 'HTTP'))
+
 // 工具
-// 工具弹窗状态与表单（id=0 表示新增）
+// 工具弹窗状态与表单（id=0 表示新增）；toolType=HTTP 时使用 endpoint/method/headers 等字段
 const toolModal = ref(false)
-const toolForm = reactive<any>({ id: 0, name: '', cat: '数据库', desc: '', conn: '', perms: '只读', limit: '', on: true })
-// 打开工具弹窗：传入 t 为编辑，否则新增
+const toolForm = reactive<any>({
+  id: 0, name: '', cat: '数据库', desc: '', conn: '', perms: '只读', limit: '', on: true,
+  toolType: 'BUILTIN', endpoint: '', method: 'GET', headers: '', bodyTemplate: '',
+  paramsSchema: '', authType: 'none', authValue: '', timeoutMs: 10000,
+})
+// 打开工具弹窗：传入 t 为编辑（回填字段，鉴权值不回显），否则新增
 function openToolModal(t?: any) {
-  Object.assign(toolForm, { id: t?.id || 0, name: t?.name || '', cat: t?.cat || '数据库', desc: t?.desc || '', conn: t?.conn || '', perms: t?.perms || '只读', limit: t?.limit || '', on: t ? !!t.on : true })
+  Object.assign(toolForm, {
+    id: t?.id || 0, name: t?.name || '', cat: t?.cat || '数据库', desc: t?.desc || '',
+    conn: t?.conn || '', perms: t?.perms || '只读', limit: t?.limit || '', on: t ? !!t.on : true,
+    toolType: t?.toolType || 'BUILTIN', endpoint: t?.endpoint || '', method: t?.method || 'GET',
+    headers: t?.headers || '', bodyTemplate: t?.bodyTemplate || '', paramsSchema: t?.paramsSchema || '',
+    authType: t?.authType || 'none', authValue: '', timeoutMs: t?.timeoutMs || 10000,
+  })
   toolModal.value = true
 }
 // 保存工具：有 id 走 PUT 更新，否则 POST 新增，成功后重新加载元数据
 async function submitTool() {
   if (!toolForm.name.trim()) return ElMessage.warning('请填写工具名称')
+  if (toolForm.toolType === 'HTTP') {
+    if (!toolForm.endpoint.trim()) return ElMessage.warning('请填写请求地址')
+    if (!/^https?:\/\//i.test(toolForm.endpoint.trim())) return ElMessage.warning('请求地址必须以 http:// 或 https:// 开头')
+  }
   busy.value = true
   try {
+    // 更新时鉴权值留空表示保留原值（后端 COALESCE 处理）
     if (toolForm.id) await http.put(`/api/agent/tools/${toolForm.id}`, { ...toolForm })
     else await http.post('/api/agent/tools', { ...toolForm })
     ElMessage.success('工具已保存')

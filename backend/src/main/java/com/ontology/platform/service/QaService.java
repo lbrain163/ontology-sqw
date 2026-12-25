@@ -376,6 +376,31 @@ public class QaService {
     }
 
     /**
+     * 删除问答会话（P2-06 / T31）：级联清理反馈、消息与会话本身。
+     *
+     * <p>仅允许删除当前租户、当前用户自己的会话；不属于当前用户或不存在时返回 44103（404），
+     * 避免越权探测他人会话 ID。</p>
+     *
+     * @param id 会话 ID
+     * @throws BusinessException 44103（会话不存在或不属于当前用户）
+     */
+    public void deleteSession(long id) {
+        // 1. 归属校验：tenant_id + user_id 双重限制，保证多租户与个人会话隔离
+        Integer owns = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM qa_session WHERE id = ? AND tenant_id = ? AND user_id = ?",
+                Integer.class, id, ContextUtil.tenantId(), ContextUtil.userId());
+        if (owns == null || owns == 0) {
+            throw new BusinessException(44103, "会话不存在", 404);
+        }
+        // 2. 级联清理：反馈与消息没有外键约束，这里按 session_id 显式删除，最后删除会话主记录
+        jdbc.update("DELETE FROM qa_feedback WHERE session_id = ?", id);
+        jdbc.update("DELETE FROM qa_message WHERE session_id = ?", id);
+        jdbc.update("DELETE FROM qa_session WHERE id = ? AND tenant_id = ? AND user_id = ?",
+                id, ContextUtil.tenantId(), ContextUtil.userId());
+        auditService.log("删除问答会话", String.valueOf(id), "成功", "");
+    }
+
+    /**
      * 提交问答反馈（点赞/点踩）。
      * <p>
      * 校验 messageId 必填；若未传 sessionId 则根据消息反查所属会话；向 {@code qa_feedback} 插入一条反馈记录

@@ -44,6 +44,7 @@ from .errors import (
 )
 from .llm import llm_available, stream_chat_events, stream_chat_step
 from .mcp_client import MCPClient, make_tool_function_name
+from .tool_http import call_http_tool
 from .schemas import RecallRequest
 from .skill_matcher import match_skills_scored
 from .sse import error_event, sse_event
@@ -791,6 +792,45 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
         if key in BUILTIN_TOOLS
     }
 
+    # 2.1 注册自建 HTTP 工具（P1-01 / T10）：平台「工具与模型」中 tool_type=HTTP 的工具
+    # 映射为 http_tool_<id> 函数，参数 Schema 取工具配置的 paramsSchema（缺失时给一个 input 参数兜底）。
+    # 公开演示环境不允许外呼，直接跳过注册，避免模型误以为可以调用外部服务。
+    http_tool_map: Dict[str, Dict[str, Any]] = {}
+    if not settings.sqw_public_sandbox:
+        for item in payload.get("tools") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("toolType") or item.get("tool_type") or "").upper() != "HTTP":
+                continue
+            tool_id = str(item.get("id") or "").strip()
+            if not tool_id:
+                continue
+            fn_name = f"http_tool_{tool_id}"
+            if fn_name in tool_meta:
+                continue
+            raw_schema = item.get("paramsSchema") or item.get("params_schema")
+            if isinstance(raw_schema, str):
+                try:
+                    raw_schema = json.loads(raw_schema) if raw_schema.strip() else None
+                except Exception:  # noqa: BLE001
+                    raw_schema = None
+            # 只接受标准的对象 Schema，其余情况回退为单参数 input，保证 Function Calling 可用
+            if isinstance(raw_schema, dict) and raw_schema.get("type") == "object":
+                schema = raw_schema
+            else:
+                schema = {
+                    "type": "object",
+                    "properties": {"input": {"type": "string", "description": "传给工具的输入内容"}},
+                }
+            desc = str(item.get("desc") or item.get("description") or item.get("name") or "自建 HTTP 工具")
+            tools_schema.append(_openai_tool(fn_name, desc, schema))
+            tool_meta[fn_name] = {
+                "displayName": str(item.get("name") or fn_name),
+                "toolType": "http",
+                "server": "HTTP 工具",
+            }
+            http_tool_map[fn_name] = item
+
     # 3. 接入 MCP 服务并发现工具
     # mcp_clients 保存成功连接的客户端用于最终关闭；
     # mcp_tool_map 将清洗后的函数名映射到 (客户端, 原始工具名, 服务名)
@@ -1035,6 +1075,9 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                 # 按工具来源分发：内置工具直接执行；MCP 工具通过对应客户端调用；未知工具报错
                 if fn_name in BUILTIN_TOOLS:
                     success, result, error_msg = await _execute_builtin(fn_name, args, tool_ctx)
+                elif fn_name in http_tool_map:
+                    # 自建 HTTP 工具：按工具配置发起真实请求，失败信息回传给模型与事件流
+                    success, result, error_msg = await call_http_tool(http_tool_map[fn_name], args, tool_ctx)
                 elif fn_name in mcp_tool_map:
                     client, original_name, server_name = mcp_tool_map[fn_name]
                     try:

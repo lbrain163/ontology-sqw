@@ -1,6 +1,7 @@
 package com.ontology.platform.service;
 
 import com.ontology.platform.client.AiServiceClient;
+import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.JsonUtil;
 import com.ontology.platform.config.PublicSandbox;
 import org.junit.jupiter.api.BeforeEach;
@@ -16,6 +17,7 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
 class QaServiceTest {
@@ -111,5 +113,24 @@ class QaServiceTest {
             assertEquals(23, end.get("messageId"));
         });
         verify(audit).log("执行智能问答", QUESTION, "成功", "会话 17");
+    }
+
+    @Test
+    void deleteSessionCascadesOwnedSessionAndRejectsForeignSession() {
+        // P2-06/T31：本人会话正常级联删除（反馈 -> 消息 -> 会话）
+        when(db.queryForObject(contains("COUNT(*) FROM qa_session"), eq(Integer.class), eq(17L), eq("default"), eq("system")))
+                .thenReturn(1);
+        service.deleteSession(17);
+        verify(db).update("DELETE FROM qa_feedback WHERE session_id = ?", 17L);
+        verify(db).update("DELETE FROM qa_message WHERE session_id = ?", 17L);
+        verify(db).update("DELETE FROM qa_session WHERE id = ? AND tenant_id = ? AND user_id = ?", 17L, "default", "system");
+        verify(audit).log("删除问答会话", "17", "成功", "");
+        // 他人的会话或不存在：返回 44103 / 404，不执行任何删除
+        when(db.queryForObject(contains("COUNT(*) FROM qa_session"), eq(Integer.class), eq(99L), eq("default"), eq("system")))
+                .thenReturn(0);
+        BusinessException ex = assertThrows(BusinessException.class, () -> service.deleteSession(99));
+        assertEquals(44103, ex.getCode());
+        assertEquals(404, ex.getHttpStatus());
+        verify(db, never()).update(eq("DELETE FROM qa_message WHERE session_id = ?"), eq(99L));
     }
 }

@@ -87,3 +87,52 @@ class WorkflowSkillBindingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skill_sources[0]["count"], 0)
         self.assertTrue(skill_sources[0]["enabled"])
         self.assertNotIn("【已命中 Skills】", result["system"])
+
+    async def test_empty_config_skills_never_falls_back_to_global(self):
+        """P0-04：节点 config.skills 为空数组表示「不绑定任何 Skill」，不得回退到 inputs.skills 的全局 Skills。"""
+        runner = WorkflowRunner({}, AsyncMock())
+        global_skill = _skill(3, "全局告警 Skill", "告警", "全局告警提示词")
+        output, _ = await runner._execute_node(
+            {"id": "s1", "type": "skill", "config": {"skills": []}},
+            {"inputs": {"question": "储能告警如何处理", "skills": [global_skill]}},
+        )
+        self.assertEqual(output["count"], 0)
+        self.assertEqual(output["matched"], [])
+        self.assertEqual(output["skill_prompt"], "")
+
+    async def test_missing_config_skills_keeps_legacy_inputs_fallback(self):
+        """兼容旧图：Skill 节点完全没有配置 skills 字段时，仍沿用入口传入的 inputs.skills。"""
+        runner = WorkflowRunner({}, AsyncMock())
+        global_skill = _skill(3, "全局告警 Skill", "告警", "全局告警提示词")
+        output, _ = await runner._execute_node(
+            {"id": "s1", "type": "skill", "config": {}},
+            {"inputs": {"question": "储能告警如何处理", "skills": [global_skill]}},
+        )
+        self.assertEqual(output["count"], 1)
+        self.assertEqual([m["id"] for m in output["matched"]], [3])
+        self.assertIn("全局告警提示词", output["skill_prompt"])
+
+    async def test_preview_empty_bound_skill_does_not_inject_global(self):
+        """P0-04：预览路径下，Skill 节点未绑定（skills=[]）时不注入全局 Skills。"""
+        global_skill = _skill(3, "全局告警 Skill", "告警", "全局告警提示词")
+        definition = {
+            "nodes": [
+                {"id": "start1", "type": "start", "label": "开始", "config": {}},
+                {"id": "s1", "type": "skill", "label": "Skill 注入", "config": {"skills": []}},
+                {"id": "llm1", "type": "llm", "label": "LLM", "config": {"systemPrompt": "你是助手", "userPrompt": "问题：{{question}}"}},
+                {"id": "end1", "type": "end", "label": "结束", "config": {}},
+            ],
+            "edges": [
+                {"source": "start1", "target": "s1"},
+                {"source": "s1", "target": "llm1"},
+                {"source": "llm1", "target": "end1"},
+            ],
+        }
+        result = await preview_llm_node(
+            definition,
+            "llm1",
+            {"question": "储能告警如何处理", "skills": [global_skill]},
+        )
+        self.assertEqual(result["contextCounts"]["skill"], 0)
+        self.assertNotIn("【已命中 Skills】", result["system"])
+        self.assertNotIn("全局告警提示词", result["system"])

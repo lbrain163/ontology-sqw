@@ -7,6 +7,7 @@ import com.ontology.platform.service.QaService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -83,6 +84,21 @@ public class QaController {
     @GetMapping("/sessions/{id}/messages")
     public ApiResponse<Object> messages(@PathVariable long id) {
         return ApiResponse.ok(qaService.getMessages(id));
+    }
+
+    /**
+     * 删除问答会话（P2-06 / T31）。
+     *
+     * <p>接口：{@code DELETE /api/qa/sessions/{id}}；仅可删除当前租户、当前用户自己的会话，
+     * 同时清理该会话下的消息与反馈记录。</p>
+     *
+     * @param id 会话 ID
+     * @return 空数据的统一成功响应
+     */
+    @DeleteMapping("/sessions/{id}")
+    public ApiResponse<Object> deleteSession(@PathVariable long id) {
+        qaService.deleteSession(id);
+        return ApiResponse.ok(null);
     }
 
     /**

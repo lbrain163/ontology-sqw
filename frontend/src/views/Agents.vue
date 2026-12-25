@@ -85,6 +85,7 @@
         <div class="row-between">
           <button class="btn btn-sm btn-primary" :disabled="a.status !== '运行中'" @click="openChat(a)">开始对话</button>
           <div class="row">
+            <button class="btn btn-sm" @click="openAccess(a)">对外接入</button>
             <button class="btn btn-sm" @click="openAgentModal(a)">编辑</button>
             <button class="btn btn-sm btn-danger" @click="removeAgent(a)">删除</button>
           </div>
@@ -186,6 +187,9 @@
       </template>
     </Modal>
 
+    <!-- 对外接入弹窗：为当前智能体签发 / 管理 API Key，并展示外部系统 SSE 调用示例 -->
+    <OpenAccessModal v-model="accessModal" target-type="agent" :target-id="accessAgent?.id || 0" :target-name="accessAgent?.name || ''" />
+
     <!-- 对话抽屉：Teleport 挂载到 body，左侧会话历史侧栏，右侧消息流（含 Skill 命中与工具调用卡片）与输入区 -->
     <Teleport to="body">
       <div v-if="chatOpen" class="drawer-mask" @click.self="closeChat">
@@ -278,6 +282,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
+import OpenAccessModal from '../components/OpenAccessModal.vue'
 import { http } from '../utils/http'
 import AgentBubble from '../components/AgentBubble.vue'
 import ManagedNotice from '../components/ManagedNotice.vue'
@@ -285,6 +290,15 @@ import { useManagedModel } from '../utils/managedModel'
 import { useAgentChat } from '../utils/agentChat'
 
 const { managedModel, loadModel } = useManagedModel()
+
+// 对外接入弹窗状态：accessAgent 为当前签发 API Key 的智能体
+const accessModal = ref(false)
+const accessAgent = ref<any>(null)
+// 打开对外接入弹窗：记录目标智能体后显示弹窗，弹窗内自行加载密钥列表
+function openAccess(a: any) {
+  accessAgent.value = a
+  accessModal.value = true
+}
 
 // 全量加载中标记与表单提交中标记
 const loading = ref(false)
