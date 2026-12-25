@@ -11,6 +11,7 @@ import com.ontology.platform.service.WorkflowService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -19,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -80,9 +82,9 @@ public class OpenApiController {
      * @return 鉴权失败时为 JSON 错误响应；成功时为 SSE 流
      */
     @PostMapping("/agents/{id}/chat")
-    public ResponseEntity<?> agentChat(@PathVariable long id,
-                                       @RequestBody(required = false) Map<String, Object> body,
-                                       HttpServletRequest request) {
+    public ResponseEntity<StreamingResponseBody> agentChat(@PathVariable long id,
+                                                           @RequestBody(required = false) Map<String, Object> body,
+                                                           HttpServletRequest request) {
         try {
             // 1. 鉴权 + 校验密钥是否绑定到该智能体 + 切换租户上下文 + 记录审计
             Map<String, Object> key = openApiKeyService.authenticate(request);
@@ -123,9 +125,9 @@ public class OpenApiController {
      * @return 鉴权失败时为 JSON 错误响应；成功时为 SSE 流
      */
     @PostMapping("/apps/{id}/chat")
-    public ResponseEntity<?> appChat(@PathVariable long id,
-                                     @RequestBody(required = false) Map<String, Object> body,
-                                     HttpServletRequest request) {
+    public ResponseEntity<StreamingResponseBody> appChat(@PathVariable long id,
+                                                         @RequestBody(required = false) Map<String, Object> body,
+                                                         HttpServletRequest request) {
         Map<String, Object> payload = new LinkedHashMap<>();
         try {
             Map<String, Object> key = openApiKeyService.authenticate(request);
@@ -196,10 +198,21 @@ public class OpenApiController {
     /**
      * 将业务异常转换为对应 HTTP 状态码的统一 JSON 响应。
      *
+     * <p>说明：对话接口统一声明返回 {@code ResponseEntity<StreamingResponseBody>}（Spring 只有在
+     * 方法返回类型明确为 {@code StreamingResponseBody} 时才会走流式处理器；使用通配符
+     * {@code ResponseEntity<?>} 会被当成普通响应体交给消息转换器，导致 SSE 返回 500）。
+     * 因此错误响应也以流式回调写出 JSON 字节，并显式携带 HTTP 状态码与 {@code application/json}。</p>
+     *
      * @param e 业务异常
-     * @return 带 HTTP 状态码的错误响应
+     * @return 带 HTTP 状态码的 JSON 错误响应
      */
-    private ResponseEntity<ApiResponse<Object>> errorResponse(BusinessException e) {
-        return ResponseEntity.status(e.getHttpStatus()).body(ApiResponse.error(e.getCode(), e.getMessage()));
+    private ResponseEntity<StreamingResponseBody> errorResponse(BusinessException e) {
+        byte[] bytes = JsonUtil.toJson(ApiResponse.error(e.getCode(), e.getMessage())).getBytes(StandardCharsets.UTF_8);
+        return ResponseEntity.status(e.getHttpStatus())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(out -> {
+                    out.write(bytes);
+                    out.flush();
+                });
     }
 }
