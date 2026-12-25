@@ -1,75 +1,106 @@
 <template>
-  <div class="page">
-    <!-- 页面头部：标题 + 全局操作按钮（刷新 / 新建 / 保存草稿 / 校验 / 调度与容错 / 发布 / 打开智能体应用 / 试运行） -->
-    <div class="page-head">
+  <div class="page workbench">
+    <header class="wb-head">
       <div>
-        <div class="page-title">AI 工作台</div>
-        <div class="page-desc">可视化编排 Agent 工作流：拖拽节点、配置大模型 / 知识检索 / 本体查询 / 条件分支 / 工具调用 / 人工审核，支持校验、发布、SSE 流式试运行、节点耗时分析与人工审核恢复。</div>
+        <h1 class="page-title">AI 工作台</h1>
+        <p>在工作流中配置查询和回答步骤，发布后由业务智能体提供对话。</p>
       </div>
       <div class="page-actions">
-        <button class="btn btn-sm" @click="loadModel(); refreshAll()">刷新</button>
-        <button class="btn btn-sm" @click="openNewDefModal">＋ 新建工作流</button>
-        <button class="btn btn-sm" :disabled="!currentDefId || busy" @click="saveDraft()">保存草稿</button>
-        <button class="btn btn-sm" :disabled="!currentDefId || busy" @click="validateCurrent">校验图定义</button>
-        <button class="btn btn-sm" :disabled="!currentDefId || busy" @click="openOpsModal">调度与容错</button>
-        <button class="btn btn-sm btn-ghost" :disabled="!currentDefId || busy" @click="publishCurrent">发布并生成智能体</button>
-        <button v-if="currentAgentId" class="btn btn-sm" @click="openAgentApp">打开智能体应用</button>
-        <button class="btn btn-sm btn-primary" :disabled="!currentDefId || runStreaming" @click="openRunModal">▶ 试运行</button>
+        <button class="btn" :disabled="locked" @click="refreshAll()">刷新</button>
+        <button class="btn btn-primary" :disabled="locked" @click="openNewDefModal()">＋ 新建工作流</button>
       </div>
-    </div>
-
-    <ManagedNotice :model="managedModel" scene="workflow" />
-    <!-- 顶部 KPI 概览：工作流定义数、运行次数、待审核数、当前版本 -->
-    <div class="grid g4 mb14">
-      <div class="kpi">
-        <div class="kpi-label">工作流定义</div>
-        <div class="kpi-value num">{{ stats.defs ?? '—' }}<small>个</small></div>
-        <div class="kpi-foot">当前：{{ currentDefName || '—' }} {{ currentStatus ? '· ' + currentStatus : '' }}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">运行次数</div>
-        <div class="kpi-value num">{{ stats.runs ?? '—' }}<small>次</small></div>
-        <div class="kpi-foot">成功 {{ stats.success ?? 0 }} 次</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">待审核</div>
-        <div class="kpi-value num" style="color: #b87516">{{ stats.pendingApprovals ?? '—' }}<small>条</small></div>
-        <div class="kpi-foot">人工审核节点挂起等待处理</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">当前版本</div>
-        <div class="kpi-value" style="font-size: 22px">{{ versions[0]?.version || '—' }}</div>
-        <div class="kpi-foot">共 {{ versions.length }} 个历史版本</div>
-      </div>
-    </div>
-
-    <!-- 主内容卡片：四个页签（编排画布 / 运行记录 / 人工审核 / 工具与模型） -->
+    </header>
     <div class="card flush">
-      <div class="tabs" style="margin: 0; padding: 0 14px">
-        <div class="tab" :class="{ active: activeTab === 'canvas' }" @click="activeTab = 'canvas'">编排画布</div>
-        <div class="tab" :class="{ active: activeTab === 'runs' }" @click="switchTab('runs')">运行记录 <span class="muted">{{ runs.length }}</span></div>
-        <div class="tab" :class="{ active: activeTab === 'approvals' }" @click="switchTab('approvals')">人工审核 <span class="muted">{{ approvals.length }}</span></div>
-        <div class="tab" :class="{ active: activeTab === 'meta' }" @click="switchTab('meta')">工具与模型</div>
+      <div class="tabs wb-tabs">
+        <button class="tab" :class="{ active: activeTab === 'canvas' }" @click="switchTab('canvas')">工作流 <span>{{ defs.length }}</span></button>
+        <button class="tab" :class="{ active: activeTab === 'runs' }" @click="switchTab('runs')">运行记录 <span>{{ stats.runs ?? runs.length }}</span></button>
+        <button class="tab" :class="{ active: activeTab === 'approvals' }" @click="switchTab('approvals')">人工审核 <span>{{ stats.pendingApprovals ?? 0 }}</span></button>
+        <button class="tab" :class="{ active: activeTab === 'meta' }" @click="switchTab('meta')">工具与模型</button>
+        <span v-if="stats.runs" class="wb-stats">累计运行 {{ stats.runs }} 次 · 成功 {{ stats.success ?? 0 }} 次</span>
       </div>
 
-      <div style="padding: 14px 16px">
-        <!-- 编排画布：工作流选择与基础信息 + 左侧节点面板 + 中间画布 + 右侧配置面板 -->
-        <template v-if="activeTab === 'canvas'">
-          <!-- 画布顶部工具条：切换工作流、编辑名称/说明、查看状态/关联智能体、版本历史、删除工作流 -->
-          <div class="filter-bar" style="margin-bottom: 12px">
-            <label>工作流</label>
-            <select v-model.number="currentDefId" style="width: 240px" @change="onDefChange">
-              <option v-for="d in defs" :key="d.id" :value="d.id">{{ d.name }}（{{ d.code }}）</option>
-            </select>
-            <input v-model="currentDefName" class="txt w220" placeholder="工作流名称" />
-            <input v-model="currentDefDesc" class="txt grow" style="min-width: 220px" placeholder="工作流说明" />
-            <span class="tag" :class="currentStatus === '已发布' ? 'green' : 'yellow'">{{ currentStatus || '草稿' }}</span>
-            <span v-if="currentAgentId" class="tag blue">对话智能体：{{ currentAgentName }}</span>
-            <button class="btn btn-sm" @click="openVersionsModal">版本历史（{{ versions.length }}）</button>
-            <button class="btn btn-sm btn-danger" @click="removeCurrentDef">删除工作流</button>
-          </div>
-
-          <div class="wb-layout">
+      <div :class="{ 'other-tabs': activeTab !== 'canvas' }">
+        <div v-if="activeTab === 'canvas'" class="wb-editor" :class="{ compact: !listOpen }">
+          <aside v-if="listOpen" class="wb-list" aria-label="工作流列表">
+            <div class="row-between">
+              <b>工作流列表</b>
+              <button class="btn btn-xs" aria-label="收起工作流列表" @click="toggleList">收起 ‹</button>
+            </div>
+            <input v-model="search" type="search" class="txt w100" aria-label="搜索工作流" placeholder="搜索名称或编号" />
+            <nav>
+              <button v-for="d in visibleDefs" :key="d.id" class="wb-entry" :class="{ chosen: currentDefId === d.id }"
+                :aria-current="currentDefId === d.id ? 'true' : undefined" :disabled="locked" :title="d.name + ' · ' + d.code"
+                @click="selectDef(d.id)">
+                <strong class="ellipsis">{{ d.name }}</strong>
+                <span><i :class="{ live: d.latestVersion || d.status === '已发布' }"></i>
+                  {{ d.latestVersion || d.status || '草稿' }}
+                  <template v-if="d.draftChanged && d.latestVersion"> · 有草稿</template>
+                  <template v-if="d.agents?.length"> · {{ d.agents.length }} 个智能体</template>
+                </span>
+              </button>
+              <p v-if="!visibleDefs.length" class="empty">{{ busy ? '正在加载…' : search ? '没有匹配的工作流' : '暂无工作流' }}</p>
+            </nav>
+          </aside>
+          <section v-if="currentDefId" class="wb-current">
+            <div class="wb-tools">
+              <div class="wb-identity">
+                <button v-if="!listOpen" class="btn btn-sm" @click="toggleList">☰ 工作流列表</button>
+                <button class="wb-title" :title="currentDefName + ' · 编辑名称和说明'" aria-label="编辑工作流名称和说明"
+                  :disabled="locked" @click="editDetails">
+                  <span class="ellipsis">{{ currentDefName }}</span>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M14 5l5 5M4 20l5-1L21 7a2 2 0 000-3l-1-1a2 2 0 00-3 0L5 15z"/>
+                  </svg>
+                </button>
+                <span v-if="versions.length" class="tag green">{{ versions[0].version }} 已发布</span>
+                <span v-if="dirty || draftChanged || !versions.length" class="tag yellow">{{ dirty ? '未保存' : versions.length ? '草稿有变更' : '草稿' }}</span>
+              </div>
+              <div class="page-actions">
+                <button class="btn" :disabled="locked" @click="saveDraft()">保存草稿</button>
+                <button class="btn btn-ghost" :disabled="busy" @click="openTrial()">{{ runStreaming ? '查看试问' : '试问' }}</button>
+                <button class="btn btn-primary" :disabled="locked" @click="openPublish">发布</button>
+                <el-dropdown trigger="click" :disabled="locked">
+                  <button class="btn" :disabled="locked">更多 ▾</button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item @click="validateCurrent">校验图定义</el-dropdown-item>
+                      <el-dropdown-item @click="openVersionsModal">版本历史（{{ versions.length }}）</el-dropdown-item>
+                      <el-dropdown-item @click="openOpsModal">调度与容错</el-dropdown-item>
+                      <el-dropdown-item @click="openRunModal">高级输入（JSON）</el-dropdown-item>
+                      <el-dropdown-item divided @click="removeCurrentDef"><span style="color:var(--red)">删除工作流</span></el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+              </div>
+            </div>
+            <div class="wb-modes">
+              <div class="pill-tabs" role="group" aria-label="工作流编辑模式">
+                <button :aria-pressed="mode === 'simple'" @click="setMode('simple')">简易模式</button>
+                <button :aria-pressed="mode === 'pro'" @click="setMode('pro')">专业编排</button>
+              </div>
+              <span v-if="!references.length" class="wb-muted">尚未关联智能体</span>
+              <el-dropdown v-else trigger="click">
+                <button class="btn btn-sm">
+                  <span class="ellipsis">{{ references.length === 1 ? references[0].name : references.length + ' 个智能体引用' }}</span> ▾
+                </button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item v-for="a in references" :key="a.id" :disabled="a.status && a.status !== '运行中'"
+                      @click="openAgentApp(a.id)">
+                      {{ a.name }} · {{ a.workflowVersion }} · {{ a.status && a.status !== '运行中' ? a.status : '打开对话' }}
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+              <button v-if="mode === 'pro'" class="btn btn-sm" :disabled="locked" title="使用 JSON 参数运行" @click="openRunModal">▶ 试运行</button>
+            </div>
+            <div v-if="unreachable.length" class="wb-warning">
+              以下节点无法从开始节点到达，请在专业编排中检查连线
+              <button v-for="n in unreachable" :key="n.id" class="btn btn-xs" @click="focusNode(n.id)">{{ n.data.label }}</button>
+            </div>
+            <SimpleFlow v-if="mode === 'simple'" :steps="steps" :nodes="nodes" :edges="edges" :disabled="locked"
+              @try="openTrial" @edit="setMode('pro')" @update="patchScope" />
+            <div v-else class="wb-layout">
             <!-- 节点面板 -->
             <div class="wb-side">
               <div class="mini-title">节点面板（拖拽或点击添加）</div>
@@ -97,6 +128,8 @@
             <div>
               <div class="wb-canvas" @dragover.prevent @drop="onDrop">
                 <VueFlow
+                  ref="canvas"
+                  @init="fitCanvas"
                   v-model:nodes="nodes"
                   v-model:edges="edges"
                   :node-types="nodeTypes"
@@ -271,13 +304,22 @@
                 <template v-else-if="selectedNode.data.kind === 'ontology'">
                   <div class="field mb12">
                     <label>匹配方式</label>
-                    <select v-model="selectedNode.data.config.mode" class="txt">
+                    <select v-model="selectedNode.data.config.mode" class="txt" @change="changeOntologyMode(selectedNode.data.config)">
+                      <option value="related">关联查询（项目、站点与设备）</option>
                       <option value="match">按本体匹配（选择本体对象类型 + 关键词）</option>
                       <option value="sparql">自定义 SPARQL（只读）</option>
                     </select>
                   </div>
                   <template v-if="selectedNode.data.config.mode !== 'sparql'">
-                    <div class="field mb12">
+                    <div v-if="selectedNode.data.config.mode === 'related'" class="field mb12">
+                      <label>关联查询范围</label>
+                      <label v-for="item in relatedTypes" :key="item.code">
+                        <input type="checkbox" v-model="selectedNode.data.config.objectTypes" :value="item.code" />
+                        {{ item.name }} · {{ item.hint }}
+                      </label>
+                      <span class="wb-muted">{{ scopeWarning(selectedNode.data.config.objectTypes) }}</span>
+                    </div>
+                    <div v-else class="field mb12">
                       <label>本体对象类型（不选表示匹配全部对象类型）</label>
                       <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px">
                         <label
@@ -539,13 +581,20 @@
                   <div class="k">最新版本</div>
                   <div class="v">{{ versions[0]?.version || '尚未发布' }}</div>
                   <div class="k">对话智能体</div>
-                  <div class="v">{{ currentAgentId ? currentAgentName + '（' + (currentAgentVersion || '') + '）' : '发布后自动生成' }}</div>
+                  <div class="v">{{ references.map(a => a.name + ' ' + a.workflowVersion).join('、') || '尚未关联' }}</div>
                 </div>
-                <div class="note">试运行前请先保存草稿；试运行会按当前画布定义执行（无需先发布）。</div>
+                <div class="note">试问和试运行都使用当前草稿，不影响线上会话。</div>
               </template>
             </div>
-          </div>
-        </template>
+            </div>
+            <div class="wb-foot"><ManagedNotice :model="managedModel" scene="workflow" /></div>
+          </section>
+          <section v-else class="wb-welcome">
+            <h3>{{ busy ? '正在加载工作流…' : '用本体数据回答业务问题' }}</h3>
+            <p>从备电问数模板开始，直接试问站点、设备和项目的关联。</p>
+            <button class="btn btn-primary" :disabled="busy" @click="openNewDefModal()">使用备电问数模板</button>
+          </section>
+        </div>
 
         <!-- 运行记录：按工作流筛选运行历史，支持查看运行详情（节点耗时图、输入输出、节点执行明细） -->
         <template v-if="activeTab === 'runs'">
@@ -881,31 +930,70 @@
       </div>
     </div>
 
-    <!-- 新建工作流弹窗：填写名称/类型/说明，创建后自动生成 开始 → 结束 默认节点 -->
-    <Modal v-model="newDefModal" title="新建工作流" width="wide">
-      <div class="form-grid">
-        <div class="field">
-          <label>工作流名称 *</label>
-          <input v-model="newDefForm.name" class="txt" placeholder="如 设备巡检工单生成" />
-        </div>
-        <div class="field">
-          <label>类型</label>
-          <select v-model="newDefForm.type">
-            <option value="工作流">工作流</option>
-            <option value="Agent">Agent</option>
-          </select>
-        </div>
-        <div class="field full">
-          <label>说明</label>
-          <textarea v-model="newDefForm.desc" class="txt" rows="2" placeholder="工作流用途与触发场景"></textarea>
-        </div>
+    <Modal v-model="newDefModal" title="新建工作流">
+      <div class="wb-options">
+        <button v-for="choice in templates" :key="choice.key" :class="{ chosen: newDefForm.template === choice.key }"
+          :aria-pressed="newDefForm.template === choice.key" @click="changeTemplate(choice.key)">
+          <b>{{ choice.title }}</b><span>{{ choice.summary }}</span>
+        </button>
       </div>
-      <div class="note">创建后将生成默认的开始 → 结束节点，可拖拽节点面板中的节点进行编排。</div>
+      <label class="field mb12">工作流名称
+        <input v-model="newDefForm.name" class="txt" maxlength="100" placeholder="输入工作流名称" />
+      </label>
+      <label class="field">说明
+        <textarea v-model="newDefForm.desc" class="txt" rows="2" placeholder="工作流用途与触发场景"></textarea>
+      </label>
       <template #footer>
         <button class="btn" @click="newDefModal = false">取消</button>
         <button class="btn btn-primary" :disabled="busy" @click="submitNewDef">创建</button>
       </template>
     </Modal>
+
+    <Modal v-model="detailsOpen" title="编辑工作流信息">
+      <label class="field mb12">工作流名称
+        <input v-model="details.name" class="txt" maxlength="100" />
+      </label>
+      <label class="field">说明
+        <textarea v-model="details.desc" class="txt" rows="2"></textarea>
+      </label>
+      <template #footer>
+        <button class="btn" @click="detailsOpen = false">取消</button>
+        <button class="btn btn-primary" :disabled="!details.name.trim()" @click="applyDetails">应用到草稿</button>
+      </template>
+    </Modal>
+
+    <Modal v-model="publishOpen" title="发布工作流">
+      <div class="wb-options">
+        <button :class="{ chosen: publish.action !== 'none' }" @click="publish.action = references.length && publish.target !== null ? 'update' : 'create'">
+          <b>发布为智能体</b><span>新建或更新指定的对话入口</span>
+        </button>
+        <button :class="{ chosen: publish.action === 'none' }" @click="publish.action = 'none'">
+          <b>仅发布工作流</b><span>保留所有智能体当前的版本</span>
+        </button>
+      </div>
+      <label v-if="publish.action !== 'none' && references.length" class="field mb12">目标智能体
+        <select v-model="publish.target" @change="publish.action = publish.target ? 'update' : 'create'">
+          <option v-if="references.length > 1" value="" disabled>请选择要更新的智能体</option>
+          <option v-for="a in references" :key="a.id" :value="a.id">{{ a.name }} · {{ a.workflowVersion }} · {{ a.status }}</option>
+          <option :value="null">＋ 新建智能体</option>
+        </select>
+      </label>
+      <label v-if="publish.action === 'create'" class="field mb12">智能体名称
+        <input v-model="publish.name" class="txt" maxlength="100" placeholder="输入智能体名称" />
+      </label>
+      <p class="wb-confirm">
+        将保存并校验「{{ currentDefName }}」，发布{{ versions.length ? '新版本（当前 ' + versions[0].version + '）' : '首个版本' }}。
+        <template v-if="publish.action === 'update'">只更新选中智能体的引用版本，保留其名称、启停状态和历史对话。</template>
+      </p>
+      <template #footer>
+        <button class="btn" :disabled="busy" @click="publishOpen = false">取消</button>
+        <button class="btn btn-primary" :disabled="locked || (publish.action === 'update' && !publish.target) || (publish.action === 'create' && !publish.name.trim())" @click="publishCurrent">确认发布</button>
+      </template>
+    </Modal>
+
+    <TrialDrawer v-model="trialOpen" v-model:draft="question" :title="currentDefName" :busy="runStreaming"
+      :turns="turns" :model="managedModel" :related="!!steps" @send="sendQuestion" @stop="stopTrial"
+      @reset="resetTrial" @advanced="openRunModal" />
 
     <!-- 校验结果弹窗：展示图定义校验是否通过及错误列表 -->
     <Modal v-model="validateModal" title="图定义校验结果" width="wide">
@@ -1243,14 +1331,26 @@
         <button class="btn btn-primary" :disabled="busy" @click="saveOps">保存配置</button>
       </template>
     </Modal>
+    <Modal :model-value="leaveOpen" title="有未保存的更改" @update:model-value="resolveLeave('cancel')">
+      离开前是否保存「{{ currentDefName }}」的草稿？
+      <template #footer>
+        <button class="btn" @click="resolveLeave('cancel')">取消</button>
+        <button class="btn btn-danger" @click="resolveLeave('discard')">放弃修改</button>
+        <button class="btn btn-primary" @click="resolveLeave('save')">保存并继续</button>
+      </template>
+    </Modal>
+
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import SimpleFlow from '../components/workbench/SimpleFlow.vue'
+import TrialDrawer from '../components/workbench/TrialDrawer.vue'
+import { backupGraph, relatedTypes, scopeWarning, simpleSteps, templateName } from '../components/workbench/template'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { VueFlow, useVueFlow } from '@vue-flow/core'
+import { VueFlow } from '@vue-flow/core'
 import FlowNode from '../components/FlowNode.vue'
 import ChartBox from '../components/ChartBox.vue'
 import Modal from '../components/Modal.vue'
@@ -1259,8 +1359,9 @@ import { sseRequest } from '../utils/sse'
 import ManagedNotice from '../components/ManagedNotice.vue'
 import { useManagedModel } from '../utils/managedModel'
 
-const vf = useVueFlow() as any
+const canvas = ref<InstanceType<typeof VueFlow> | null>(null)
 const router = useRouter()
+const route = useRoute()
 const nodeTypes = { wf: markRaw(FlowNode) }
 const inputVarLabel = '{' + '{input}}'
 const defaultEdgeOptions = {
@@ -1286,10 +1387,7 @@ const currentDefType = ref('工作流')
 const currentDefDesc = ref('')
 // 当前工作流状态（草稿 / 已发布等）
 const currentStatus = ref('草稿')
-// 发布后自动生成的对话智能体信息（ID、名称、版本）
-const currentAgentId = ref<number | null>(null)
-const currentAgentName = ref('')
-const currentAgentVersion = ref('')
+const references = ref<any[]>([])
 // 调度与容错配置（定时 Cron、默认输入 JSON 文本、事件触发、重试与超时）
 const currentScheduleCron = ref('')
 const currentScheduleEnabled = ref(false)
@@ -1327,7 +1425,7 @@ const paletteGroups = [
     items: [
       { kind: 'llm', label: '大模型', icon: 'LLM', color: '#7C5CFC', desc: '调用 LLM 生成内容' },
       { kind: 'kb', label: '知识检索', icon: '知', color: '#2E7CF6', desc: 'pgvector 向量召回' },
-      { kind: 'ontology', label: '本体查询', icon: '本', color: '#0EA5A5', desc: 'SPARQL 只读查询' },
+      { kind: 'ontology', label: '本体查询', icon: '本', color: '#0EA5A5', desc: '关联查询 / 只读 SPARQL' },
       { kind: 'skill', label: 'Skill 注入', icon: '技', color: '#22A06B', desc: '命中 Skills 并注入提示词' },
       { kind: 'agent_auto', label: '自主工具智能体', icon: '智', color: '#B87516', desc: '自主调用内置工具 / MCP / Skills' },
     ],
@@ -1437,6 +1535,9 @@ function normalizeNode(raw: any, idx: number) {
   }
   // 本体节点兼容旧工作流：旧配置只有 sparql、没有 mode/objectTypes/keyword，推断为 sparql 模式避免行为变化；
   // 配置了 objectTypes 或 keyword 的按本体匹配模式处理
+  if (kind === 'ontology' && typeof config.objectTypes === 'string') {
+    config.objectTypes = config.objectTypes.split(/[,，\s]+/).filter(Boolean)
+  }
   if (kind === 'ontology' && raw?.config && raw.config.mode === undefined) {
     const hasMatchConfig = (Array.isArray(raw.config.objectTypes) && raw.config.objectTypes.length > 0) || !!raw.config.keyword
     config.mode = hasMatchConfig ? 'match' : 'sparql'
@@ -1511,7 +1612,7 @@ function cleanConfig(kind: string, cfg: any) {
   }
   // 本体节点：规范化匹配模式、对象类型列表与返回条数（1~50）
   if (kind === 'ontology') {
-    copy.mode = copy.mode === 'sparql' ? 'sparql' : 'match'
+    copy.mode = ['sparql', 'related'].includes(copy.mode) ? copy.mode : 'match'
     if (typeof copy.objectTypes === 'string') {
       copy.objectTypes = copy.objectTypes.split(/[,，\s]+/).map((s: string) => s.trim()).filter(Boolean)
     }
@@ -1555,11 +1656,12 @@ function nodeLabelById(id: string) {
 // ==================== 画布交互 ====================
 // 将浏览器拖放事件的屏幕坐标转换为 VueFlow 画布坐标（兼容不同版本 API，异常时回退为近似坐标）
 function toFlowPos(e: DragEvent) {
+  const vf = canvas.value
   try {
-    if (typeof vf.screenToFlowCoordinate === 'function') {
+    if (typeof vf?.screenToFlowCoordinate === 'function') {
       return vf.screenToFlowCoordinate({ x: e.clientX, y: e.clientY })
     }
-    if (typeof vf.project === 'function') {
+    if (typeof vf?.project === 'function') {
       return vf.project({ x: e.clientX, y: e.clientY })
     }
   } catch {
@@ -1679,7 +1781,7 @@ function removeSelectedEdge() {
 // 调整画布缩放与平移，使所有节点适应可视区域
 function fitCanvas() {
   try {
-    vf.fitView?.({ padding: 0.2 })
+    canvas.value?.fitView({ padding: 0.1, maxZoom: 1.1 })
   } catch {
     // ignore
   }
@@ -1727,10 +1829,7 @@ async function loadDef(id: number) {
   currentDefCode.value = d.code || ''
   currentDefType.value = d.type || '工作流'
   currentDefDesc.value = d.desc || ''
-  currentStatus.value = d.status || '草稿'
-  currentAgentId.value = d.agentId || null
-  currentAgentName.value = d.agentName || ''
-  currentAgentVersion.value = d.agentVersion || ''
+  loadBindings(d)
   currentScheduleCron.value = d.scheduleCron || ''
   currentScheduleEnabled.value = !!d.scheduleEnabled
   currentScheduleInputsText.value = JSON.stringify(d.scheduleInputs || {}, null, 2)
@@ -1740,20 +1839,137 @@ async function loadDef(id: number) {
   currentMaxRetries.value = Number(d.maxRetries || 0)
   currentRetryIntervalSec.value = Number(d.retryIntervalSec || 5)
   currentTimeoutSec.value = Number(d.timeoutSec || 0)
-  versions.value = d.versions || []
-  runLogs.value = []
+  resetTrial()
   loadGraph(d.graph || { nodes: [], edges: [] })
+  setMode(steps.value ? 'simple' : 'pro')
+  saved.value = draft.value
 }
 
-// 切换工作流下拉框：重新加载定义详情并刷新该工作流的运行记录
-async function onDefChange() {
-  if (!currentDefId.value) return
+const locked = computed(() => busy.value || runStreaming.value)
+const mode = ref<'simple' | 'pro'>('simple')
+const steps = computed(() => simpleSteps(nodes.value, edges.value))
+const search = ref('')
+const visibleDefs = computed(() => {
+  const key = search.value.trim().toLowerCase()
+  return defs.value.filter(d => [d.name, d.code].some(v => String(v || '').toLowerCase().includes(key)))
+})
+const listOpen = ref(true)
+function toggleList() {
+  listOpen.value = !listOpen.value
+  nextTick(fitCanvas)
+}
+function setMode(value: 'simple' | 'pro') {
+  mode.value = value
+  listOpen.value = value === 'simple' || window.innerWidth >= 1480
+  if (value === 'pro') nextTick(fitCanvas)
+}
+function changeOntologyMode(config: any) {
+  if (config.mode !== 'related') return
+  const allowed = relatedTypes.map(t => t.code)
+  const selected = Array.isArray(config.objectTypes) ? config.objectTypes.filter((t: string) => allowed.includes(t)) : []
+  config.objectTypes = selected.length ? selected : allowed
+}
+function patchScope(change: { objectTypes?: string[]; limit?: number }) {
+  if (steps.value) Object.assign(steps.value[1].data.config, change)
+}
+
+const unreachable = computed(() => {
+  const start = nodes.value.find(n => n.data.kind === 'start')
+  if (!start) return []
+  const seen = new Set<string>([start.id])
+  const links = new Map<string, string[]>()
+  for (const n of nodes.value) {
+    const cfg = n.data.config
+    if (['condition', 'branch'].includes(n.data.kind)) {
+      links.set(n.id, [...(cfg.branches || []).map((b: any) => b.target), cfg.defaultTarget || cfg.default].filter(Boolean))
+    }
+  }
+  for (const edge of edges.value) {
+    if (!links.has(edge.source)) links.set(edge.source, [])
+    links.get(edge.source)!.push(edge.target)
+  }
+  for (const id of seen) for (const next of links.get(id) || []) seen.add(next)
+  return nodes.value.filter(n => !seen.has(n.id))
+})
+function focusNode(id: string) {
+  if (mode.value !== 'pro') setMode('pro')
+  selectedType.value = 'node'
+  selectedId.value = id
+}
+
+const detailsOpen = ref(false)
+const details = reactive({ name: '', desc: '' })
+function editDetails() {
+  Object.assign(details, { name: currentDefName.value, desc: currentDefDesc.value })
+  detailsOpen.value = true
+}
+function applyDetails() {
+  currentDefName.value = details.name.trim()
+  currentDefDesc.value = details.desc
+  detailsOpen.value = false
+}
+
+const draftChanged = ref(false)
+const saved = ref('')
+// 不把画布选择、拖拽状态、试问日志等瞬时数据计为草稿修改。
+const draft = computed(() => JSON.stringify({
+  name: currentDefName.value, desc: currentDefDesc.value,
+  nodes: nodes.value.map(n => [n.id, n.data.kind, n.data.label, n.data.config, n.position.x, n.position.y]),
+  edges: edges.value.map(e => [e.id, e.source, e.target]),
+  settings: [currentScheduleCron.value, currentScheduleEnabled.value, currentScheduleInputsText.value,
+    currentEventKey.value, currentEventEnabled.value, currentMaxRetries.value, currentRetryIntervalSec.value, currentTimeoutSec.value],
+}))
+const dirty = computed(() => Boolean(currentDefId.value && saved.value && saved.value !== draft.value))
+
+const leaveOpen = ref(false)
+let chooseLeave: ((action: string) => void) | null = null
+function resolveLeave(action: string) {
+  leaveOpen.value = false
+  chooseLeave?.(action)
+  chooseLeave = null
+}
+async function allowLeave() {
+  if (!dirty.value) return true
+  if (chooseLeave || busy.value) return false
+  leaveOpen.value = true
+  const action = await new Promise<string>(resolve => { chooseLeave = resolve })
+  if (action === 'save') return !!(await saveDraft()) && !dirty.value
+  return action === 'discard'
+}
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!dirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+onBeforeRouteLeave(() => allowLeave())
+onBeforeRouteUpdate(async (to, from) => {
+  if (to.query.defId === from.query.defId || Number(to.query.defId) === currentDefId.value) return true
+  const id = Number(to.query.defId) || defs.value[0]?.id
+  if (id && id !== currentDefId.value) return selectDef(id, false)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
+  runAbort?.abort()
+})
+
+async function selectDef(id: number, syncRoute = true) {
+  if (id === currentDefId.value) return true
+  if (locked.value || !await allowLeave()) return false
+  busy.value = true
   try {
-    await loadDef(currentDefId.value)
-    await loadRuns()
+    await loadDef(id)
+    activeTab.value = 'canvas'
+    if (syncRoute) await updateRoute(id)
+    return true
   } catch (e: any) {
     ElMessage.error(e?.message || '工作流加载失败')
+    return false
+  } finally {
+    busy.value = false
   }
+}
+function updateRoute(id: number | null) {
+  return router.replace({ query: { ...route.query, defId: id ? String(id) : undefined } })
 }
 
 // 保存草稿：校验名称与调度输入 JSON 后，将当前画布图定义及调度/容错配置 POST 到 /api/workflow/defs
@@ -1779,6 +1995,7 @@ async function saveDraft(silent = false): Promise<number | null> {
   }
   busy.value = true
   try {
+    const snapshot = draft.value
     const d = await http.post('/api/workflow/defs', {
       id: currentDefId.value,
       name: currentDefName.value.trim(),
@@ -1794,7 +2011,8 @@ async function saveDraft(silent = false): Promise<number | null> {
       retryIntervalSec: currentRetryIntervalSec.value,
       timeoutSec: currentTimeoutSec.value,
     })
-    currentStatus.value = d.status || currentStatus.value
+    saved.value = snapshot
+    loadBindings(d)
     await loadDefs()
     if (!silent) ElMessage.success('草稿已保存')
     return d.id
@@ -1821,35 +2039,68 @@ async function validateCurrent() {
   }
 }
 
-// 发布当前工作流：先保存草稿，再调用 /api/workflow/defs/{id}/publish 生成新版本并同步生成/更新对话智能体
+// 仅发布和绑定到指定智能体共用一个发布入口，重试同一请求时复用请求标识。
+const publishOpen = ref(false)
+const publish = reactive<{ action: 'create' | 'update' | 'none'; name: string; target: number | null | '' }>({
+  action: 'none', name: '', target: '',
+})
+let publishAttempt = { signature: '', id: '' }
+function openPublish() {
+  if (!currentDefId.value || locked.value) return
+  publish.action = references.value.length ? 'update' : steps.value ? 'create' : 'none'
+  publish.target = references.value.length === 1 ? references.value[0].id : references.value.length ? '' : null
+  publish.name = steps.value ? '备电问数智能体' : currentDefName.value.replace(/工作流$/, '') + '智能体'
+  publishOpen.value = true
+}
+function readyToRun() {
+  const invalid = nodes.value.find(n => n.data.kind === 'ontology' && n.data.config.mode === 'related' && !n.data.config.objectTypes?.length)
+  if (!invalid) return true
+  ElMessage.warning('请为「' + invalid.data.label + '」至少选择一种查询对象')
+  return false
+}
 async function publishCurrent() {
-  if (!currentDefId.value) return
-  try {
-    await ElMessageBox.confirm('确认发布当前画布为新版本，并同步生成/更新一个独立的对话智能体应用？发布前会先保存草稿并执行图定义校验。', '发布确认', { type: 'warning' })
-  } catch {
-    return
-  }
+  if (!currentDefId.value || locked.value || !readyToRun()) return
+  const savedId = await saveDraft(true)
+  if (!savedId || dirty.value) return
   busy.value = true
+  const body = {
+    graph: buildGraph(), note: 'AI 工作台发布', agentAction: publish.action,
+    agentId: publish.action === 'update' ? publish.target : undefined,
+    agentName: publish.action === 'create' ? publish.name.trim() : undefined,
+  }
+  const signature = JSON.stringify([savedId, body])
+  if (publishAttempt.signature !== signature) {
+    publishAttempt = { signature, id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-') }
+  }
   try {
-    const savedId = await saveDraft(true)
-    if (!savedId) return
-    const v = await http.post(`/api/workflow/defs/${savedId}/publish`, { graph: buildGraph(), note: '前端工作台发布' })
-    ElMessage.success(`已发布版本 ${v?.version || ''}，并同步为对话智能体「${v?.agentName || currentDefName.value}」`)
-    await loadDefs()
-    await loadDef(savedId)
-    await loadRuns()
+    const v = await http.post('/api/workflow/defs/' + savedId + '/publish', { ...body, requestId: publishAttempt.id })
+    publishAttempt.signature = ''
+    publishOpen.value = false
+    ElMessage.success('已发布 ' + v.version + (v.agentId ? '，已关联「' + v.agentName + '」' : ''))
+    try {
+      // 只刷新版本与引用，不重置当前画布、编辑模式和试问上下文。
+      const d = await http.get('/api/workflow/defs/' + savedId)
+      loadBindings(d)
+      await loadDefs()
+    } catch {
+      ElMessage.warning('发布成功，版本信息暂未更新。请刷新列表。')
+    }
   } catch (e: any) {
     ElMessage.error(e?.message || '发布失败')
   } finally {
     busy.value = false
   }
 }
-
-// 跳转到智能体页面并定位到当前工作流关联的对话智能体
-function openAgentApp() {
-  if (!currentAgentId.value) return
-  router.push({ path: '/agents', query: { agentId: String(currentAgentId.value) } })
+function openAgentApp(id: number) {
+  router.push({ path: '/agents', query: { agentId: String(id) } })
 }
+function loadBindings(d: any) {
+  references.value = d.agents || []
+  versions.value = d.versions || []
+  draftChanged.value = !!d.draftChanged
+  currentStatus.value = d.status || '草稿'
+}
+
 
 // 调度与容错
 // 调度与容错配置弹窗的显隐状态及表单数据
@@ -1906,65 +2157,74 @@ async function saveOps() {
   if (savedId) {
     opsModal.value = false
     ElMessage.success('调度与容错配置已保存')
-    await loadDef(savedId)
-    await loadDefs()
+    currentNextRunAt.value = defs.value.find(d => d.id === savedId)?.nextRunAt || ''
   }
 }
 
-// 删除当前工作流定义（版本定义一并删除，历史运行记录保留）；删除后自动切换到首个剩余工作流
+function clearDef() {
+  currentDefId.value = null
+  currentDefName.value = ''
+  currentDefCode.value = ''
+  currentDefDesc.value = ''
+  saved.value = ''
+  loadBindings({})
+  loadGraph({})
+  resetTrial()
+}
+
 async function removeCurrentDef() {
-  if (!currentDefId.value) return
-  try {
-    await ElMessageBox.confirm(`确认删除工作流「${currentDefName.value}」？其版本定义将一并删除，历史运行记录保留。`, '删除确认', { type: 'warning' })
-  } catch {
+  if (!currentDefId.value || locked.value) return
+  if (references.value.length) {
+    ElMessage.warning('请先在业务智能体中更换或解除引用，再删除工作流。')
     return
   }
   try {
-    await http.del(`/api/workflow/defs/${currentDefId.value}`)
+    await ElMessageBox.confirm('确认删除工作流「' + currentDefName.value + '」？未保存的更改和所有版本将一并删除，历史运行记录保留。', '删除确认', { type: 'warning' })
+  } catch { return }
+  busy.value = true
+  try {
+    await http.del('/api/workflow/defs/' + currentDefId.value)
     ElMessage.success('工作流已删除')
+    clearDef()
     await loadDefs()
-    if (defs.value.length) {
-      currentDefId.value = defs.value[0].id
-      await loadDef(currentDefId.value)
-      await loadRuns()
-    } else {
-      currentDefId.value = null
-      currentDefName.value = ''
-      currentDefCode.value = ''
-      currentDefDesc.value = ''
-      currentStatus.value = '草稿'
-      currentAgentId.value = null
-      currentAgentName.value = ''
-      currentAgentVersion.value = ''
-      versions.value = []
-      nodes.value = []
-      edges.value = []
-    }
+    if (defs.value.length) await loadDef(defs.value[0].id)
+    await updateRoute(currentDefId.value)
+    await loadStats()
   } catch (e: any) {
     ElMessage.error(e?.message || '删除失败')
+  } finally {
+    busy.value = false
   }
 }
 
-// 新建工作流
-// 新建工作流弹窗状态与表单
 const newDefModal = ref(false)
-const newDefForm = reactive({ name: '', type: '工作流', desc: '' })
-
-// 打开新建弹窗并重置表单
+const templates = [
+  { key: 'backup', title: '备电问数模板', summary: '简易模式 · 预设本体范围和回答步骤' },
+  { key: 'blank', title: '空白工作流', summary: '专业编排 · 自行添加节点及连线' },
+]
+const newDefForm = reactive({ template: 'backup', name: '', type: '工作流', desc: '' })
+const templateDesc = '关联项目、站点与设备，回答备电业务问题'
+function changeTemplate(key: string) {
+  newDefForm.template = key
+  if (!newDefForm.name || newDefForm.name === templateName) newDefForm.name = key === 'backup' ? templateName : ''
+  if (!newDefForm.desc || newDefForm.desc === templateDesc) newDefForm.desc = key === 'backup' ? templateDesc : ''
+}
 function openNewDefModal() {
   Object.assign(newDefForm, { name: '', type: '工作流', desc: '' })
+  changeTemplate('backup')
   newDefModal.value = true
 }
 
-// 提交新建工作流：携带默认「开始 → 结束」图定义创建后，加载该定义并刷新统计
+// 模板选择只影响新建的草稿。
 async function submitNewDef() {
   if (!newDefForm.name.trim()) {
     ElMessage.warning('请填写工作流名称')
     return
   }
+  if (busy.value || !await allowLeave()) return
   busy.value = true
   try {
-    const graph = {
+    const graph = newDefForm.template === 'backup' ? backupGraph() : {
       nodes: [
         { id: 'start_1', type: 'start', label: '开始', position: { x: 80, y: 160 }, config: { description: '接收工作流输入' } },
         { id: 'end_1', type: 'end', label: '结束', position: { x: 520, y: 160 }, config: { description: '输出处理结果' } },
@@ -1980,8 +2240,9 @@ async function submitNewDef() {
     ElMessage.success('工作流已创建')
     newDefModal.value = false
     await loadDefs()
-    currentDefId.value = d.id
+    search.value = ''
     await loadDef(d.id)
+    await updateRoute(d.id)
     activeTab.value = 'canvas'
     await loadStats()
   } catch (e: any) {
@@ -1998,12 +2259,15 @@ function openVersionsModal() {
   versionsModal.value = true
 }
 // 将历史版本的图定义快照载入画布（仅载入不保存）
-function loadVersionGraph(v: any) {
+async function loadVersionGraph(v: any) {
   if (!v?.graph) {
     ElMessage.warning('该版本没有图定义快照')
     return
   }
+  if (!await allowLeave()) return
+  resetTrial()
   loadGraph(v.graph)
+  setMode(steps.value ? 'simple' : 'pro')
   versionsModal.value = false
   ElMessage.success(`已载入版本 ${v.version} 的图定义到画布（未保存）`)
 }
@@ -2138,7 +2402,7 @@ function promptPreviewModelSource(source: string) {
 // ==================== 试运行 ====================
 // 试运行弹窗状态、输入 JSON 文本、流式运行标记、实时日志列表与日志容器引用
 const runModal = ref(false)
-const runInputsText = ref('{\n  "question": "光伏逆变器直流侧过压如何处理",\n  "severity": "严重",\n  "alarmId": "A1024",\n  "siteId": "P0021"\n}')
+const runInputsText = ref('{\n  "question": "智慧能源一期有哪些站点？"\n}')
 const runStreaming = ref(false)
 const runLogs = ref<Array<{ text: string; type: string }>>([])
 const runLogEl = ref<HTMLElement | null>(null)
@@ -2151,35 +2415,79 @@ function scrollRunLog() {
   })
 }
 
-// 打开试运行弹窗
+// 试问历史仅保留在当前工作流页面，不写入已发布智能体的会话。
+const trialOpen = ref(false)
+const turns = ref<any[]>([])
+const question = ref('')
+function resetTrial() {
+  turns.value = []
+  question.value = ''
+  runLogs.value = []
+}
+function openTrial(text = '') {
+  if (text) question.value = text
+  trialOpen.value = true
+}
+function stopTrial() {
+  runAbort?.abort()
+}
 function openRunModal() {
+  trialOpen.value = false
   runModal.value = true
 }
-
-// 开始试运行：校验输入 JSON 后以 SSE 方式调用 /api/workflow/run，携带当前画布图定义与输入参数
 function startRun() {
   let inputs: any
   try {
     inputs = runInputsText.value.trim() ? JSON.parse(runInputsText.value) : {}
-    if (typeof inputs !== 'object' || Array.isArray(inputs) || inputs === null) throw new Error('not object')
+    if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) throw new Error()
   } catch {
     ElMessage.error('运行输入必须是合法的 JSON 对象')
     return
   }
+  if (!readyToRun()) return
   runModal.value = false
+  if (mode.value === 'simple') setMode('pro')
+  executeDraft(inputs, false)
+}
+
+function sendQuestion(text: string) {
+  if (!readyToRun() || locked.value || !text) return
+  const history = turns.value.filter(t => !t.error && !t.stopped && t.content && !t.pending)
+    .slice(-3).flatMap(t => [
+      { role: 'user', content: t.question },
+      { role: 'assistant', content: t.content, ontologyCodes: t.ontologyCodes },
+    ])
+  question.value = ''
+  executeDraft({ question: text, history }, true)
+}
+
+async function executeDraft(inputs: any, chat: boolean) {
+  if (locked.value) return
+  const turn = chat ? reactive({
+    question: inputs.question, role: 'assistant', content: '', streaming: true,
+    sources: [] as any[], logs: [] as any[], error: '', stopped: false,
+  }) : null
+  if (turn) turns.value.push(turn)
   runStreaming.value = true
   runAbort = new AbortController()
   resetNodeStatus()
   activeTab.value = 'canvas'
-  consumeStream(
-    '/api/workflow/run',
-    { defId: currentDefId.value || undefined, definition: buildGraph(), inputs, triggerType: '手动触发' },
-    'run',
-    runAbort.signal,
-  ).finally(() => {
+  try {
+    await consumeStream('/api/workflow/run',
+      { defId: currentDefId.value, definition: buildGraph(), inputs, triggerType: '手动触发' },
+      'run', runAbort.signal, turn)
+  } finally {
     runStreaming.value = false
     runAbort = null
-  })
+  }
+}
+
+function collectSource(turn: any, event: any) {
+  if (event?.name !== 'node_end' || event.output?.mode !== 'related') return
+  const item = event.output
+  turn.sources.push({ evidence: item.evidence, status: item.status, count: item.count, answer: item.answer })
+  const codes = Array.isArray(item.nodes) ? item.nodes.map((n: any) => n.code).filter(Boolean) : []
+  if (item.status === 'ok' && codes.length && codes.length === item.count) turn.ontologyCodes = codes
 }
 
 // ==================== 流式事件统一处理 ====================
@@ -2222,8 +2530,9 @@ function handleToolEvent(data: any, target: 'run' | 'resume') {
 
 // 统一消费工作流 SSE 流：依次处理 start / delta / tool / end / error 事件，
 // 流结束后根据结束状态给出提示，刷新运行记录、审核列表与统计，并加载最新运行详情
-async function consumeStream(url: string, body: any, target: 'run' | 'resume', signal?: AbortSignal) {
+async function consumeStream(url: string, body: any, target: 'run' | 'resume', signal?: AbortSignal, turn?: any) {
   logsRef(target).value = []
+  if (turn) turn.logs = runLogs.value
   streamingTarget.value = target
   let endInfo: any = null
   let errInfo: any = null
@@ -2237,6 +2546,7 @@ async function consumeStream(url: string, body: any, target: 'run' | 'resume', s
         } else if (event === 'delta') {
           const content = data?.content || ''
           if (!content) return
+          if (turn) turn.content += content
           const arr = logsRef(target).value
           const last = arr[arr.length - 1]
           if (last && last.type === 'delta') last.text += content
@@ -2252,6 +2562,7 @@ async function consumeStream(url: string, body: any, target: 'run' | 'resume', s
           else arr.push({ text: '思考过程：' + content, type: 'reasoning' })
           if (target === 'run') scrollRunLog()
         } else if (event === 'tool') {
+          if (turn) collectSource(turn, data)
           handleToolEvent(data, target)
         } else if (event === 'end') {
           endInfo = data
@@ -2280,13 +2591,28 @@ async function consumeStream(url: string, body: any, target: 'run' | 'resume', s
       errInfo = { message: '连接中断，未收到工作流结束事件。请先核对运行记录。' }
       pushLog(target, errInfo.message, 'err')
     }
+    if (turn) {
+      turn.streaming = false
+      if (signal?.aborted) turn.stopped = true
+      else if (errInfo) turn.error = errInfo.message || '工作流执行失败'
+      else if (endInfo?.status === 'pending_approval') {
+        turn.pending = true
+        turn.content = '等待人工审核，请到人工审核页处理。'
+      } else if (endInfo?.status === 'failed' || endInfo?.status === 'rejected') {
+        turn.error = endInfo?.message || '流程未完成，请查看日志'
+      } else {
+        const result = endInfo?.output?.content || endInfo?.output?.result || endInfo?.content
+        if (typeof result === 'string' && result.trim()) turn.content = result
+        if (!turn.content) turn.error = '没有收到回答，请检查结束节点和运行日志。'
+      }
+    }
     if (endInfo?.status === 'pending_approval') {
       ElMessage.warning('流程已暂停，请前往「人工审核」处理待办')
     } else if (errInfo) {
       ElMessage.error(errInfo.message || '工作流执行失败')
     } else if (endInfo?.status === 'rejected') {
       ElMessage.info('审核已驳回，流程终止')
-    } else if (endInfo) {
+    } else if (endInfo && !turn) {
       ElMessage.success('工作流执行完成')
     }
     await Promise.allSettled([loadRuns(), loadApprovals(), loadStats()])
@@ -2297,6 +2623,7 @@ async function consumeStream(url: string, body: any, target: 'run' | 'resume', s
       await loadRunDetail(selectedRunId.value).catch(() => undefined)
     }
     if (endInfo?.runId && endInfo?.status === 'pending_approval') {
+      trialOpen.value = false
       activeTab.value = 'approvals'
     }
   }
@@ -2734,35 +3061,34 @@ function switchTab(tab: string) {
 }
 
 // 全局刷新：重新加载定义列表、当前工作流详情，并并行刷新运行记录/审核/统计/元数据
-async function refreshAll() {
+async function refreshAll(initial = false) {
+  if (locked.value || !await allowLeave()) return
+  busy.value = true
   try {
+    if (!initial) await loadModel()
     await loadDefs()
-    if (currentDefId.value && defs.value.some((d) => d.id === currentDefId.value)) {
-      await loadDef(currentDefId.value)
-    } else if (defs.value.length) {
-      currentDefId.value = defs.value[0].id
-      await loadDef(currentDefId.value)
-    }
+    const target = initial ? Number(route.query.defId) : currentDefId.value
+    const match = defs.value.find(d => d.id === target)
+    if (target && !match) ElMessage.warning('当前工作流不存在，已刷新列表')
+    const next = match || defs.value.find(d => d.agents?.some((a: any) => a.name === '备电问数智能体'))
+      || defs.value.find(d => d.name === templateName) || defs.value[0]
+    if (next) await loadDef(next.id)
+    else clearDef()
+    if (target && !match) await updateRoute(next?.id || null)
     await Promise.allSettled([loadRuns(), loadApprovals(), loadStats(), loadAgentMeta()])
-    ElMessage.success('已刷新')
+    if (!initial) ElMessage.success('已刷新')
   } catch (e: any) {
-    ElMessage.error(e?.message || '刷新失败')
+    ElMessage.error(e?.message || '工作台加载失败，请检查后端服务')
+  } finally {
+    busy.value = false
   }
 }
 
-// 页面初始化：加载定义列表并默认选中第一个工作流，同时并行加载运行记录/审核/统计/元数据
-onMounted(async () => {
-  try {
-    await loadDefs()
-    if (defs.value.length) {
-      currentDefId.value = defs.value[0].id
-      await loadDef(currentDefId.value)
-    }
-    await Promise.allSettled([loadRuns(), loadApprovals(), loadStats(), loadAgentMeta()])
-  } catch (e: any) {
-    ElMessage.error(e?.message || '工作台初始化失败，请检查后端服务')
-  }
+onMounted(() => {
+  window.addEventListener('beforeunload', beforeUnload)
+  refreshAll(true)
 })
+
 </script>
 
 <style scoped>
@@ -2793,3 +3119,5 @@ onMounted(async () => {
   color: var(--text);
 }
 </style>
+
+<style scoped src="../components/workbench/workbench.css"></style>

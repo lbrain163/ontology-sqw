@@ -54,6 +54,7 @@ from .agent_runtime import match_skills, run_agent_stream
 from .mcp_client import MCPClient
 from . import managed_qa, vector_store
 from .schemas import RecallRequest
+from .related import QuestionGraph
 
 logger = logging.getLogger("ai-service.workflow")
 
@@ -330,7 +331,8 @@ class WorkflowRunner:
     - ``execute``：首次运行或从人工审核检查点恢复运行。
     """
 
-    def __init__(self, definition: Dict[str, Any], emit, *, managed_approved: bool = False, tenant_id: str = ""):
+    def __init__(self, definition: Dict[str, Any], emit, *, managed_approved: bool = False, tenant_id: str = "",
+                 caller: Optional[Dict[str, str]] = None):
         """初始化工作流执行器。
 
         参数：
@@ -346,6 +348,7 @@ class WorkflowRunner:
         self.emit = emit
         # 授权只在本次执行器上生效。恢复时重新检查 Java 顶层参数，不读取检查点中的授权。
         self.tenant_id = tenant_id.strip()
+        self.caller = caller or {}
         self.managed = settings.managed_qa_configured and managed_approved is True and bool(self.tenant_id)
 
     def _tenant(self, inputs: Dict[str, Any]) -> str:
@@ -479,6 +482,8 @@ class WorkflowRunner:
         """
         lines: List[str] = []
         count = 0
+        if out.get("mode") == "related":
+            return "\n".join([out["answer"], *out["evidence"]]), out["count"]
         object_types = out.get("objectTypes") if isinstance(out, dict) else []
         nodes = out.get("nodes") if isinstance(out, dict) else []
         for obj in (object_types or [])[:5]:
@@ -729,7 +734,10 @@ class WorkflowRunner:
             user_text = f"{block_text}\n\n{user_text}"
 
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_text}]
-        history = inputs.get("history")
+        # 关联问数已在本轮权限下重新解析指代，不能从历史回答中补出本次没有命中的事实。
+        related = [out for block in blocks if block.get("nodeType") == "ontology"
+                   and isinstance(out := variables.get(block["nodeId"]), dict) and out.get("mode") == "related"]
+        history = None if related else inputs.get("history")
         if isinstance(history, list):
             limit = 6 if self.managed else 10
             for item in history[-limit:]:
@@ -785,6 +793,7 @@ class WorkflowRunner:
             "user": user_text,
             "messages": messages,
             "blocks": blocks,
+            "related": related[0] if len(related) == len(blocks) == 1 else None,
             "contextSources": sources_meta,
             "warnings": warnings,
             "model": model,
@@ -1012,6 +1021,12 @@ class WorkflowRunner:
         elif node_type in ("llm", "agent", "chatflow"):
             # 普通 LLM 节点：由 _build_llm_request 统一装配上下文（上游本体/知识库/Skill）与模型解析
             req = self._build_llm_request(node, state)
+            facts = req["related"]
+            if facts and facts["status"] != "ok":
+                # 澄清、缺数据只透传确定的查询结果，防止生成虚假的设备或状态。
+                await self.emit("delta", {"node_id": node_id, "content": facts["answer"]})
+                return {"content": facts["answer"], "modelSource": "ontology",
+                        "contextSources": req["contextSources"]}, updates
             full: List[str] = []
             reasoning_parts: List[str] = []
             if self.managed:
@@ -1127,7 +1142,29 @@ class WorkflowRunner:
             if not mode:
                 mode = "match" if (selected_types or config.get("keyword")) else "sparql"
 
-            if mode in ("match", "structured", "object"):
+            if mode == "related":
+                caller = self.caller
+                if (not caller.get("X-User-Id", "").isdigit() or not caller.get("X-Data-Scope")
+                        or not caller.get("X-Tenant-Id")
+                        or self.tenant_id and self.tenant_id != caller.get("X-Tenant-Id")):
+                    raise AIError(ERR_WORKFLOW_FAILED, "本体关联查询需要有效的登录身份和数据权限。")
+                question = _render_template(str(config.get("keyword") or "{{question}}"), ctx).strip()
+                try:
+                    data = await self._call_backend(
+                        "POST", "/api/internal/ontology/related",
+                        json={"objectTypes": selected_types}, headers=dict(caller),
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 413:
+                        raise AIError(ERR_WORKFLOW_FAILED, "本体问数范围过大，请缩小所选对象类型。") from exc
+                    if exc.response.status_code in (401, 403):
+                        raise AIError(ERR_WORKFLOW_FAILED, "当前账号没有本体关联查询权限。") from exc
+                    raise AIError(ERR_WORKFLOW_FAILED, "本体图谱服务查询失败，请检查服务状态和查询范围。") from exc
+                except httpx.HTTPError as exc:
+                    raise AIError(ERR_WORKFLOW_FAILED, "本体图谱服务暂不可用，请稍后重试。") from exc
+                graph = QuestionGraph(data, config.get("limit") or 20)
+                output = graph.query(question, inputs.get("history"))
+            elif mode in ("match", "structured", "object"):
                 # 关键词模板默认取工作流问题，支持 {{question}} / {{nodeId.field}} 变量
                 keyword = _render_template(str(config.get("keyword") or "{{question}}"), ctx).strip()
                 try:
@@ -1923,6 +1960,7 @@ async def workflow_stream(
     timeout_sec: Optional[int] = None,
     managed_approved: bool = False,
     tenant_id: str = "",
+    caller: Optional[Dict[str, str]] = None,
 ):
     """执行工作流并以 SSE 推送 start / delta / tool / end / error。
 
@@ -1962,7 +2000,7 @@ async def workflow_stream(
         """事件发射回调：将 (事件名, 数据) 放入队列，由 SSE 生成器消费。"""
         await queue.put((event, data))
 
-    runner = WorkflowRunner(definition, emit, managed_approved=managed_approved, tenant_id=tenant_id)
+    runner = WorkflowRunner(definition, emit, managed_approved=managed_approved, tenant_id=tenant_id, caller=caller)
 
     async def producer() -> None:
         """后台生产者任务：执行工作流并将 start / end / error 事件写入队列。"""
@@ -2067,6 +2105,7 @@ async def preview_llm_node(
     node_id: str,
     inputs: Optional[Dict[str, Any]] = None,
     *, managed_approved: bool = False, tenant_id: str = "",
+    caller: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """预览指定 LLM 节点的最终输入（不调用大模型、不产生外部写操作）。
 
@@ -2089,7 +2128,7 @@ async def preview_llm_node(
     异常：
         AIError: 节点不存在或不是 LLM 节点（60005）。
     """
-    runner = WorkflowRunner(definition, _noop_emit, managed_approved=managed_approved, tenant_id=tenant_id)
+    runner = WorkflowRunner(definition, _noop_emit, managed_approved=managed_approved, tenant_id=tenant_id, caller=caller)
     target = runner.node_map.get(str(node_id))
     if not target:
         raise AIError(ERR_WORKFLOW_FAILED, f"节点不存在：{node_id}")
