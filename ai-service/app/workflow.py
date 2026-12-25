@@ -1022,11 +1022,9 @@ class WorkflowRunner:
             # 普通 LLM 节点：由 _build_llm_request 统一装配上下文（上游本体/知识库/Skill）与模型解析
             req = self._build_llm_request(node, state)
             facts = req["related"]
-            if facts and (facts["status"] != "ok" or len(facts.get("deviceCounts", {})) > 1):
-                # 直接展示澄清、缺数据以及混合设备清单，避免模型把油机等统称为备电设备。
-                content = facts["answer"]
-                if facts["status"] == "ok":
-                    content += "\n\n" + "\n".join(f"- {line}" for line in facts["evidence"])
+            if facts and (facts["status"] != "ok" or facts.get("directAnswer")):
+                # 澄清、缺数据及容易混淆类型或归属的结果均采用图谱直接生成的回答。
+                content = facts.get("directAnswer") or facts["answer"]
                 await self.emit("delta", {"node_id": node_id, "content": content})
                 return {"content": content, "modelSource": "ontology",
                         "contextSources": req["contextSources"]}, updates
