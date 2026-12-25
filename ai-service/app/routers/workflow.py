@@ -41,6 +41,8 @@ async def run_workflow(req: WorkflowRunRequest):
         run_id=req.run_id,
         trace_id=req.trace_id,
         timeout_sec=req.timeout_sec,
+        managed_approved=req.managed_approved,
+        tenant_id=req.tenant_id,
     )
 
 
@@ -56,7 +58,10 @@ async def preview_workflow_llm(req: WorkflowPreviewRequest):
         contextSources、contextCounts、warnings 的结果字典。
     """
     try:
-        result = await preview_llm_node(req.definition, req.node_id, req.inputs)
+        result = await preview_llm_node(
+            req.definition, req.node_id, req.inputs,
+            managed_approved=req.managed_approved, tenant_id=req.tenant_id,
+        )
         return {"code": 0, "trace_id": req.trace_id or "", **result}
     except AIError as exc:
         return {"code": exc.code, "message": exc.message, "trace_id": req.trace_id or ""}
@@ -82,4 +87,6 @@ async def resume_workflow(req: WorkflowResumeRequest):
         thread_id=req.thread_id,
         run_id=req.run_id,
         trace_id=req.trace_id,
+        managed_approved=req.managed_approved,
+        tenant_id=req.tenant_id,
     )

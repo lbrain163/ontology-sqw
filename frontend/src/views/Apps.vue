@@ -7,7 +7,7 @@
         <div class="page-desc">基于本体与 Agent 能力封装业务应用：应用广场、设备告警六步研判、场景配置与 DSL 编译（一键生成 API 定义 / SPARQL / Agent 图）、本体 API 目录。</div>
       </div>
       <div class="page-actions">
-        <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
+        <button class="btn btn-sm" :disabled="loading" @click="loadModel(); loadAll()">{{ loading ? '刷新中...' : '刷新' }}</button>
         <button class="btn btn-sm btn-primary" @click="openAppModal()">＋ 新建应用</button>
       </div>
     </div>
@@ -30,10 +30,11 @@
               <span>设备告警研判 · 六步证据链分析</span>
               <span class="sub">LLM + 本体/规则证据链动态生成 · 告警信号 → 性能分析 → 拓扑关联 → 规则匹配 → 根因推理 → 处置建议</span>
             </div>
+            <ManagedNotice :model="managedModel" scene="judge" />
             <div class="filter-bar" style="margin-bottom: 12px; background: #fff">
               <label>设备名称 / 编号</label>
               <input v-model="judgeDevice" class="txt w280" placeholder="如 油机 DG003 / 光伏逆变器 PV-0088 / 储能柜 ESS-02" @keydown.enter="runJudge" />
-              <button class="btn btn-primary" :disabled="judgeLoading" @click="runJudge">{{ judgeLoading ? '研判中...' : '开始研判' }}</button>
+              <button class="btn btn-primary" :disabled="judgeLoading || managedModel === null" @click="runJudge">{{ judgeLoading ? '研判中...' : '开始研判' }}</button>
               <span class="muted fs12">快速选择：</span>
               <span v-for="q in judgeQuick" :key="q" class="quick-chip" @click="judgeQuickPick(q)">{{ q }}</span>
             </div>
@@ -325,12 +326,13 @@
         </div>
         <div class="field">
           <label>绑定推理模型</label>
-          <select v-model="appForm.model">
+          <input v-if="managedModel" class="txt" :value="managedModel + '（服务端托管）'" readonly />
+          <select v-else v-model="appForm.model">
             <option value="">默认（环境变量 LLM_MODEL）</option>
             <option v-for="m in modelOptions" :key="m.id" :value="m.name">{{ m.name }}（{{ m.provider }}）</option>
           </select>
         </div>
-        <div class="field full">
+        <div v-if="!managedModel" class="field full">
           <label>启用工具（不选默认全部已启用工具）</label>
           <div class="check-grid">
             <label v-for="t in enabledTools" :key="t.id" class="check-item">
@@ -402,7 +404,9 @@
               <div style="min-width: 0">
                 <div class="bold ellipsis" style="color: var(--text)">{{ chatApp?.name }}</div>
                 <div class="fs12 muted ellipsis">
-                  {{ chatApp?.desc }} · 知识空间 {{ (chatApp?.config?.spaceIds || []).length || '全部' }} · 工具 {{ (chatApp?.config?.tools || []).length || '默认' }} · 模型 {{ chatApp?.config?.model || '默认' }}
+                  {{ chatApp?.desc }} · 知识空间 {{ (chatApp?.config?.spaceIds || []).length || '全部' }}
+                  <template v-if="managedModel"> · {{ managedModel }}</template>
+                  <template v-else> · 工具 {{ (chatApp?.config?.tools || []).length || '默认' }} · 模型 {{ chatApp?.config?.model || '默认' }}</template>
                 </div>
               </div>
             </div>
@@ -427,7 +431,7 @@
                   <div class="session-meta">{{ s.messageCount || 0 }} 条 · {{ formatTime(s.updatedAt) }}</div>
                   <div class="session-actions" @click.stop>
                     <button class="btn btn-xs" @click="renameAppSession(s)">重命名</button>
-                    <button class="btn btn-xs btn-danger" @click="removeAppSession(s)">删除</button>
+                    <button class="btn btn-xs btn-danger" :disabled="chatStreaming" @click="removeAppSession(s)">删除</button>
                   </div>
                 </div>
                 <div v-if="!appSessions.length" class="fs12 muted" style="padding: 10px 4px">暂无历史会话，发送问题后自动保存</div>
@@ -438,49 +442,21 @@
               <div class="drawer-body" ref="chatBodyEl">
                 <div v-if="!chatMessages.length" class="empty" style="padding: 40px 12px">
                   {{ chatApp?.category }} · {{ chatApp?.name }}<br />
-                  输入业务问题开始对话，可调用绑定知识空间、工具与 Skills，历史会话自动持久化。<br />
-                  <span class="muted">回答由大模型生成，未配置 LLM 环境变量时会返回 6xxxx 错误提示。</span>
+                  <template v-if="managedModel">提问后将自动检索已审核的知识片段，结合应用提示词与技能生成回答。</template>
+                  <template v-else>输入业务问题开始对话，可调用绑定知识空间、工具与 Skills。</template><br />
+                  <span class="muted">回答将自动保存到当前会话。</span>
                 </div>
                 <div v-for="(m, i) in chatMessages" :key="m.id || i" class="msg" :class="m.role === 'user' ? 'user' : ''">
                   <div class="msg-avatar">{{ m.role === 'user' ? '我' : 'AI' }}</div>
-                  <div class="msg-bubble">
-                    <template v-if="m.role === 'assistant'">
-                      <div v-if="m.skills && m.skills.length" class="skill-hit-row">
-                        <span class="fs12 muted">命中 Skill：</span>
-                        <span v-for="sk in m.skills" :key="sk.name" class="skill-chip" :title="sk.effect">{{ sk.name }}</span>
-                      </div>
-                      <div v-if="m.toolCalls && m.toolCalls.length" class="tool-call-list">
-                        <div v-for="tc in m.toolCalls" :key="tc.id || tc.name" class="tool-call-card" :class="tc.status">
-                          <div class="row-between">
-                            <span class="bold fs12">{{ tc.displayName || tc.name }}</span>
-                            <span class="tag" :class="tc.status === 'completed' ? 'green' : tc.status === 'failed' ? 'red' : 'yellow'">
-                              {{ tc.status === 'completed' ? '已完成' : tc.status === 'failed' ? '失败' : '执行中' }}
-                            </span>
-                          </div>
-                          <div class="fs12 muted" style="margin-top: 2px">
-                            {{ tc.toolType === 'mcp' ? 'MCP' : '内置工具' }}
-                            <template v-if="tc.server"> · {{ tc.server }}</template>
-                            <template v-if="tc.elapsedMs"> · {{ tc.elapsedMs }}ms</template>
-                          </div>
-                          <div v-if="tc.error" class="tool-detail" style="color: var(--red)">错误：{{ tc.error }}</div>
-                          <div v-else-if="tc.result" class="tool-detail">结果：{{ shortJson(tc.result) }}</div>
-                        </div>
-                      </div>
-                    </template>
-                    <template v-if="m.role === 'assistant' && m.error">
-                      <span style="color: var(--red)">{{ m.error }}</span>
-                    </template>
-                    <template v-else>
-                      {{ m.content }}<span v-if="m.streaming" class="muted">▍</span>
-                    </template>
-                  </div>
+                  <AgentBubble :message="m" />
                 </div>
               </div>
               <div class="drawer-foot">
+                <ManagedNotice :model="managedModel" />
                 <div class="chat-input-row">
                   <textarea v-model="chatInput" :disabled="chatStreaming" placeholder="输入问题，Enter 发送，Shift+Enter 换行" @keydown.enter.exact.prevent="sendChat"></textarea>
                   <button v-if="chatStreaming" class="btn btn-danger" @click="stopChat">停止</button>
-                  <button v-else class="btn btn-primary" :disabled="!chatInput.trim()" @click="sendChat">发送</button>
+                  <button v-else class="btn btn-primary" :disabled="!chatInput.trim() || managedModel === null" @click="sendChat">发送</button>
                 </div>
               </div>
             </div>
@@ -496,7 +472,12 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
-import { sseRequest } from '../utils/sse'
+import AgentBubble from '../components/AgentBubble.vue'
+import ManagedNotice from '../components/ManagedNotice.vue'
+import { useManagedModel } from '../utils/managedModel'
+import { useAgentChat } from '../utils/agentChat'
+
+const { managedModel, loadModel } = useManagedModel()
 
 // 全量加载中标记（禁用刷新按钮）与表单提交中标记
 const loading = ref(false)
@@ -523,18 +504,8 @@ const modelOptions = computed(() => models.value.filter((m) => m.on && m.role !=
 // 将时间字符串截取为 MM-DD HH:mm 形式用于会话列表展示
 function formatTime(v: any) {
   if (!v) return ''
-  const s = String(v)
+  const s = String(v).replace('T', ' ')
   return s.length > 16 ? s.slice(5, 16) : s
-}
-
-// 将工具调用结果序列化为字符串并截断至 200 字符，用于工具调用卡片摘要展示
-function shortJson(v: any) {
-  try {
-    const text = typeof v === 'string' ? v : JSON.stringify(v)
-    return text.length > 200 ? text.slice(0, 200) + '...' : text
-  } catch {
-    return String(v)
-  }
 }
 
 // 应用卡片默认配色盘（应用未配置颜色时按索引循环取色）
@@ -611,6 +582,7 @@ const selectedJudgeStep = computed(() => {
 
 // 点击快捷示例设备：填入设备并立即发起研判
 function judgeQuickPick(q: string) {
+  if (judgeLoading.value) return
   judgeDevice.value = q
   runJudge()
 }
@@ -618,6 +590,7 @@ function judgeQuickPick(q: string) {
 // 发起设备告警研判：POST /api/apps/alarm-judge 获取六步证据链结果，默认选中第一步；
 // 失败时清空结果并提示错误
 async function runJudge() {
+  if (judgeLoading.value || managedModel.value === null) return
   if (!judgeDevice.value.trim()) {
     ElMessage.warning('请输入设备名称或设备编号')
     return
@@ -720,12 +693,14 @@ async function removeApp(app: any) {
   }
 }
 
-// 打开应用：研判类应用滚动到告警研判区并自动发起研判；对话类应用打开对话抽屉
+// 打开应用：研判类应用滚动到告警研判区；对话类应用打开对话抽屉
 function openApp(app: any) {
   if (app.kind === 'judge') {
     activeTab.value = 'apps'
-    judgeDevice.value = '油机 DG003'
-    runJudge()
+    if (managedModel.value === '') {
+      judgeDevice.value = '油机 DG003'
+      runJudge()
+    }
     nextTick(() => judgeRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
   } else {
     openChat(app)
@@ -733,96 +708,11 @@ function openApp(app: any) {
 }
 
 // ==================== 应用对话 ====================
-// 对话抽屉状态：显隐、当前应用、消息列表、输入框内容、流式生成标记、消息容器引用、
-// 历史会话列表、当前会话 ID，以及用于中断 SSE 的 AbortController
-const chatOpen = ref(false)
-const chatApp = ref<any>(null)
-const chatMessages = ref<any[]>([])
-const chatInput = ref('')
-const chatStreaming = ref(false)
-const chatBodyEl = ref<HTMLElement | null>(null)
-const appSessions = ref<any[]>([])
-const currentAppSessionId = ref<number>(0)
-let chatAbort: AbortController | null = null
-
-// 对话消息容器滚动到底部
-function scrollChat() {
-  nextTick(() => {
-    if (chatBodyEl.value) chatBodyEl.value.scrollTop = chatBodyEl.value.scrollHeight
-  })
-}
-
-// 加载指定应用的历史会话列表（agentType=app），失败时置空
-async function loadAppSessions(app: any) {
-  if (!app?.id) return
-  try {
-    appSessions.value = (await http.get('/api/agent/sessions', { agentType: 'app', agentId: app.id })) || []
-  } catch {
-    appSessions.value = []
-  }
-}
-
-// 打开应用对话抽屉：重置消息与当前会话，并加载该应用的历史会话列表
-function openChat(app: any) {
-  chatApp.value = app
-  chatMessages.value = []
-  chatInput.value = ''
-  currentAppSessionId.value = 0
-  appSessions.value = []
-  chatOpen.value = true
-  loadAppSessions(app)
-}
-
-// 关闭对话抽屉：若仍在流式生成则中止 SSE 请求
-function closeChat() {
-  if (chatStreaming.value) {
-    chatAbort?.abort()
-    chatStreaming.value = false
-    chatAbort = null
-  }
-  chatOpen.value = false
-}
-
-// 停止生成：中止 SSE 请求，并把最后一条空的流式助手消息标记为「已停止生成」
-function stopChat() {
-  chatAbort?.abort()
-  chatAbort = null
-  chatStreaming.value = false
-  const last = chatMessages.value[chatMessages.value.length - 1]
-  if (last && last.role === 'assistant' && last.streaming) {
-    last.streaming = false
-    if (!last.content && !last.error) last.content = '（已停止生成）'
-  }
-}
-
-// 新建会话：流式生成中禁止操作；清空当前会话 ID、消息与输入框
-function newAppSession() {
-  if (chatStreaming.value) return
-  currentAppSessionId.value = 0
-  chatMessages.value = []
-  chatInput.value = ''
-}
-
-// 切换历史会话：加载该会话的消息记录（含工具调用与命中 Skills）并回填到消息列表
-async function openAppSession(s: any) {
-  if (chatStreaming.value) return
-  try {
-    const res = await http.get(`/api/agent/sessions/${s.id}/messages`)
-    currentAppSessionId.value = s.id
-    chatMessages.value = (res?.messages || []).map((m: any) => ({
-      id: m.id,
-      role: m.role,
-      content: m.content || '',
-      toolCalls: m.toolCalls || [],
-      skills: m.skills || [],
-      error: m.error || '',
-      streaming: false,
-    }))
-    scrollChat()
-  } catch (e: any) {
-    ElMessage.error(e?.message || '会话加载失败')
-  }
-}
+const {
+  chatOpen, agent: chatApp, chatMessages, chatInput, chatStreaming, chatBodyEl, sessions: appSessions,
+  currentSessionId: currentAppSessionId, loadSessions: loadAppSessions, openChat, closeChat, stopChat,
+  newSession: newAppSession, openSession: openAppSession, sendChat,
+} = useAgentChat('app', managedModel, loadAll)
 
 // 重命名会话：弹窗输入新标题后 PUT /api/agent/sessions/{id}，成功后刷新会话列表
 async function renameAppSession(s: any) {
@@ -863,119 +753,6 @@ async function removeAppSession(s: any) {
     if (chatApp.value) await loadAppSessions(chatApp.value)
   } catch (e: any) {
     ElMessage.error(e?.message || '删除失败')
-  }
-}
-
-// 合并工具调用状态到助手消息：按 id/name 查找已有调用项并更新，否则追加新项
-function mergeAppToolCall(msg: any, data: any) {
-  const list = Array.isArray(msg.toolCalls) ? [...msg.toolCalls] : []
-  const id = data?.id || data?.name || 'tool'
-  const idx = list.findIndex((x: any) => (x.id || x.name) === id)
-  const item = {
-    id,
-    name: data?.name || '',
-    displayName: data?.displayName || data?.name || '',
-    toolType: data?.toolType || 'builtin',
-    server: data?.server || '',
-    status: data?.status || 'running',
-    arguments: data?.arguments,
-    result: data?.result,
-    elapsedMs: data?.elapsed_ms ?? data?.elapsedMs ?? 0,
-    error: data?.error || '',
-  }
-  if (idx >= 0) list[idx] = { ...list[idx], ...item }
-  else list.push(item)
-  msg.toolCalls = list
-}
-
-// 合并命中的 Skills 到助手消息：按 name 去重追加
-function mergeAppSkills(msg: any, list: any[]) {
-  if (!Array.isArray(list) || !list.length) return
-  const existing = Array.isArray(msg.skills) ? [...msg.skills] : []
-  for (const sk of list) {
-    if (!existing.some((x: any) => x.name === sk.name)) existing.push(sk)
-  }
-  msg.skills = existing
-}
-
-// 发送对话消息：构造最近 6 条历史消息作为上下文，通过 SSE 调用 /api/apps/{id}/chat；
-// 依次处理 start（获取会话 ID）/ delta（增量拼接内容）/ skill（命中 Skills）/ tool（工具调用）/ end（最终内容与工具结果）/ error 事件
-async function sendChat() {
-  const question = chatInput.value.trim()
-  if (!question || chatStreaming.value || !chatApp.value) return
-  chatInput.value = ''
-  const history = chatMessages.value
-    .filter((m) => m.content && !m.streaming && !m.error)
-    .slice(-6)
-    .map((m) => ({ role: m.role, content: m.content }))
-  chatMessages.value.push({ role: 'user', content: question })
-  chatMessages.value.push({ role: 'assistant', content: '', streaming: true, error: '', toolCalls: [], skills: [] })
-  const idx = chatMessages.value.length - 1
-  scrollChat()
-  chatStreaming.value = true
-  chatAbort = new AbortController()
-  try {
-    const payload: any = { question, history }
-    if (currentAppSessionId.value) payload.sessionId = currentAppSessionId.value
-    await sseRequest(
-      `/api/apps/${chatApp.value.id}/chat`,
-      payload,
-      (event, data) => {
-        const msg = chatMessages.value[idx]
-        if (!msg) return
-        if (event === 'start') {
-          if (data?.sessionId) currentAppSessionId.value = Number(data.sessionId)
-        } else if (event === 'delta') {
-          msg.content += data?.content || ''
-          scrollChat()
-        } else if (event === 'skill') {
-          mergeAppSkills(msg, data?.skills || [])
-        } else if (event === 'tool') {
-          mergeAppToolCall(msg, data)
-          scrollChat()
-        } else if (event === 'end') {
-          if (data?.content) msg.content = data.content
-          if (Array.isArray(data?.toolCalls)) {
-            for (const tc of data.toolCalls) {
-              mergeAppToolCall(msg, {
-                id: tc.id,
-                name: tc.name,
-                displayName: tc.displayName,
-                toolType: tc.toolType,
-                server: tc.server,
-                status: tc.status,
-                arguments: tc.arguments,
-                result: tc.result,
-                elapsed_ms: tc.elapsedMs,
-                error: tc.error,
-              })
-            }
-          }
-          if (Array.isArray(data?.skills)) mergeAppSkills(msg, data.skills)
-          msg.streaming = false
-          scrollChat()
-        } else if (event === 'error') {
-          if (data?.sessionId) currentAppSessionId.value = Number(data.sessionId)
-          msg.streaming = false
-          msg.error = data?.message || '应用对话失败'
-          scrollChat()
-        }
-      },
-      chatAbort.signal,
-    )
-  } catch (e: any) {
-    const msg = chatMessages.value[idx]
-    if (msg && msg.streaming) {
-      msg.streaming = false
-      msg.error = e?.message || '应用对话失败'
-    }
-  } finally {
-    const msg = chatMessages.value[idx]
-    if (msg && msg.streaming) msg.streaming = false
-    chatStreaming.value = false
-    chatAbort = null
-    if (chatApp.value) await loadAppSessions(chatApp.value)
-    loadAll()
   }
 }
 
@@ -1200,44 +977,6 @@ onMounted(loadAll)
   min-width: 0;
   display: flex;
   flex-direction: column;
-}
-.tool-call-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-.tool-call-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 7px 9px;
-  background: #faf9ff;
-}
-.tool-call-card.failed {
-  border-color: #f3c1c3;
-  background: #fff7f7;
-}
-.tool-detail {
-  font-size: 11.5px;
-  color: var(--text-2);
-  margin-top: 4px;
-  word-break: break-all;
-  white-space: pre-wrap;
-}
-.skill-hit-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 6px;
-}
-.skill-chip {
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 10px;
-  background: #efe9ff;
-  color: var(--primary);
-  cursor: help;
 }
 .multi-select {
   min-height: 72px;

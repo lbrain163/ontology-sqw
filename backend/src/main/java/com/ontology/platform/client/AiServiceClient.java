@@ -79,10 +79,11 @@ public class AiServiceClient {
 
     /** 普通 JSON 请求使用的 RestTemplate（全局共享 Bean）。 */
     private final RestTemplate restTemplate;
-    private final RestTemplate indexClient = vectorClient(55_000);
-    private final RestTemplate recallClient = vectorClient(25_000);
+    private final RestTemplate indexClient = timedClient(55_000);
+    private final RestTemplate recallClient = timedClient(30_000);
+    private final RestTemplate judgeClient = timedClient(95_000);
 
-    private static RestTemplate vectorClient(int readTimeout) {
+    private static RestTemplate timedClient(int readTimeout) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(3_000);
         factory.setReadTimeout(readTimeout);
@@ -179,7 +180,8 @@ public class AiServiceClient {
             HttpEntity<String> entity = new HttpEntity<>(MAPPER.writeValueAsString(body), contextHeaders(MediaType.APPLICATION_JSON));
             RestTemplate client = switch (path) {
                 case "/api/ai/kb/index" -> indexClient;
-                case "/api/ai/recall" -> recallClient;
+                case "/api/ai/recall", "/api/ai/workflow/preview" -> recallClient;
+                case "/api/ai/alarm/judge" -> judgeClient;
                 default -> restTemplate;
             };
             ResponseEntity<String> response = client.exchange(url(path), HttpMethod.POST, entity, String.class);

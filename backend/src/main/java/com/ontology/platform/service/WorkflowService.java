@@ -979,27 +979,16 @@ public class WorkflowService {
         // 2.1 解析 Skill 节点绑定的 skillIds 为完整 Skill 对象，供 ai-service 按配置精确匹配
         enrichSkillBindings(definition);
         // 3. 补齐输入上下文与模型/向量配置
-        Map<String, Object> inputs = JsonUtil.asMap(body.get("inputs"));
-        if (inputs == null) {
-            inputs = new LinkedHashMap<>();
-        }
+        Map<String, Object> inputs = workflowInputs(body);
         if (JsonUtil.str(inputs, "question").isEmpty()) {
             inputs.put("question", "请分析当前告警并给出处置建议");
-        }
-        if (!inputs.containsKey("model_config")) {
-            inputs.put("model_config", modelConfigService.resolveForAgent(JsonUtil.str(inputs, "model")));
-        }
-        if (!inputs.containsKey("model_configs")) {
-            inputs.put("model_configs", modelConfigService.usableConfigs());
-        }
-        if (!inputs.containsKey("embedding_config")) {
-            inputs.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
         }
         if (!inputs.containsKey("tenantId")) {
             inputs.put("tenantId", ContextUtil.tenantId());
         }
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("definition", definition);
+        sandbox.authorizeManagedQa(payload);
+        payload.put("definition", sandbox.managedInputs(definition));
         payload.put("node_id", nodeId);
         payload.put("inputs", inputs);
         payload.put("trace_id", ContextUtil.traceId());
@@ -1130,7 +1119,33 @@ public class WorkflowService {
         }
     }
 
+    /** 预览和试运行共用模型解析与输入清理，外部连接只允许用于自托管。 */
+    private Map<String, Object> workflowInputs(Map<String, Object> body) {
+        Map<String, Object> inputs = sandbox.managedInputs(JsonUtil.asMap(body.get("inputs")));
+        if (sandbox.enabled()) {
+            sandbox.removeRuntimeConnections(inputs);
+            inputs.put("tenantId", ContextUtil.tenantId());
+            inputs.put("tenant_id", ContextUtil.tenantId());
+            if (sandbox.managedQa()) inputs.put("model", PublicSandbox.MANAGED_MODEL);
+            return inputs;
+        }
+        if (!inputs.containsKey("model_config")) {
+            inputs.put("model_config", modelConfigService.resolveForAgent(JsonUtil.str(inputs, "model")));
+        }
+        if (!inputs.containsKey("model_configs")) {
+            inputs.put("model_configs", modelConfigService.usableConfigs());
+        }
+        if (!inputs.containsKey("embedding_config")) {
+            inputs.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
+        }
+        return inputs;
+    }
+
     public long runStream(Map<String, Object> body, OutputStream out) {
+        return runStream(body, out, true);
+    }
+
+    private long runStream(Map<String, Object> body, OutputStream out, boolean interactive) {
         long defId = JsonUtil.lng(body, "defId", 0);
         Map<String, Object> definition = JsonUtil.asMap(body.get("definition"));
         if (definition.isEmpty()) {
@@ -1165,21 +1180,7 @@ public class WorkflowService {
         }
         // 解析 Skill 节点绑定的 skillIds 为完整 Skill 对象（试运行/定时触发均走此处，保证与预览一致）
         enrichSkillBindings(definition);
-        Map<String, Object> inputs = JsonUtil.asMap(body.get("inputs"));
-        if (inputs == null) {
-            inputs = new LinkedHashMap<>();
-        }
-        sandbox.removeRuntimeConnections(inputs);
-        // 自托管时保留调用方显式提供的模型配置。
-        if (!inputs.containsKey("model_config")) {
-            inputs.put("model_config", modelConfigService.resolveForAgent(JsonUtil.str(inputs, "model")));
-        }
-        if (!inputs.containsKey("model_configs")) {
-            inputs.put("model_configs", modelConfigService.usableConfigs());
-        }
-        if (!inputs.containsKey("embedding_config")) {
-            inputs.put("embedding_config", modelConfigService.defaultEmbeddingConfig());
-        }
+        Map<String, Object> inputs = workflowInputs(body);
         String triggerType = JsonUtil.str(body, "triggerType", "手动触发");
         int retryCount = JsonUtil.intVal(body, "retryCount", 0);
         int timeoutSec = JsonUtil.intVal(body, "timeoutSec", 0);
@@ -1198,7 +1199,7 @@ public class WorkflowService {
         String threadId = "wf-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         final Long finalVersionId = versionId;
         final Long finalDefId = defId > 0 ? defId : null;
-        final Map<String, Object> finalDefinition = definition;
+        final Map<String, Object> finalDefinition = sandbox.managedInputs(definition);
         final int finalRetryCount = retryCount;
         final Map<String, Object> finalInputs = inputs;
         // 创建运行实例（状态：运行中），获取自增 runId
@@ -1228,6 +1229,7 @@ public class WorkflowService {
         long runId = kh.getKey() == null ? 0 : kh.getKey().longValue();
         // 组装发往 ai-service 的执行载荷
         Map<String, Object> payload = new LinkedHashMap<>();
+        if (interactive) sandbox.authorizeManagedQa(payload);
         payload.put("definition", finalDefinition);
         payload.put("inputs", inputs);
         payload.put("thread_id", threadId);
@@ -1582,7 +1584,8 @@ public class WorkflowService {
         Map<String, Object> resumeDefinition = JsonUtil.parseMap(graphJson);
         enrichSkillBindings(resumeDefinition);
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("definition", resumeDefinition);
+        sandbox.authorizeManagedQa(payload);
+        payload.put("definition", sandbox.managedInputs(resumeDefinition));
         payload.put("thread_id", threadId);
         payload.put("decision", decision);
         payload.put("run_id", runCode);
@@ -1781,7 +1784,8 @@ public class WorkflowService {
             }
             long runId = 0;
             try {
-                runId = runStream(body, new ByteArrayOutputStream());
+                // 异步调度和事件触发不能通过填写 triggerType 等参数获得页面问答的模型授权。
+                runId = runStream(body, new ByteArrayOutputStream(), false);
             } catch (Exception e) {
                 log.warn("workflow {} triggered run attempt {} failed: {}", defId, attempt, e.getMessage());
             }

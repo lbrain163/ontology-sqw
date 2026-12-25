@@ -124,7 +124,8 @@ export async function sseRequest(
       const { value, done } = await reader.read()
       if (done) break
       // 流式解码，并统一换行为 \n，便于按 \n\n 切分事件块
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+      // CR 和 LF 可能落入不同网络分包，拼接后再统一换行。
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
       // 循环消费缓冲区中所有完整的事件块
       let idx = buffer.indexOf('\n\n')
       while (idx >= 0) {

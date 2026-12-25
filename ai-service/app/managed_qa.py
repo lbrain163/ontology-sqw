@@ -1,7 +1,8 @@
-"""公开沙箱的专用知识问答。只能访问内网中继的两个固定接口。"""
+"""公开沙箱内仅经受控中继执行知识问答、智能体及工作流对话。"""
 
 import json
 import math
+import re
 from typing import AsyncIterator
 
 import httpx
@@ -16,6 +17,17 @@ MAX_TEXT = 1000
 MAX_HITS = 10
 MIN_SCORE = 0.35
 MAX_SCORE_GAP = 0.12
+
+# 只允许传入业务文本，拒绝提示词或工作流变量中明显的凭据。
+_CREDENTIAL = re.compile(
+    r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9._-]{12,}|"
+    r"""(?:api[_-]?key|access[_-]?token|password|client[_-]?secret|authorization)["']?\s*[:=]\s*["']?[^\s"',}]{4,}"""
+)
+
+
+def check_public_text(text: str) -> None:
+    if _CREDENTIAL.search(text):
+        raise AIError(ERR_SANDBOX_RESTRICTED, "输入包含疑似凭据，请移除敏感信息后重试。")
 
 
 def _client() -> httpx.AsyncClient:
@@ -49,6 +61,8 @@ def _padded(vector: list) -> list[float]:
 async def embed(texts: list[str]) -> list[list[float]]:
     if not 1 <= len(texts) <= 20 or any(not t.strip() or len(t) > MAX_TEXT for t in texts):
         raise AIError(ERR_MODEL_CALL_FAILED, "每次最多向量化 20 段文本，每段须为 1 至 1000 字。")
+    for text in texts:
+        check_public_text(text)
     vectors = []
     try:
         async with _client() as client:
@@ -103,10 +117,40 @@ async def answer_events(req: RagAskRequest, hits: list[dict]) -> AsyncIterator[d
             if item.role in ("user", "assistant") and item.content[:800].strip()
         ],
     }
+    async for event in _stream("/answer", payload):
+        yield event
+
+
+async def chat_events(messages: list[dict], *, purpose: str) -> AsyncIterator[dict]:
+    """只抽取文本对话，角色提示作为业务要求传入，外部模型配置和工具均不透传。"""
+    if not messages or messages[-1].get("role") != "user":
+        raise AIError(ERR_MODEL_CALL_FAILED, "请输入对话内容。")
+    question = messages[-1].get("content")
+    if not isinstance(question, str) or not question.strip() or len(question) > 14000:
+        raise AIError(ERR_MODEL_CALL_FAILED, "对话输入为空或上下文过长，请精简后重试。")
+    instruction = messages[0].get("content") if messages[0].get("role") == "system" else ""
+    if not isinstance(instruction, str) or len(instruction) > 4000:
+        raise AIError(ERR_MODEL_CALL_FAILED, "业务提示词过长，请精简到 4000 字以内。")
+    history = [
+        {"role": turn["role"], "content": turn["content"][:800]}
+        for turn in messages[:-1]
+        if turn.get("role") in ("assistant", "user") and isinstance(turn.get("content"), str)
+        and turn["content"][:800].strip()
+    ][-6:]
+    payload = {"purpose": purpose, "instruction": instruction, "history": history, "question": question}
+    async for event in _stream("/chat", payload):
+        yield event
+
+
+async def _stream(path: str, payload: dict) -> AsyncIterator[dict]:
+    for field in ("instruction", "question"):
+        check_public_text(payload.get(field, ""))
+    for turn in payload["history"]:
+        check_public_text(turn["content"])
     has_text = False
     try:
         async with _client() as client:
-            async with client.stream("POST", "/answer", json=payload) as response:
+            async with client.stream("POST", path, json=payload) as response:
                 _check(response)
                 if response.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-ndjson":
                     raise ValueError("unexpected content type")

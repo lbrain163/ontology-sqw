@@ -915,8 +915,9 @@ public class AgentService {
         String agentType = JsonUtil.str(body, "agentType", "biz");
         long agentId = JsonUtil.lng(body, "agentId", 0);
         String title = JsonUtil.str(body, "title", "新会话");
-        String model = JsonUtil.str(body, "model");
-        String configJson = body.get("config") == null ? null : JsonUtil.toJson(body.get("config"));
+        String model = sandbox.managedQa() ? PublicSandbox.MANAGED_MODEL : JsonUtil.str(body, "model");
+        Object config = sandbox.managedQa() ? sandbox.managedInputs(JsonUtil.asMap(body.get("config"))) : body.get("config");
+        String configJson = config == null ? null : JsonUtil.toJson(config);
         long id = insertSession(agentType, agentId, title, model, configJson);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT s.*, 0 AS msg_count, '' AS last_content FROM agent_session s WHERE s.id = ?", id);
@@ -1143,6 +1144,10 @@ public class AgentService {
         String toolType = JsonUtil.str(obj, "toolType", "builtin");
         String server = JsonUtil.str(obj, "server", "");
         String status = JsonUtil.str(obj, "status", "running");
+        if (sandbox.managedQa() && "kb_search".equals(name) && "completed".equals(status)) {
+            enrichDocumentNames(obj);
+            rawData = JsonUtil.toJson(obj);
+        }
         String argsJson = JsonUtil.toJson(obj.get("arguments"));
         String resultJson = JsonUtil.toJson(obj.get("result"));
         String error = JsonUtil.str(obj, "error", "");
@@ -1198,6 +1203,29 @@ public class AgentService {
             toolSummary.set(idx, item);
         }
         return rawData;
+    }
+
+    /** 一次查询补齐当前租户的引用名称，同步用于 SSE、工具明细及会话回放。 */
+    private void enrichDocumentNames(Map<String, Object> event) {
+        Map<String, Object> result = JsonUtil.asMap(event.get("result"));
+        List<Map<String, Object>> hits = JsonUtil.listOfMaps(result.get("hits"));
+        List<Long> ids = hits.stream().map(h -> JsonUtil.lng(h, "docId", 0)).filter(id -> id > 0).distinct().toList();
+        if (ids.isEmpty()) return;
+        List<Object> args = new ArrayList<>();
+        args.add(ContextUtil.tenantId());
+        args.addAll(ids);
+        String params = String.join(",", Collections.nCopies(ids.size(), "?"));
+        List<Map<String, Object>> docs = jdbc.queryForList(
+                "SELECT d.id, d.name FROM kb_doc d JOIN kb_space s ON d.space_id = s.id " +
+                        "WHERE s.tenant_id = ? AND d.id IN (" + params + ")", args.toArray());
+        Map<Long, String> names = new LinkedHashMap<>();
+        for (Map<String, Object> doc : docs) names.put(JsonUtil.lng(doc, "id", 0), JsonUtil.str(doc, "name"));
+        for (Map<String, Object> hit : hits) {
+            String name = names.get(JsonUtil.lng(hit, "docId", 0));
+            if (name != null) hit.put("docName", name);
+        }
+        result.put("hits", hits);
+        event.put("result", result);
     }
 
     // ==================== 智能体对话 ====================
@@ -1256,17 +1284,18 @@ public class AgentService {
         String agentType = JsonUtil.str(body, "agentType", "biz");
         long agentId = JsonUtil.lng(body, "agentId", 0);
         String agentName = JsonUtil.str(body, "agentName", "业务智能体");
+        boolean managed = sandbox.managedQa();
         String systemPrompt = JsonUtil.str(body, "systemPrompt");
         Long workflowDefId = null;
         Long workflowVersionId = null;
         Map<String, Object> workflowDefinition = null;
         // 运行时配置：以 config 对象为底，再用顶层选择器字段覆盖
         Map<String, Object> runtimeConfig = new LinkedHashMap<>();
-        if (body.get("config") instanceof Map<?, ?>) {
-            runtimeConfig.putAll(JsonUtil.asMap(body.get("config")));
+        if (body.get("config") instanceof Map<?, ?> && !(managed && "biz".equals(agentType) && agentId > 0)) {
+            runtimeConfig.putAll(sandbox.managedInputs(JsonUtil.asMap(body.get("config"))));
         }
         for (String key : List.of("spaceIds", "tools", "skills", "mcpIds", "model", "topK", "kbTopK")) {
-            if (body.containsKey(key)) {
+            if (body.containsKey(key) && !(managed && agentId > 0)) {
                 runtimeConfig.put(key, body.get(key));
             }
         }
@@ -1274,10 +1303,11 @@ public class AgentService {
         // 业务智能体：用数据库中的智能体配置补全未显式提供的运行时配置
         if ("biz".equals(agentType) && agentId > 0) {
             List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM biz_agent WHERE id = ?", agentId);
+            if (managed && rows.isEmpty()) throw new BusinessException(43206, "业务智能体不存在");
             if (!rows.isEmpty()) {
                 Map<String, Object> agent = rows.get(0);
                 agentName = String.valueOf(agent.get("name"));
-                if (systemPrompt.isEmpty()) {
+                if (managed || systemPrompt.isEmpty()) {
                     systemPrompt = String.valueOf(agent.get("system_prompt") == null ? "" : agent.get("system_prompt"));
                 }
                 if (!runtimeConfig.containsKey("tools")) {
@@ -1374,6 +1404,10 @@ public class AgentService {
         }
 
         // 模型名规范化：默认/default 视为空，走默认模型解析
+        if (managed) {
+            runtimeConfig.put("model", PublicSandbox.MANAGED_MODEL);
+            runtimeConfig.remove("mcpIds");
+        }
         String model = JsonUtil.str(runtimeConfig, "model");
         if ("默认".equals(model) || "default".equalsIgnoreCase(model)) {
             model = "";
@@ -1384,9 +1418,9 @@ public class AgentService {
             kbTopK = 5;
         }
         // 解析模型配置：所选模型（或默认）配置、全部可用模型集合、默认 Embedding 配置
-        Map<String, Object> selectedModelConfig = modelConfigService.resolveForAgent(model);
-        Map<String, Object> modelConfigs = modelConfigService.usableConfigs();
-        Map<String, Object> embeddingConfig = modelConfigService.defaultEmbeddingConfig();
+        Map<String, Object> selectedModelConfig = sandbox.enabled() ? null : modelConfigService.resolveForAgent(model);
+        Map<String, Object> modelConfigs = sandbox.enabled() ? Map.of() : modelConfigService.usableConfigs();
+        Map<String, Object> embeddingConfig = sandbox.enabled() ? null : modelConfigService.defaultEmbeddingConfig();
 
         // 工作流编排智能体：加载绑定的发布版本图定义并校验
         if (workflowDefId != null && workflowDefId > 0) {
@@ -1407,17 +1441,20 @@ public class AgentService {
             sessionId = insertSession(agentType, agentId, title, model, JsonUtil.toJson(runtimeConfig));
         } else {
             List<Map<String, Object>> sessionRows = jdbc.queryForList(
-                    "SELECT id FROM agent_session WHERE id = ? AND tenant_id = ? AND user_id = ?",
-                    sessionId, ContextUtil.tenantId(), ContextUtil.userId());
+                    "SELECT id FROM agent_session WHERE id = ? AND tenant_id = ? AND user_id = ? AND agent_type = ? AND agent_id = ?",
+                    sessionId, ContextUtil.tenantId(), ContextUtil.userId(), agentType, agentId);
             if (sessionRows.isEmpty()) {
                 throw new BusinessException(43208, "会话不存在");
             }
-            jdbc.update("UPDATE agent_session SET updated_at = NOW() WHERE id = ?", sessionId);
+            jdbc.update("UPDATE agent_session SET updated_at = NOW(), model = ? WHERE id = ?", model, sessionId);
         }
 
         // 历史消息（数据库持久化优先）：已有会话取最近 12 条，新会话取请求体最近 10 条
         List<Map<String, Object>> history = new ArrayList<>();
-        if (!newSession) {
+        if (managed) {
+            // 托管模式只接受数据库中同一会话的完整问答对，排除失败、断流和客户端伪造的历史。
+            if (!newSession) history = completedHistory(sessionId);
+        } else if (!newSession) {
             List<Map<String, Object>> msgRows = jdbc.queryForList(
                     "SELECT role, content FROM agent_message WHERE session_id = ? ORDER BY id ASC", sessionId);
             int start = Math.max(0, msgRows.size() - 12);
@@ -1472,13 +1509,16 @@ public class AgentService {
         payload.put("tools", toolPayload);
         payload.put("skills", skillPayload);
         payload.put("space_ids", spaceIds);
-        payload.put("mcp_servers", mcpPayload);
         payload.put("model", model);
-        payload.put("model_config", selectedModelConfig);
-        payload.put("model_configs", modelConfigs);
-        payload.put("embedding_config", embeddingConfig);
+        if (!sandbox.enabled()) {
+            payload.put("mcp_servers", mcpPayload);
+            payload.put("model_config", selectedModelConfig);
+            payload.put("model_configs", modelConfigs);
+            payload.put("embedding_config", embeddingConfig);
+        }
         payload.put("kb_top_k", kbTopK);
         payload.put("tenant_id", ContextUtil.tenantId());
+        sandbox.authorizeManagedQa(payload);
         payload.put("trace_id", traceId);
 
         StringBuilder assistantContent = new StringBuilder();
@@ -1567,6 +1607,7 @@ public class AgentService {
                                 ? assistantReasoning.toString() : String.valueOf(obj.get("reasoning"));
                         updateAssistantMessage(aid, content, reasoning, toolSummary, skills, finalModel, finalTraceId, "");
                         endHandled.set(true);
+                        if (managed) obj.put("toolCalls", toolSummary);
                         obj.put("sessionId", sid);
                         obj.put("messageId", aid);
                         obj.put("agentId", finalAgentId);
@@ -1597,11 +1638,29 @@ public class AgentService {
         // 兜底：流结束但未收到 end/error 事件时，用已累积内容更新占位 assistant 消息
         if (!endHandled.get() && !errorHandled.get()) {
             updateAssistantMessage(assistantMsgId, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
-                    new ArrayList<>(skillsSummary), model, traceId, "");
+                    new ArrayList<>(skillsSummary), model, traceId, "问答连接中断，未收到完整回答");
         }
         // 刷新会话更新时间并写入对话审计日志
         jdbc.update("UPDATE agent_session SET updated_at = NOW() WHERE id = ?", sessionId);
-        auditService.log("智能体对话", agentName, "成功", question.length() > 40 ? question.substring(0, 40) : question);
+        auditService.log("智能体对话", agentName, endHandled.get() && !errorHandled.get() ? "成功" : "失败",
+                question.length() > 40 ? question.substring(0, 40) : question);
+    }
+
+    private List<Map<String, Object>> completedHistory(long sessionId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT role, content, error_msg, trace_id FROM agent_message WHERE session_id = ? ORDER BY id DESC LIMIT 6",
+                sessionId);
+        List<Map<String, Object>> history = new ArrayList<>();
+        for (int i = rows.size() - 1; i > 0; i--) {
+            Map<String, Object> q = rows.get(i), a = rows.get(i - 1);
+            if (!"user".equals(q.get("role")) || !"assistant".equals(a.get("role"))
+                    || !JsonUtil.str(q, "trace_id").equals(JsonUtil.str(a, "trace_id"))
+                    || !JsonUtil.str(a, "error_msg").isBlank()
+                    || JsonUtil.str(q, "content").isBlank() || JsonUtil.str(a, "content").isBlank()) continue;
+            history.add(Map.of("role", "user", "content", q.get("content")));
+            history.add(Map.of("role", "assistant", "content", a.get("content")));
+        }
+        return history;
     }
 
     /**
@@ -1682,12 +1741,15 @@ public class AgentService {
         inputs.put("history", history);
         inputs.put("skills", skillPayload);
         inputs.put("tools", toolPayload);
-        inputs.put("mcp_servers", mcpPayload);
-        inputs.put("model_config", selectedModelConfig);
-        inputs.put("model_configs", modelConfigs);
-        inputs.put("embedding_config", embeddingConfig);
+        if (!sandbox.enabled()) {
+            inputs.put("mcp_servers", mcpPayload);
+            inputs.put("model_config", selectedModelConfig);
+            inputs.put("model_configs", modelConfigs);
+            inputs.put("embedding_config", embeddingConfig);
+        }
         inputs.put("spaceIds", spaceIds);
         inputs.put("space_ids", spaceIds);
+        inputs.put("kbTopK", kbTopK);
         inputs.put("model", model);
         inputs.put("systemPrompt", systemPrompt);
         inputs.put("agentId", agentId);
@@ -1697,7 +1759,9 @@ public class AgentService {
 
         // 发往 ai-service /api/ai/workflow/run 的执行载荷
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("definition", workflowDefinition);
+        sandbox.authorizeManagedQa(payload);
+        final Map<String, Object> finalWorkflowDefinition = sandbox.managedInputs(workflowDefinition);
+        payload.put("definition", finalWorkflowDefinition);
         payload.put("inputs", inputs);
         payload.put("thread_id", threadId);
         payload.put("run_id", runCode);
@@ -1723,7 +1787,6 @@ public class AgentService {
         final String finalRunCode = runCode;
         final String finalThreadId = threadId;
         final long finalWorkflowDefId = workflowDefId;
-        final Map<String, Object> finalWorkflowDefinition = workflowDefinition;
 
         AiServiceClient.SseEventHandler handler = (event, data) -> {
             try {
@@ -1738,6 +1801,7 @@ public class AgentService {
                         obj.put("agentId", finalAgentId);
                         obj.put("agentType", finalAgentType);
                         obj.put("messageId", aid);
+                        if (sandbox.managedQa()) obj.put("model", finalModel);
                         obj.put("runId", finalRunId);
                         obj.put("runCode", finalRunCode);
                         return JsonUtil.toJson(obj);
@@ -1806,9 +1870,8 @@ public class AgentService {
                         }
                         String mappedJson = JsonUtil.toJson(mapped);
                         // 映射后的事件复用工具调用持久化逻辑
-                        handleToolEvent(mapped, mappedJson, sid, aid, finalAgentType, finalAgentId,
+                        return handleToolEvent(mapped, mappedJson, sid, aid, finalAgentType, finalAgentId,
                                 toolDbIds, toolSummary, toolIndex);
-                        return mappedJson;
                     }
                     // 结束事件：提取最终内容并回填消息与运行状态
                     case "end": {
@@ -1849,6 +1912,10 @@ public class AgentService {
                         obj.put("runId", finalRunId);
                         obj.put("runCode", finalRunCode);
                         obj.put("workflowDefId", finalWorkflowDefId);
+                        if (sandbox.managedQa()) {
+                            obj.put("model", finalModel);
+                            obj.put("toolCalls", toolSummary);
+                        }
                         obj.put("reasoning", assistantReasoning.toString());
                         return JsonUtil.toJson(obj);
                     }
@@ -1884,7 +1951,8 @@ public class AgentService {
         }
         // 刷新会话更新时间并写入对话审计日志
         jdbc.update("UPDATE agent_session SET updated_at = NOW() WHERE id = ?", sessionId);
-        auditService.log("编排智能体对话", agentName, "成功", question.length() > 40 ? question.substring(0, 40) : question);
+        auditService.log("编排智能体对话", agentName, endHandled.get() && !errorHandled.get() ? "成功" : "失败",
+                question.length() > 40 ? question.substring(0, 40) : question);
     }
 
     /**

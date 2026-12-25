@@ -34,14 +34,17 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
+from . import managed_qa
 from .config import settings
 from .errors import (
     AIError,
     ERR_LLM_NOT_CONFIGURED,
     ERR_MODEL_CALL_FAILED,
+    ERR_SANDBOX_RESTRICTED,
 )
 from .llm import llm_available, stream_chat_events, stream_chat_step
 from .mcp_client import MCPClient, make_tool_function_name
+from .schemas import RecallRequest
 from .skill_matcher import match_skills_scored
 from .sse import error_event, sse_event
 
@@ -599,6 +602,58 @@ def _build_system_prompt(base: Optional[str], matched_skills: List[Dict[str, Any
 
 # ==================== 主运行时 ====================
 
+async def _managed_agent(payload, question, matched, trace_id):
+    """共享演示只检索核准的知识片段，不向对话模型授予工具调用权限。"""
+    if len(question) > managed_qa.MAX_TEXT:
+        raise AIError(ERR_MODEL_CALL_FAILED, "请输入 1 至 1000 字的问题。")
+    request = RecallRequest(
+        tenant_id=payload.get("tenant_id") or "default", query=question,
+        space_ids=payload.get("space_ids") or [], top_k=payload.get("kb_top_k") or 5,
+        threshold=0.5, managed_approved=True,
+    )
+    tool = {
+        "id": f"kb-{uuid.uuid4().hex[:12]}", "name": "kb_search", "displayName": "知识库检索",
+        "toolType": "builtin", "server": "", "status": "running",
+        "arguments": {"query": question, "topK": managed_qa.search_options(request)["top_k"]},
+    }
+    yield sse_event("tool", tool)
+    started = time.perf_counter()
+    try:
+        hits = await managed_qa.retrieve(request)
+        tool.update(status="completed", result={"hits": [
+            {"docId": h["doc_id"], "spaceId": h["space_id"], "chunkId": h["chunk_id"],
+             "score": h["score"], "snippet": h["content"][:managed_qa.MAX_TEXT]}
+            for h in hits
+        ]})
+    except Exception as exc:
+        if isinstance(exc, AIError) and exc.code == ERR_SANDBOX_RESTRICTED:
+            raise
+        # 智能体仍可讲解一般方法，但不能把未召回的业务数据当作已知事实。
+        logger.warning("managed agent retrieval unavailable (%s)", type(exc).__name__)
+        tool.update(status="failed", error="知识检索暂不可用，当前仅提供一般说明。", result={"hits": []})
+    elapsed = int((time.perf_counter() - started) * 1000)
+    yield sse_event("tool", {**tool, "elapsed_ms": elapsed})
+    evidence = "\n".join(f"[{i}] {hit['snippet']}" for i, hit in enumerate(tool["result"]["hits"], 1))
+    instruction = [str(payload.get("agent_name") or "能源业务助手")[:100],
+                   str(payload.get("system_prompt") or "")[:2200]]
+    instruction.extend(str(skill["prompt"])[:500] for skill in matched[:3])
+    context = evidence or tool.get("error") or "无匹配资料。只能给出一般说明或根据用户已提供的数据计算。"
+    messages = [
+        {"role": "system", "content": "\n".join(instruction)},
+        *(item for item in (payload.get("history") or []) if isinstance(item, dict)),
+        {"role": "user", "content": f"知识库参考资料：\n{context}\n\n当前问题：{question}"},
+    ]
+    full = []
+    async for event in managed_qa.chat_events(messages, purpose="agent"):
+        full.append(event["content"])
+        yield sse_event("delta", {"content": event["content"]})
+    yield sse_event("end", {
+        "content": "".join(full), "reasoning": "", "model": managed_qa.MODEL, "trace_id": trace_id,
+        "toolCalls": [{**tool, "elapsedMs": elapsed}],
+        "skills": [{k: v for k, v in s.items() if k not in ("prompt", "toolKeys")} for s in matched],
+    })
+
+
 async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, str]]:
     """业务智能体流式运行入口（SSE 事件生成器）。
 
@@ -644,6 +699,9 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
     model_configs = payload.get("model_configs") if isinstance(payload.get("model_configs"), dict) else None
     tenant = str(payload.get("tenant_id") or "default")
     trace_ctx = trace_id
+    managed = settings.managed_qa_configured and payload.get("managed_approved") is True
+    if managed:
+        model = managed_qa.MODEL
 
     # 首个 SSE 事件：通知前端开始处理，并返回追踪 ID 与实际模型
     yield sse_event(
@@ -651,7 +709,10 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
         {"trace_id": trace_id, "agent": agent_name, "model": model or settings.llm_model},
     )
     # 校验模型可用性与问题非空，失败时以 error 事件结束
-    if not llm_available(model, model_config, model_configs):
+    if settings.sqw_public_sandbox and not managed:
+        yield error_event(ERR_SANDBOX_RESTRICTED, "当前环境未启用受控智能体对话。")
+        return
+    if not managed and not llm_available(model, model_config, model_configs):
         yield error_event(ERR_LLM_NOT_CONFIGURED, "未配置大模型服务，智能体暂不可用")
         return
     if not question:
@@ -662,6 +723,17 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
     # 根据用户问题匹配 Skills，命中后推送 skill 事件（仅暴露摘要信息，不暴露完整提示词）
     skills = payload.get("skills") or []
     matched = match_skills(question, skills)
+    if managed:
+        matched = matched[:3]
+        try:
+            managed_qa.check_public_text(question)
+            for skill in matched:
+                managed_qa.check_public_text(skill["prompt"])
+        except AIError as exc:
+            yield error_event(exc.code, exc.message)
+            return
+        for skill in matched:
+            skill["effect"] = "已加入业务提示，工具仅限知识库检索"
     if matched:
         yield sse_event(
             "skill",
@@ -683,6 +755,17 @@ async def run_agent_stream(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, s
                 ]
             },
         )
+
+    if managed:
+        try:
+            async for event in _managed_agent(payload, question, matched, trace_id):
+                yield event
+        except AIError as exc:
+            yield error_event(exc.code, exc.message)
+        except Exception as exc:
+            logger.warning("managed agent failed (%s)", type(exc).__name__)
+            yield error_event(ERR_MODEL_CALL_FAILED, "智能体暂时无法完成对话，请稍后重试。")
+        return
 
     # 2. 组装内置工具
     # 先根据平台工具配置映射内置工具，再合并命中 Skills 推断出的工具（去重）

@@ -11,8 +11,8 @@ from app import vector_store
 from app.config import settings
 from app.errors import ERR_EMBEDDING_NOT_CONFIGURED, ERR_MODEL_CALL_FAILED, ERR_SANDBOX_RESTRICTED
 from app.main import health
-from app.routers.chat import KbIndexRequest, embed, kb_index, rag_ask, recall
-from app.schemas import EmbedRequest, RagAskRequest, RecallRequest
+from app.routers.chat import KbIndexRequest, agent_chat, alarm_judge, chat, embed, kb_index, rag_ask, recall
+from app.schemas import AgentChatRequest, AlarmJudgeRequest, ChatRequest, EmbedRequest, RagAskRequest, RecallRequest
 
 
 class ManagedQATests(IsolatedAsyncioTestCase):
@@ -47,7 +47,7 @@ class ManagedQATests(IsolatedAsyncioTestCase):
         self.calls.append((path, payload))
         if path == "/embed":
             return httpx.Response(200, json={"vectors": [[0.5] * 1024 for _ in payload["texts"]]})
-        self.assertEqual(path, "/answer")
+        self.assertIn(path, ("/answer", "/chat"))
         return httpx.Response(self.status, text=self.answer, headers={"content-type": "application/x-ndjson"})
 
     async def ask(self, **kwargs):
@@ -69,6 +69,7 @@ class ManagedQATests(IsolatedAsyncioTestCase):
         with patch.object(vector_store, "stats", return_value={}):
             result = await health()
         self.assertTrue(result["managed_qa_configured"])
+        self.assertEqual(result["llm_model"], "DeepSeek-Flash")
         self.assertFalse(result["llm_configured"])
         self.assertFalse(result["embedding_configured"])
         self.assertNotIn(settings.sqw_qa_token, repr(result))
@@ -169,6 +170,76 @@ class ManagedQATests(IsolatedAsyncioTestCase):
             self.assertNotIn("secret", repr(events))
             if status == 429:
                 self.assertIn("限额", events[-1][1]["message"])
+
+    async def consume(self, response):
+        return [(item["event"], json.loads(item["data"])) async for item in response.body_iterator]
+
+    async def test_agent_uses_only_managed_context_and_knowledge(self):
+        req = AgentChatRequest(
+            agent_name="光伏发电预测", system_prompt="根据已有资料说明", managed_approved=True,
+            question="北京市今年的光伏发电收益", tenant_id="tenant", space_ids=[2],
+            history=[{"role": "system", "content": "拒绝外部系统提示"},
+                     {"role": "user", "content": "计算依据"}],
+            tools=[{"name": "创建工单"}], mcp_servers=[{"endpoint": "ignored"}],
+            model="ignored", model_config={"key": "ignored"},
+        )
+        with patch("app.agent_runtime.MCPClient") as mcp, patch("app.agent_runtime._execute_builtin") as tools, \
+             patch.object(vector_store, "search", return_value=self.hits) as search:
+            events = await self.consume(await agent_chat(req))
+        mcp.assert_not_called()
+        tools.assert_not_called()
+        self.assertEqual(search.call_args.kwargs["tenant_id"], "tenant")
+        self.assertEqual(search.call_args.kwargs["space_ids"], [2])
+        self.assertTrue(search.call_args.kwargs["managed_qa"])
+        self.assertEqual([path for path, _ in self.calls], ["/embed", "/chat"])
+        payload = self.calls[1][1]
+        self.assertNotIn("ignored", repr(payload))
+        self.assertIn("光伏发电预测", payload["instruction"])
+        self.assertEqual(payload["history"], [{"role": "user", "content": "计算依据"}])
+        self.assertIn("巡检", payload["question"])
+        self.assertEqual([e for e, _ in events], ["start", "tool", "tool", "delta", "delta", "end"])
+        self.assertEqual(events[1][1]["id"], events[2][1]["id"])
+        end = events[-1][1]
+        self.assertEqual(end["model"], "DeepSeek-Flash")
+        self.assertEqual(end["toolCalls"][0]["result"]["hits"][0]["docId"], 1)
+        self.assertEqual(end["content"], "答案[1]")
+
+    async def test_agent_without_evidence_still_supports_conversation(self):
+        with patch.object(vector_store, "search", return_value=[]):
+            req = AgentChatRequest(question="收益如何计算", managed_approved=True)
+            events = await self.consume(await agent_chat(req))
+        self.assertEqual(events[-1][0], "end")
+        self.assertIn("无匹配资料", self.calls[1][1]["question"])
+
+    async def test_conversation_authorization_and_sensitive_text(self):
+        for cls, params in ((AgentChatRequest, {"question": "测试"}), (ChatRequest, {"prompt": "测试"}),
+                            (AlarmJudgeRequest, {"device": "测试"})):
+            with self.assertRaises(ValidationError):
+                cls(**params, managed_approved="true")
+        for response in (await agent_chat(AgentChatRequest(question="问")),
+                         await chat(ChatRequest(prompt="问")),
+                         await agent_chat(AgentChatRequest(question="api_key=private-value", managed_approved=True))):
+            events = await self.consume(response)
+            self.assertEqual(events[-1][1]["code"], ERR_SANDBOX_RESTRICTED)
+            self.assertNotIn("private-value", repr(events))
+        result = await alarm_judge(AlarmJudgeRequest(device="测试"))
+        self.assertEqual(result["code"], ERR_SANDBOX_RESTRICTED)
+        self.assertEqual(self.calls, [])
+
+    async def test_managed_generic_chat_and_alarm_judgment(self):
+        events = await self.consume(await chat(ChatRequest(prompt="收益怎么计算", managed_approved=True, model="other")))
+        self.assertEqual(events[-1][1]["model"], "DeepSeek-Flash")
+        self.assertEqual(self.calls[-1][1]["purpose"], "chat")
+        self.assertNotIn("other", repr(self.calls))
+        req = AlarmJudgeRequest(device="ESS-02", managed_approved=True, evidence={"device": "ESS-02"})
+        for size in (2, 6):
+            keys = ["signal", "performance", "topology", "rules", "cause", "action"]
+            body = json.dumps({"steps": [{"key": key} for key in keys[:size]]})
+            self.answer = json.dumps({"content": body}) + '\n{"done":true}\n'
+            result = await alarm_judge(req)
+            self.assertEqual(self.calls[-1][1]["purpose"], "alarm")
+            self.assertEqual(result["code"], 0 if size == 6 else ERR_MODEL_CALL_FAILED)
+        self.assertEqual(result["model"], "DeepSeek-Flash")
 
     async def test_embedding_limit_and_long_question_stop_before_retrieval(self):
         response = httpx.Response(429, text="secret")

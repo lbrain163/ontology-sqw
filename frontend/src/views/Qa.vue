@@ -155,7 +155,7 @@
         <!-- 底部输入区：文本域（Enter 发送 / Shift+Enter 换行）+ 发送或停止生成按钮 + 当前检索配置提示 -->
         <div class="chat-input-box">
           <div v-if="stats.managedQa" class="managed-notice">
-            仅可提交公开示例。硅基流动将处理检索问题，MiniMax 将处理问题、当前会话的相关历史及命中片段。
+            仅可提交公开示例。硅基流动将处理检索问题，MiniMax 的 {{ stats.managedModel || 'DeepSeek-Flash' }} 将处理问题、当前会话的相关历史及命中片段。
           </div>
           <div class="chat-input-row">
             <textarea

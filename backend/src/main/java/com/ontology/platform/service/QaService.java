@@ -429,6 +429,7 @@ public class QaService {
         result.put("down", (down == null ? 0 : down) + 3);
         result.put("sessions", (sessions == null ? 0 : sessions) + 12);
         result.put("managedQa", sandbox.managedQa());
+        if (sandbox.managedQa()) result.put("managedModel", PublicSandbox.MANAGED_MODEL);
         // 满意度：基础 90 分，按真实点赞数最多上浮 8 分
         double satisfaction = 90.0 + Math.min(8.0, (up == null ? 0 : up) * 0.5);
         result.put("satisfaction", Math.round(satisfaction * 10) / 10.0);

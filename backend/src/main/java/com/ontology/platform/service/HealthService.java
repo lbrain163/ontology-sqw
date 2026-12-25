@@ -6,6 +6,7 @@ import com.ontology.platform.client.FusekiClient;
 import com.ontology.platform.client.MinioClientService;
 import com.ontology.platform.client.TikaClient;
 import com.ontology.platform.client.VectorJdbc;
+import com.ontology.platform.config.PublicSandbox;
 import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -61,6 +62,7 @@ public class HealthService {
     private final TikaClient tikaClient;
     /** AI 服务客户端，用于探测 ai-service 健康接口。 */
     private final AiServiceClient aiServiceClient;
+    private final PublicSandbox sandbox;
     /** 固定 7 线程的探测线程池（对应 7 个组件），线程数不足时任务会排队。 */
     private final ExecutorService executor = Executors.newFixedThreadPool(7);
 
@@ -77,7 +79,7 @@ public class HealthService {
      */
     public HealthService(JdbcTemplate jdbc, StringRedisTemplate redisTemplate, FusekiClient fusekiClient,
                          VectorJdbc vectorJdbc, MinioClientService minioService, TikaClient tikaClient,
-                         AiServiceClient aiServiceClient) {
+                         AiServiceClient aiServiceClient, PublicSandbox sandbox) {
         this.jdbc = jdbc;
         this.redisTemplate = redisTemplate;
         this.fusekiClient = fusekiClient;
@@ -85,6 +87,7 @@ public class HealthService {
         this.minioService = minioService;
         this.tikaClient = tikaClient;
         this.aiServiceClient = aiServiceClient;
+        this.sandbox = sandbox;
     }
 
     /**
@@ -142,12 +145,7 @@ public class HealthService {
             return "解析服务可用";
         }));
         // 7. ai-service：读取 /health 中的模型与 Embedding 配置状态
-        futures.add(probe("ai-service", "AI 服务（模型/向量）", () -> {
-            JsonNode node = aiServiceClient.getJson("/health");
-            boolean llm = node.path("llm_configured").asBoolean(false);
-            boolean emb = node.path("embedding_configured").asBoolean(false);
-            return "模型：" + (llm ? "已配置" : "未配置") + " · Embedding：" + (emb ? "已配置" : "未配置");
-        }));
+        futures.add(probe("ai-service", "AI 服务（模型/向量）", () -> modelDetail(aiServiceClient.getJson("/health"))));
 
         List<Map<String, Object>> components = new ArrayList<>();
         boolean allUp = true;
@@ -171,6 +169,21 @@ public class HealthService {
         result.put("time", LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")));
         result.put("components", components);
         return result;
+    }
+
+    /** 健康检查只核对配置，不触发计费的模型请求。 */
+    String modelDetail(JsonNode node) {
+        boolean managed = node.path("managed_qa_configured").asBoolean(false);
+        if (sandbox.managedQa() != managed) {
+            return "受控问答未就绪，请核对后端和 AI 服务授权配置";
+        }
+        if (managed) {
+            return "受控对话 " + node.path("llm_model").asText(PublicSandbox.MANAGED_MODEL)
+                    + " 已配置 · 向量 " + node.path("embedding_model").asText("BAAI/bge-m3") + " 已配置";
+        }
+        boolean llm = node.path("llm_configured").asBoolean(false);
+        boolean emb = node.path("embedding_configured").asBoolean(false);
+        return "模型：" + (llm ? "已配置" : "未配置") + " · Embedding：" + (emb ? "已配置" : "未配置");
     }
 
     /**
