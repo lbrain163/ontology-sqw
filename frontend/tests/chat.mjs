@@ -100,12 +100,14 @@ try {
     }
   }
   await page.goto(origin + '/workbench')
-  await page.getByText('问答节点', { exact: true }).first().click()
+  await page.locator('.wb-entry').filter({ hasText: def.name }).click()
+  await page.locator('.wb-canvas').getByText('问答节点', { exact: true }).click()
   await button('预览最终 Prompt').click()
   await button('模型信息').click()
   await page.getByText('MiniMax（服务端托管）').waitFor()
   await page.locator('.modal-close').click()
-  await button('▶ 试运行').click()
+  await button('试问').click()
+  await page.locator('.trial-drawer').getByRole('button', { name: '高级输入（JSON）' }).click()
   await page.locator('.modal-box .managed-notice').getByText(/DeepSeek-Flash/).waitFor()
   await button('开始运行').click()
   await page.getByText('测试回答', { exact: true }).waitFor()

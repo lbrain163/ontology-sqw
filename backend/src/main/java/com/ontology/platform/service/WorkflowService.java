@@ -1,5 +1,7 @@
 package com.ontology.platform.service;
 
+import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -140,6 +142,23 @@ public class WorkflowService {
 
     // ==================== 图定义 ====================
 
+    /** V2 种子数据中的提示词换行曾被 MySQL 解转义，仅在白板读取旧图时兼容，不改写原文。 */
+    private static Map<String, Object> readCanvasGraph(String json) {
+        Map<String, Object> graph = JsonUtil.parseMap(json);
+        if (graph == null) return Map.of();
+        if (!graph.isEmpty() || (!json.contains("\n") && !json.contains("\r"))) return graph;
+        // Jackson 的兼容选项会放过所有控制字符，因此先排除换行以外的控制字符。
+        if (json.chars().anyMatch(c -> c < 32 && c != '\n' && c != '\r')) return graph;
+        try {
+            return MAPPER.readerForMapOf(Object.class)
+                    .with(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readValue(json);
+        } catch (IOException invalidGraph) {
+            return graph;
+        }
+    }
+
     /**
      * 查询工作流定义列表。
      * <p>
@@ -170,13 +189,13 @@ public class WorkflowService {
             m.put("desc", r.get("description"));
             m.put("description", r.get("description"));
             m.put("status", r.get("status"));
-            m.put("graph", JsonUtil.parseMap(String.valueOf(r.get("graph_json") == null ? "" : r.get("graph_json"))));
+            m.put("graph", readCanvasGraph(JsonUtil.str(r, "graph_json")));
             m.put("graphJson", r.get("graph_json"));
             m.put("runsCount", r.get("runs_count"));
             m.put("latestVersion", r.get("latest_version") == null ? "" : r.get("latest_version"));
             m.put("latestVersionId", r.get("latest_version_id"));
             m.put("draftChanged", r.get("latest_version_id") != null
-                    && !m.get("graph").equals(JsonUtil.parseMap(JsonUtil.str(r, "published_graph"))));
+                    && !m.get("graph").equals(readCanvasGraph(JsonUtil.str(r, "published_graph"))));
             addReferences(m, references.getOrDefault(JsonUtil.lng(r, "id", 0), List.of()));
             m.put("scheduleCron", r.get("schedule_cron") == null ? "" : r.get("schedule_cron"));
             m.put("scheduleEnabled", r.get("schedule_enabled") != null && ((Number) r.get("schedule_enabled")).intValue() == 1);
@@ -221,7 +240,7 @@ public class WorkflowService {
         m.put("desc", r.get("description"));
         m.put("status", r.get("status"));
         // graph_json 解析为结构化图定义
-        m.put("graph", JsonUtil.parseMap(String.valueOf(r.get("graph_json") == null ? "" : r.get("graph_json"))));
+        m.put("graph", readCanvasGraph(JsonUtil.str(r, "graph_json")));
         m.put("scheduleCron", r.get("schedule_cron") == null ? "" : r.get("schedule_cron"));
         m.put("scheduleEnabled", r.get("schedule_enabled") != null && ((Number) r.get("schedule_enabled")).intValue() == 1);
         m.put("scheduleInputs", JsonUtil.parseMap(String.valueOf(r.get("schedule_inputs_json") == null ? "" : r.get("schedule_inputs_json"))));
@@ -689,7 +708,7 @@ public class WorkflowService {
                 "v.published_agent_id, a.name AS agent_name FROM wf_version v " +
                 "LEFT JOIN biz_agent a ON a.id = v.published_agent_id WHERE v.id = ? AND v.def_id = ?",
                 versionId, defId);
-        Map<String, Object> result = versionMap(row);
+        Map<String, Object> result = versionMap(row, JsonUtil.parseMap(JsonUtil.str(row, "graph_json")));
         result.put("agentId", row.get("published_agent_id"));
         result.put("agentName", JsonUtil.str(row, "agent_name"));
         result.put("agentVersion", row.get("published_agent_id") == null ? "" : row.get("version"));
@@ -798,10 +817,10 @@ public class WorkflowService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id, def_id, version, status, note, DATE_FORMAT(published_at, '%Y-%m-%d %H:%i:%s') AS published_at, graph_json " +
                         "FROM wf_version WHERE def_id = ? ORDER BY id DESC", defId);
-        return rows.stream().map(this::versionMap).toList();
+        return rows.stream().map(row -> versionMap(row, readCanvasGraph(JsonUtil.str(row, "graph_json")))).toList();
     }
 
-    private Map<String, Object> versionMap(Map<String, Object> row) {
+    private Map<String, Object> versionMap(Map<String, Object> row, Map<String, Object> graph) {
         Map<String, Object> version = new LinkedHashMap<>();
         version.put("id", row.get("id"));
         version.put("defId", row.get("def_id"));
@@ -809,7 +828,7 @@ public class WorkflowService {
         version.put("status", row.get("status"));
         version.put("note", row.get("note"));
         version.put("publishedAt", row.get("published_at"));
-        version.put("graph", JsonUtil.parseMap(JsonUtil.str(row, "graph_json")));
+        version.put("graph", graph);
         return version;
     }
 

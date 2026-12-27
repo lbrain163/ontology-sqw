@@ -43,6 +43,41 @@ class WorkflowBindingTest {
     }
 
     @Test
+    void canvasReadsLegacyStoragePromptWithoutChangingPublishedVersionOrGlobalJsonParsing() {
+        var expected = Map.of("nodes", List.of(Map.of("id", "e3", "type", "llm",
+                "config", Map.of("userPrompt", "输入：{{input}}\n参考资料：{{input}}"))), "edges", List.of());
+        String valid = JsonUtil.toJson(expected);
+        String legacy = valid.replace("\\n", "\n");
+        Map<String, Object> row = Map.of("id", 3L, "graph_json", legacy, "latest_version_id", 7L, "published_graph", legacy);
+        when(db.queryForList(contains("FROM wf_def d LEFT JOIN"))).thenReturn(List.of(row));
+        when(db.queryForList(contains("FROM wf_def d WHERE"), eq(3L))).thenReturn(List.of(row));
+        when(db.queryForList(contains("FROM wf_version WHERE def_id"), eq(3L))).thenReturn(List.of(
+                Map.of("id", 7L, "status", "已发布", "graph_json", legacy),
+                Map.of("id", 6L, "status", "已发布", "graph_json", valid)));
+
+        var card = workflows.listDefs().get(0);
+        var detail = workflows.getDef(3L);
+        assertEquals(expected, card.get("graph"));
+        assertEquals(legacy, card.get("graphJson"));
+        assertEquals(false, card.get("draftChanged"));
+        assertEquals(expected, detail.get("graph"));
+        assertEquals(false, detail.get("draftChanged"));
+        var versions = JsonUtil.listOfMaps(detail.get("versions"));
+        assertEquals(expected, versions.get(0).get("graph"));
+        assertEquals(expected, versions.get(1).get("graph"));
+        assertTrue(JsonUtil.parseMap(legacy).isEmpty());
+    }
+
+    @Test
+    void canvasDoesNotAcceptOtherControlCharactersOrBrokenGraphs() {
+        when(db.queryForList(contains("FROM wf_version WHERE def_id"), eq(3L))).thenReturn(List.of(
+                Map.of("graph_json", "{\"nodes\":[\"a\n\tb\"]}"),
+                Map.of("graph_json", "{\"nodes\":[\"a\nb\""),
+                Map.of("graph_json", "{\"nodes\":[\"a\nb\"]} junk")));
+        for (var version : workflows.versions(3L)) assertEquals(Map.of(), version.get("graph"));
+    }
+
+    @Test
     void relatedNodeRequiresSupportedScopeAndBoundedLimit() {
         Map<String, Object> cfg = new java.util.LinkedHashMap<>();
         cfg.put("mode", "related");

@@ -13,10 +13,7 @@
         <div v-if="!turns.length" class="intro">
           <h3>用当前草稿试问</h3>
           <p>仅用于工作台调试，保留运行记录。发布前不会影响智能体的正式对话。</p>
-          <template v-if="related">
-            <button v-for="q in sampleQuestions" :key="q" class="btn" @click="draft = q; focusInput()">{{ q }}</button>
-          </template>
-          <p v-else>将按当前编排执行所有可达节点。若需传入更多变量，请使用高级输入。</p>
+          <p>将按当前编排执行所有可达节点。若需传入更多变量，请使用高级输入。</p>
         </div>
         <article v-for="(turn,idx) in turns" :key="idx" class="turn">
           <p class="question">{{ turn.question }}</p>
@@ -52,11 +49,10 @@
 import { ref, watch, nextTick } from 'vue'
 import AgentBubble from '../AgentBubble.vue'
 import ManagedNotice from '../ManagedNotice.vue'
-import { sampleQuestions } from './template'
 
 const opened = defineModel<boolean>({ required: true })
 const draft = defineModel<string>('draft', { required: true })
-const props = defineProps<{ title: string; busy: boolean; turns: any[]; model: string | null; related: boolean }>()
+const props = defineProps<{ title: string; busy: boolean; turns: any[]; model: string | null }>()
 const emit = defineEmits<{
   (e: 'send', question: string): void
   (e: 'stop' | 'reset' | 'advanced'): void
