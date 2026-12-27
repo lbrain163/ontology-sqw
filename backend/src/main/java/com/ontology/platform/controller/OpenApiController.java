@@ -6,22 +6,30 @@ import com.ontology.platform.common.JsonUtil;
 import com.ontology.platform.common.SseUtil;
 import com.ontology.platform.service.AgentService;
 import com.ontology.platform.service.AppService;
+import com.ontology.platform.service.OpenAgentService;
 import com.ontology.platform.service.OpenApiKeyService;
 import com.ontology.platform.service.WorkflowService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -29,13 +37,16 @@ import java.util.Map;
  *
  * <p>接口清单：</p>
  * <ul>
+ *   <li>{@code GET /open/v1/agents}：已上线智能体卡片；</li>
+ *   <li>{@code GET /open/v1/sessions}、{@code GET /open/v1/sessions/{id}/messages}：门户客户端的会话及问答；</li>
  *   <li>{@code POST /open/v1/agents/{id}/chat}：外部系统调用业务智能体对话（SSE 流式）；</li>
  *   <li>{@code POST /open/v1/apps/{id}/chat}：外部系统调用智能体应用对话（SSE 流式）；</li>
  *   <li>{@code POST /open/v1/workflows/{eventKey}/trigger}：外部系统按事件标识触发工作流。</li>
  * </ul>
  *
  * <p>鉴权方式：{@code Authorization: Bearer <API Key>} 或 {@code X-API-Key: <API Key>}。
- * 密钥在 {@code /api/open/keys} 中签发，并绑定到唯一的智能体 / 应用 / 工作流事件；
+ * 单目标密钥在 {@code /api/open/keys} 中签发，并绑定到唯一的智能体 / 应用 / 工作流事件。
+ * 门户密钥由服务端配置，只开放已上线业务智能体和门户专用接口。
  * 越权访问其他目标或使用停用 / 过期密钥分别返回 403 / 401 的 JSON 响应（不会进入 SSE 流）。</p>
  *
  * <p>路由说明：路径前缀为 {@code /open/} 而非 {@code /api/}，因此 AuthFilter 不会按 JWT 拦截，
@@ -50,6 +61,7 @@ public class OpenApiController {
 
     /** API Key 鉴权服务。 */
     private final OpenApiKeyService openApiKeyService;
+    private final OpenAgentService openAgents;
     /** 业务智能体服务（智能体对话）。 */
     private final AgentService agentService;
     /** 智能应用服务（应用对话）。 */
@@ -64,13 +76,58 @@ public class OpenApiController {
      * @param agentService      业务智能体服务
      * @param appService        智能应用服务
      * @param workflowService   工作流服务
+     * @param openAgents        智能体目录和会话视图
      */
     public OpenApiController(OpenApiKeyService openApiKeyService, AgentService agentService,
-                             AppService appService, WorkflowService workflowService) {
+                             AppService appService, WorkflowService workflowService, OpenAgentService openAgents) {
         this.openApiKeyService = openApiKeyService;
         this.agentService = agentService;
         this.appService = appService;
         this.workflowService = workflowService;
+        this.openAgents = openAgents;
+    }
+
+    @GetMapping("/agents")
+    public ResponseEntity<ApiResponse<List<OpenAgentService.Card>>> agents(
+            @RequestParam(defaultValue = "") String q, @RequestParam(defaultValue = "") String category,
+            HttpServletRequest request) {
+        return noStore(openAgents.agents(openApiKeyService.agentCatalogScope(request), q, category));
+    }
+
+    @GetMapping("/sessions")
+    public ResponseEntity<ApiResponse<List<OpenAgentService.Session>>> sessions(HttpServletRequest request) {
+        openApiKeyService.requireEnergyClient(request);
+        return noStore(openAgents.sessions());
+    }
+
+    @GetMapping("/sessions/{id}/messages")
+    public ResponseEntity<ApiResponse<List<OpenAgentService.Message>>> messages(
+            @PathVariable long id, HttpServletRequest request) {
+        openApiKeyService.requireEnergyClient(request);
+        return noStore(openAgents.messages(id));
+    }
+
+    private <T> ResponseEntity<ApiResponse<T>> noStore(T data) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(data));
+    }
+
+    @ExceptionHandler({MethodArgumentTypeMismatchException.class, HttpMessageNotReadableException.class})
+    ResponseEntity<ApiResponse<Void>> invalidInput() {
+        return ResponseEntity.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(40000, "请求参数无效"));
+    }
+
+    @ExceptionHandler(BusinessException.class)
+    ResponseEntity<ApiResponse<Void>> business(BusinessException ex) {
+        return ResponseEntity.status(ex.getHttpStatus()).contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(ex.getCode(), ex.getMessage()));
+    }
+
+    @ExceptionHandler(Exception.class)
+    ResponseEntity<ApiResponse<Void>> unavailable(Exception ex) {
+        log.error("Open API request failed", ex);
+        return ResponseEntity.internalServerError().contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(50000, "开放接口暂时不可用"));
     }
 
     /**
@@ -85,21 +142,25 @@ public class OpenApiController {
     public ResponseEntity<StreamingResponseBody> agentChat(@PathVariable long id,
                                                            @RequestBody(required = false) Map<String, Object> body,
                                                            HttpServletRequest request) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        boolean energy;
         try {
             // 1. 鉴权 + 校验密钥是否绑定到该智能体 + 切换租户上下文 + 记录审计
             Map<String, Object> key = openApiKeyService.authenticate(request);
             openApiKeyService.verifyTarget(key, "agent", id);
             openApiKeyService.applyContext(request, key);
+            energy = OpenApiKeyService.isEnergyKey(key);
+            if (energy) {
+                payload.putAll(openAgents.chatInput(id, body));
+            } else if (body != null) {
+                payload.putAll(body);
+            }
             openApiKeyService.logCall(key, "/open/v1/agents/" + id + "/chat", "agentId=" + id);
         } catch (BusinessException e) {
             // 鉴权失败在进入 SSE 之前以标准 JSON + HTTP 状态码返回，便于外部系统处理
             return errorResponse(e);
         }
         // 2. 组装与页面内业务智能体对话一致的请求体（补充 agentId / agentType）
-        Map<String, Object> payload = new LinkedHashMap<>();
-        if (body != null) {
-            payload.putAll(body);
-        }
         payload.put("agentId", id);
         payload.put("agentType", "biz");
         // 3. 以 SSE 流式返回，流内异常转换为 error 事件
@@ -107,10 +168,10 @@ public class OpenApiController {
             try {
                 agentService.chatStream(payload, out);
             } catch (BusinessException e) {
-                SseUtil.writeError(out, e.getCode(), e.getMessage());
+                SseUtil.writeError(out, e.getCode(), energy ? "智能体暂时无法回答，请稍后重试" : e.getMessage());
             } catch (Exception e) {
                 log.error("open agent chat failed", e);
-                SseUtil.writeError(out, 50000, "智能体对话失败：" + e.getMessage());
+                SseUtil.writeError(out, 50000, energy ? "智能体对话失败" : "智能体对话失败：" + e.getMessage());
             }
         };
         return SseUtil.response(stream);

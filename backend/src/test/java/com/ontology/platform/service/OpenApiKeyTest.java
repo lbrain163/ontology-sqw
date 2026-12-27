@@ -21,6 +21,7 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -35,7 +36,7 @@ import static org.mockito.Mockito.*;
 class OpenApiKeyTest {
     private final JdbcTemplate db = mock(JdbcTemplate.class);
     private final AuditService audit = mock(AuditService.class);
-    private final OpenApiKeyService service = new OpenApiKeyService(db, audit);
+    private final OpenApiKeyService service = new OpenApiKeyService(db, audit, "");
     private MockHttpServletRequest contextRequest;
 
     @BeforeEach
@@ -149,6 +150,69 @@ class OpenApiKeyTest {
         Map<String, Object> key = service.authenticate(okReq);
         assertEquals("t1", key.get("tenant_id"));
         verify(db).update(startsWith("UPDATE app_api_key SET last_used_at"), eq(7L));
+    }
+
+    @Test
+    void energyKeyIsOptInScopedAndNeverStored() {
+        String secret = UUID.randomUUID().toString();
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("Authorization", "Bearer " + secret);
+        assertFalse(service.energyKeyEnabled());
+        assertEquals(401, assertThrows(BusinessException.class, () -> service.authenticate(request)).getHttpStatus());
+        assertFalse(new OpenApiKeyService(db, audit, secret.substring(0, 31)).energyKeyEnabled());
+        OpenApiKeyService keys = new OpenApiKeyService(db, audit, secret);
+        assertTrue(keys.energyKeyEnabled());
+        contextRequest.setAttribute("roleCode", "biz_user");
+        assertEquals(403, assertThrows(BusinessException.class, keys::energyKeyEnabled).getHttpStatus());
+        Map<String, Object> key = keys.authenticate(request);
+        assertTrue(OpenApiKeyService.isEnergyKey(key));
+        assertFalse(key.toString().contains(secret));
+        assertNull(keys.agentCatalogScope(request));
+        assertEquals(403, assertThrows(BusinessException.class, () -> keys.verifyTarget(key, "app", 12)).getHttpStatus());
+        assertEquals(403, assertThrows(BusinessException.class, () -> keys.verifyWorkflowKey(key, "event")).getHttpStatus());
+        assertEquals(404, assertThrows(BusinessException.class, () -> keys.verifyTarget(key, "agent", 12)).getHttpStatus());
+        when(db.queryForList(contains(OpenAgentService.AVAILABLE_AGENT), eq(12L))).thenReturn(List.of(Map.of("id", 12L)));
+        assertDoesNotThrow(() -> keys.verifyTarget(key, "agent", 12));
+        verify(db, never()).update(anyString(), any(Object[].class));
+        verify(audit).log(any(), eq("/open/v1/agents"), any(), argThat(value -> !value.contains(secret)));
+    }
+
+    @Test
+    void energyClientIsMandatoryAndMapsToAnIsolatedStableNumericOwner() {
+        String secret = UUID.randomUUID().toString();
+        OpenApiKeyService keys = new OpenApiKeyService(db, audit, secret);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-API-Key", secret);
+        request.addHeader("X-Tenant-Id", "forged");
+        assertEquals(400, assertThrows(BusinessException.class, () -> keys.requireEnergyClient(request)).getHttpStatus());
+        request.addHeader("X-Energy-Client", "A".repeat(64));
+        assertEquals(400, assertThrows(BusinessException.class, () -> keys.requireEnergyClient(request)).getHttpStatus());
+        request.removeHeader("X-Energy-Client");
+        request.addHeader("X-Energy-Client", "a".repeat(64));
+        assertEquals("a".repeat(64), keys.requireEnergyClient(request));
+        assertEquals("default", request.getAttribute("tenantId"));
+        String owner = (String) request.getAttribute("userId");
+        assertTrue(owner.matches("[0-9]{20,64}"));
+        keys.requireEnergyClient(request);
+        assertEquals(owner, request.getAttribute("userId"));
+        request.removeHeader("X-Energy-Client");
+        request.addHeader("X-Energy-Client", "b".repeat(64));
+        keys.requireEnergyClient(request);
+        assertNotEquals(owner, request.getAttribute("userId"));
+    }
+
+    @Test
+    void existingBoundCredentialsCannotUsePortalSessionsOrOtherCards() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-API-Key", "sqw_bound");
+        request.addHeader("X-Energy-Client", "a".repeat(64));
+        when(db.queryForList(startsWith("SELECT * FROM app_api_key"), any(Object[].class))).thenReturn(List.of(keyRow()));
+        assertEquals(9L, service.agentCatalogScope(request));
+        assertEquals(403, assertThrows(BusinessException.class, () -> service.requireEnergyClient(request)).getHttpStatus());
+        Map<String, Object> appKey = keyRow();
+        appKey.put("target_type", "app");
+        when(db.queryForList(startsWith("SELECT * FROM app_api_key"), any(Object[].class))).thenReturn(List.of(appKey));
+        assertEquals(403, assertThrows(BusinessException.class, () -> service.agentCatalogScope(request)).getHttpStatus());
     }
 
     @Test

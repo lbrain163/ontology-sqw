@@ -26,3 +26,5 @@
 [提案](../openspec/changes/local-poc-ontology-platform/proposal.md)、[设计](../openspec/changes/local-poc-ontology-platform/design.md)、[分模块规格](../openspec/changes/local-poc-ontology-platform/specs/)和[任务清单](../openspec/changes/local-poc-ontology-platform/tasks.md)记录了项目设计。部署时请以当前版本的配置文件和运行结果为准。
 
 共享演示的登录入口和权限说明统一维护在项目首页。公开演示凭据见首页，管理凭据单独保管。更新菜单、部署配置或发布脚本时，请同步修改相应指南，并对截图和示例数据脱敏。
+
+- [能源管家 OpenAPI](energy-openapi.md)

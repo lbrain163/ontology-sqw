@@ -3,6 +3,7 @@ package com.ontology.platform.controller;
 import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.service.AgentService;
 import com.ontology.platform.service.AppService;
+import com.ontology.platform.service.OpenAgentService;
 import com.ontology.platform.service.OpenApiKeyService;
 import com.ontology.platform.service.WorkflowService;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 /**
  * 开放网关控制器 MVC 单元测试（P0-02 / T06）。
@@ -39,7 +42,27 @@ class OpenApiControllerTest {
     @BeforeEach
     void setup() {
         mvc = MockMvcBuilders.standaloneSetup(
-                new OpenApiController(keys, agentService, appService, workflowService)).build();
+                new OpenApiController(keys, agentService, appService, workflowService, mock(OpenAgentService.class))).build();
+    }
+
+    @Test
+    void adminStatusHasOnlyActivationFlag() throws Exception {
+        when(keys.energyKeyEnabled()).thenReturn(true);
+        MockMvc admin = MockMvcBuilders.standaloneSetup(new OpenKeyController(keys)).build();
+        admin.perform(get("/api/open/keys/energy/status"))
+                .andExpect(status().isOk())
+                .andExpect(content().json("{\"code\":0,\"message\":\"success\",\"data\":{\"enabled\":true}}", true));
+    }
+
+    @Test
+    void malformedChatReturnsJsonEvenWhenSseIsRequested() throws Exception {
+        mvc.perform(post("/open/v1/agents/12/chat")
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .contentType(MediaType.APPLICATION_JSON).content("{"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value(40000));
+        verifyNoInteractions(agentService);
     }
 
     @Test
