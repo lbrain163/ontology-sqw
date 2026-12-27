@@ -3,7 +3,7 @@
     <!-- 页面头部：标题说明 + 刷新全部本体数据 -->
     <div class="page-head">
       <div>
-        <div class="page-title">本体模型构建</div>
+        <div class="page-title">本体模型</div>
         <div class="page-desc">面向能源运营业务构建统一语义模型：对象类型、对象关系、约束规则、业务数据类型、术语枚举与版本发布，发布后写入 Fuseki Schema 命名图。</div>
       </div>
       <div class="page-actions">
@@ -808,7 +808,7 @@ const objectKeyword = ref('')
 const objectStatusFilter = ref('')
 const relationKeyword = ref('')
 
-// 页签配置（含各页签数量角标；AI 辅助建模已独立到「数据建模与 ABox」菜单）
+// 页签配置（含各页签数量角标；AI 辅助建模已独立到「数据建模」菜单）
 const tabs = computed(() => [
   { key: 'objects', label: '对象类型', count: objects.value.length },
   { key: 'relations', label: '对象关系', count: relations.value.length },
@@ -1276,7 +1276,7 @@ async function removeEnum(e: any) {
 }
 
 onMounted(() => {
-  // 兼容旧链接：AI 辅助建模与版本管理已迁移到独立菜单「数据建模与 ABox」
+  // 兼容旧链接：AI 辅助建模与版本管理已迁移到独立菜单「数据建模」
   if (route.query.tab === 'ai' || route.query.tab === 'versions') {
     router.replace({ path: '/data-modeling', query: route.query })
     return

@@ -56,7 +56,7 @@
       <section class="card quick">
         <div class="card-title">
           <h2>快速开始</h2>
-          <router-link class="text-link" to="/ontology">本体模型构建 <Right class="ico" /></router-link>
+          <router-link class="text-link" to="/ontology">本体模型 <Right class="ico" /></router-link>
         </div>
         <div class="shortcuts">
           <router-link v-for="item in shortcuts" :key="item.path" :to="item.path" class="shortcut">

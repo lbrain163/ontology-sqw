@@ -1824,7 +1824,7 @@ function resetView() {
   ElMessage.success('已重置筛选与选中状态')
 }
 
-// 跳转到本体模型构建页面查看本体定义
+// 跳转到本体模型页面查看本体定义
 function goOntology() {
   router.push('/ontology')
 }
