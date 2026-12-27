@@ -534,6 +534,16 @@ class WorkflowRunner:
                 if len(text) > 60:
                     text = text[:60] + "…"
                 prop_items.append(f"{k}={text}")
+            # 规则推导属性（如 Project.status <-> Site.status 从关联实例推导出的值）单独标注，
+            # 让大模型知道这些属性来自本体规则推导而不是实例原始存储，避免与 props 混淆。
+            derived = node.get("derivedProps") if isinstance(node.get("derivedProps"), dict) else {}
+            for k, v in list(derived.items())[:4]:
+                if v is None or str(v).strip() == "":
+                    continue
+                text = str(v).strip()
+                if len(text) > 60:
+                    text = text[:60] + "…"
+                prop_items.append(f"{k}={text}（规则推导）")
             if prop_items:
                 parts.append("属性：" + "，".join(prop_items))
             if node.get("matched") is False:

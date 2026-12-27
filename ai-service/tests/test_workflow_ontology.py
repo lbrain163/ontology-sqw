@@ -84,6 +84,28 @@ class WorkflowOntologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("（关联实例）", text)
         self.assertIn("关系：CP-9001 -[产生订单]-> CO-9001", text)
 
+    def test_format_ontology_block_marks_derived_props(self):
+        """规则推导属性 derivedProps 应进入上下文并标注（规则推导），便于模型把它当作推理证据。"""
+        out = {
+            "mode": "match",
+            "objectTypes": [],
+            "nodes": [
+                {
+                    "nodeUri": "urn:ontology:abox:default:P-001",
+                    "nodeType": "Project",
+                    "nodeTypeName": "项目",
+                    "label": "P-001",
+                    "props": {"code": "P-001"},
+                    "derivedProps": {"status": "运营中"},
+                    "matched": True,
+                }
+            ],
+            "edges": [],
+        }
+        text, count = WorkflowRunner._format_ontology_block(out)
+        self.assertEqual(count, 1)
+        self.assertIn("status=运营中（规则推导）", text)
+
     async def test_ontology_match_node_passes_edges_and_matched_terms(self):
         """本体匹配节点应透传动态检索返回的 edges 与 matchedTerms，支持关联证据回答。"""
         runner = WorkflowRunner({}, AsyncMock())
