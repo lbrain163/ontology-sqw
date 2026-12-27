@@ -6,11 +6,33 @@
         <p>在工作流中配置查询和回答步骤，发布后由业务智能体提供对话。</p>
       </div>
       <div class="page-actions">
+        <button v-if="currentDefId" class="btn" :disabled="locked" @click="router.push('/workbench')">← 返回工作流列表</button>
         <button class="btn" :disabled="locked" @click="refreshAll()">刷新</button>
         <button class="btn btn-primary" :disabled="locked" @click="openNewDefModal()">＋ 新建工作流</button>
       </div>
     </header>
-    <div class="card flush">
+    <section v-if="!currentDefId" class="wb-list" aria-label="工作流列表">
+      <div class="row-between">
+        <b>工作流列表（{{ visibleDefs.length }}）</b>
+        <input v-model="search" type="search" class="txt" aria-label="搜索工作流" placeholder="搜索名称或编号" />
+      </div>
+      <nav v-if="visibleDefs.length" aria-label="选择工作流">
+        <button v-for="d in visibleDefs" :key="d.id" class="card wb-entry" :disabled="locked"
+          :title="d.name + ' · ' + d.code" @click="router.push({ query: { defId: String(d.id) } })">
+          <strong class="ellipsis">{{ d.name }}</strong>
+          <span class="ellipsis">{{ d.code }}</span>
+          <span class="row-between">
+            <span><i :class="{ live: d.latestVersion || d.status === '已发布' }"></i>
+              {{ d.latestVersion || d.status || '草稿' }}
+              <template v-if="d.draftChanged && d.latestVersion"> · 有草稿</template>
+            </span>
+            <span v-if="d.agents?.length">{{ d.agents.length }} 个智能体</span>
+          </span>
+        </button>
+      </nav>
+      <p v-else class="empty">{{ busy ? '正在加载…' : search ? '没有匹配的工作流' : '暂无工作流，请点击「新建工作流」' }}</p>
+    </section>
+    <div v-else class="card flush">
       <div class="tabs wb-tabs">
         <button class="tab" :class="{ active: activeTab === 'canvas' }" @click="switchTab('canvas')">工作流 <span>{{ defs.length }}</span></button>
         <button class="tab" :class="{ active: activeTab === 'runs' }" @click="switchTab('runs')">运行记录 <span>{{ stats.runs ?? runs.length }}</span></button>
@@ -20,31 +42,10 @@
       </div>
 
       <div :class="{ 'other-tabs': activeTab !== 'canvas' }">
-        <div v-if="activeTab === 'canvas'" class="wb-editor" :class="{ compact: !listOpen }">
-          <aside v-if="listOpen" class="wb-list" aria-label="工作流列表">
-            <div class="row-between">
-              <b>工作流列表</b>
-              <button class="btn btn-xs" aria-label="收起工作流列表" @click="toggleList">收起 ‹</button>
-            </div>
-            <input v-model="search" type="search" class="txt w100" aria-label="搜索工作流" placeholder="搜索名称或编号" />
-            <nav>
-              <button v-for="d in visibleDefs" :key="d.id" class="wb-entry" :class="{ chosen: currentDefId === d.id }"
-                :aria-current="currentDefId === d.id ? 'true' : undefined" :disabled="locked" :title="d.name + ' · ' + d.code"
-                @click="selectDef(d.id)">
-                <strong class="ellipsis">{{ d.name }}</strong>
-                <span><i :class="{ live: d.latestVersion || d.status === '已发布' }"></i>
-                  {{ d.latestVersion || d.status || '草稿' }}
-                  <template v-if="d.draftChanged && d.latestVersion"> · 有草稿</template>
-                  <template v-if="d.agents?.length"> · {{ d.agents.length }} 个智能体</template>
-                </span>
-              </button>
-              <p v-if="!visibleDefs.length" class="empty">{{ busy ? '正在加载…' : search ? '没有匹配的工作流' : '暂无工作流' }}</p>
-            </nav>
-          </aside>
-          <section v-if="currentDefId" class="wb-current">
+        <div v-if="activeTab === 'canvas'" class="wb-editor">
+          <section class="wb-current">
             <div class="wb-tools">
               <div class="wb-identity">
-                <button v-if="!listOpen" class="btn btn-sm" @click="toggleList">☰ 工作流列表</button>
                 <button class="wb-title" :title="currentDefName + ' · 编辑名称和说明'" aria-label="编辑工作流名称和说明"
                   :disabled="locked" @click="editDetails">
                   <span class="ellipsis">{{ currentDefName }}</span>
@@ -599,11 +600,6 @@
             </div>
             </div>
             <div class="wb-foot"><ManagedNotice :model="managedModel" scene="workflow" /></div>
-          </section>
-          <section v-else class="wb-welcome">
-            <h3>{{ busy ? '正在加载工作流…' : '用本体数据回答业务问题' }}</h3>
-            <p>从备电问数模板开始，直接试问站点、设备和项目的关联。</p>
-            <button class="btn btn-primary" :disabled="busy" @click="openNewDefModal()">使用备电问数模板</button>
           </section>
         </div>
 
@@ -1925,14 +1921,8 @@ const visibleDefs = computed(() => {
   const key = search.value.trim().toLowerCase()
   return defs.value.filter(d => [d.name, d.code].some(v => String(v || '').toLowerCase().includes(key)))
 })
-const listOpen = ref(true)
-function toggleList() {
-  listOpen.value = !listOpen.value
-  nextTick(fitCanvas)
-}
 function setMode(value: 'simple' | 'pro') {
   mode.value = value
-  listOpen.value = value === 'simple' || window.innerWidth >= 1480
   if (value === 'pro') nextTick(fitCanvas)
 }
 function changeOntologyMode(config: any) {
@@ -2016,22 +2006,24 @@ function beforeUnload(event: BeforeUnloadEvent) {
 onBeforeRouteLeave(() => allowLeave())
 onBeforeRouteUpdate(async (to, from) => {
   if (to.query.defId === from.query.defId || Number(to.query.defId) === currentDefId.value) return true
-  const id = Number(to.query.defId) || defs.value[0]?.id
-  if (id && id !== currentDefId.value) return selectDef(id, false)
+  if (!currentDefId.value && !to.query.defId) return true
+  if (locked.value || !await allowLeave()) return false
+  if (!to.query.defId) {
+    clearDef()
+    return true
+  }
+  return selectDef(Number(to.query.defId))
 })
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
   runAbort?.abort()
 })
 
-async function selectDef(id: number, syncRoute = true) {
-  if (id === currentDefId.value) return true
-  if (locked.value || !await allowLeave()) return false
+async function selectDef(id: number) {
   busy.value = true
   try {
     await loadDef(id)
     activeTab.value = 'canvas'
-    if (syncRoute) await updateRoute(id)
     return true
   } catch (e: any) {
     ElMessage.error(e?.message || '工作流加载失败')
@@ -2041,7 +2033,8 @@ async function selectDef(id: number, syncRoute = true) {
   }
 }
 function updateRoute(id: number | null) {
-  return router.replace({ query: { ...route.query, defId: id ? String(id) : undefined } })
+  const query = { ...route.query, defId: id ? String(id) : undefined }
+  return id ? router.push({ query }) : router.replace({ query })
 }
 
 // 保存草稿：校验名称与调度输入 JSON 后，将当前画布图定义及调度/容错配置 POST 到 /api/workflow/defs
@@ -2234,6 +2227,7 @@ async function saveOps() {
 }
 
 function clearDef() {
+  activeTab.value = 'canvas'
   currentDefId.value = null
   currentDefName.value = ''
   currentDefCode.value = ''
@@ -2258,9 +2252,8 @@ async function removeCurrentDef() {
     await http.del('/api/workflow/defs/' + currentDefId.value)
     ElMessage.success('工作流已删除')
     clearDef()
+    await updateRoute(null)
     await loadDefs()
-    if (defs.value.length) await loadDef(defs.value[0].id)
-    await updateRoute(currentDefId.value)
     await loadStats()
   } catch (e: any) {
     ElMessage.error(e?.message || '删除失败')
@@ -3163,14 +3156,16 @@ async function refreshAll(initial = false) {
   try {
     if (!initial) await loadModel()
     await loadDefs()
-    const target = initial ? Number(route.query.defId) : currentDefId.value
-    const match = defs.value.find(d => d.id === target)
-    if (target && !match) ElMessage.warning('当前工作流不存在，已刷新列表')
-    const next = match || defs.value.find(d => d.agents?.some((a: any) => a.name === '备电问数智能体'))
-      || defs.value.find(d => d.name === templateName) || defs.value[0]
-    if (next) await loadDef(next.id)
-    else clearDef()
-    if (target && !match) await updateRoute(next?.id || null)
+    if (route.query.defId) {
+      const target = Number(route.query.defId)
+      if (defs.value.some(d => d.id === target)) {
+        await loadDef(target)
+      } else {
+        ElMessage.warning('当前工作流不存在，已刷新列表')
+        clearDef()
+        await updateRoute(null)
+      }
+    }
     await Promise.allSettled([loadRuns(), loadApprovals(), loadStats(), loadAgentMeta()])
     if (!initial) ElMessage.success('已刷新')
   } catch (e: any) {

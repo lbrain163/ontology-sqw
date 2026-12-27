@@ -27,11 +27,29 @@ function readUser() {
   }
 }
 
+const MENU_KEY = 'ontology_hidden_menus'
+
+function readHiddenMenus(): Record<string, string[]> {
+  try {
+    const data = JSON.parse(localStorage.getItem(MENU_KEY) || '{}')
+    return Object.fromEntries(Object.entries(data).filter(([, paths]) => Array.isArray(paths))) as Record<string, string[]>
+  } catch {
+    return {}
+  }
+}
+
+export function roleAllows(role: string, path: string) {
+  if (path === '/system') return role === 'system'
+  if (['/audit', '/datasource', '/qa'].includes(path)) return !!role && role !== 'readonly'
+  return true
+}
+
 export const useAuthStore = defineStore('auth', {
   /** 状态：token 与 user 均从 localStorage 初始化，实现刷新后保持登录 */
   state: () => ({
     token: localStorage.getItem(TOKEN_KEY) || '',
     user: readUser() as any,
+    hiddenMenus: readHiddenMenus(),
   }),
   /** 计算属性 */
   getters: {
@@ -39,10 +57,11 @@ export const useAuthStore = defineStore('auth', {
     isLogin: (state) => !!state.token && !!state.user?.roleCode,
     /** 侧栏、头像菜单和直接访问均按角色判断，接口权限由服务端独立校验。 */
     canVisit: (state) => (path: string) => {
-      const role = state.user?.roleCode
-      if (path === '/system') return role === 'system'
-      if (['/audit', '/datasource', '/qa'].includes(path)) return !!role && role !== 'readonly'
-      return true
+      const user = state.user
+      if (!roleAllows(user?.roleCode, path)) return false
+      // 保留内置管理员的配置入口。
+      if (user?.username === 'admin' && path === '/system') return true
+      return !state.hiddenMenus[user?.id]?.includes(path)
     },
     /** 展示用用户名：优先 name，其次 username，兜底「用户」 */
     displayName: (state) => state.user?.name || state.user?.username || '用户',
@@ -51,6 +70,13 @@ export const useAuthStore = defineStore('auth', {
   },
   /** 操作方法 */
   actions: {
+    saveHiddenMenus(id: number, paths: string[]) {
+      const next = { ...this.hiddenMenus }
+      if (paths.length) next[id] = [...paths]
+      else delete next[id]
+      localStorage.setItem(MENU_KEY, JSON.stringify(next))
+      this.hiddenMenus = next
+    },
     /**
      * 写入登录态（登录成功后调用）。
      * 副作用：同时更新 store 状态与 localStorage（Token 与用户信息）。
