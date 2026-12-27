@@ -306,7 +306,21 @@ public class DataSourceController {
      */
     @PostMapping("/sync-tasks/{id}/run")
     public ApiResponse<Map<String, Object>> runTask(@PathVariable long id) {
-        return ApiResponse.ok(service.runSync(id));
+        return ApiResponse.ok(service.triggerSync(id));
+    }
+
+    /**
+     * 查询同步任务的执行状态（异步执行的轮询接口）。
+     *
+     * <p>接口：{@code GET /api/datasource/sync-tasks/{id}/run-status}。返回 running 表示是否仍在执行，
+     * 结束后附带最近一次执行日志的 status / message / records / edges，前端据此弹出完成或失败提示。</p>
+     *
+     * @param id 同步任务 ID
+     * @return 执行状态的统一成功响应
+     */
+    @GetMapping("/sync-tasks/{id}/run-status")
+    public ApiResponse<Map<String, Object>> runStatus(@PathVariable long id) {
+        return ApiResponse.ok(service.syncRunStatus(id));
     }
 
     /**

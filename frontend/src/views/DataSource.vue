@@ -1275,19 +1275,38 @@ async function removeTask(t: any) {
 }
 
 /**
- * 立即执行同步任务。
- * 调用 POST /api/datasource/sync-tasks/:id/run，由后端真实读取数据源并按字段映射幂等写入实例图谱：
- * - 返回 status=成功：提示成功信息或写入记录数；否则警告失败原因；
- * - 执行后刷新全部数据；若当前正打开该任务的日志弹窗，则同步刷新日志；
- * - 请求异常时提示失败并仍刷新数据；finally 清除 runningId。
+ * 立即执行同步任务（异步）。
+ * 调用 POST /api/datasource/sync-tasks/:id/run，后端立即返回「运行中」并在后台线程执行：
+ * - 收到响应后提示「同步已开始执行」，并轮询 GET /api/datasource/sync-tasks/:id/run-status 直到 running=false；
+ * - 结束后按最近一次日志状态弹出成功/失败提示，并刷新任务列表与日志弹窗；
+ * - 后端对同一任务做了互斥，重复点击会返回「正在执行中」错误；
+ * - 请求异常时提示失败并仍刷新数据；finally 清除 runningId 解除按钮禁用。
  * @param t 目标同步任务
  */
 async function runTask(t: any) {
   runningId.value = t.id
   try {
     const res = await http.post(`/api/datasource/sync-tasks/${t.id}/run`, {})
-    if (res?.status === '成功') ElMessage.success(res.message || `同步成功，写入 ${res.records ?? 0} 条记录`)
-    else ElMessage.warning(res?.message || '同步失败')
+    ElMessage.info(res?.message || '同步已开始执行，完成后会自动提示')
+    await loadAll()
+    // 轮询执行状态：每 2 秒问一次，最多等 10 分钟（正常几百行约 50 秒内完成）
+    const deadline = Date.now() + 10 * 60 * 1000
+    let finalStatus: any = null
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      const st = await http.get(`/api/datasource/sync-tasks/${t.id}/run-status`)
+      if (!st?.running) {
+        finalStatus = st
+        break
+      }
+    }
+    if (!finalStatus) {
+      ElMessage.warning('同步仍在执行，请稍后到「日志」查看结果')
+    } else if (finalStatus.status === '成功') {
+      ElMessage.success(finalStatus.message || `同步完成，写入 ${finalStatus.records ?? 0} 条记录`)
+    } else {
+      ElMessage.warning(finalStatus.message || '同步失败')
+    }
     await loadAll()
     if (logsModal.value && logsTask.value?.id === t.id) await loadLogs(t)
   } catch (e: any) {

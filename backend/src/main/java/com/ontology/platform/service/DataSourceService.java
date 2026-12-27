@@ -44,6 +44,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 /**
@@ -79,6 +82,29 @@ public class DataSourceService {
     private final AuditService auditService;
     /** 应用配置，用于获取 MinIO 默认凭证 */
     private final AppProperties appProperties;
+
+    /**
+     * 异步同步任务的执行线程池。
+     *
+     * <p>同步一次需要几十秒（每个实例/关系边都要与 Fuseki 做一次 SPARQL 往返），
+     * 放在 HTTP 请求线程里会让前端一直转圈甚至被网关超时；因此改为异步执行，
+     * 接口立即返回「运行中」，前端轮询执行状态拿最终结果。使用 2 个守护线程，
+     * 允许不同任务并行、同一任务由 {@link #syncRunning} 保证互斥。</p>
+     */
+    private final ExecutorService syncPool = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "ds-sync-worker");
+        // 守护线程：容器停止时不阻塞 JVM 退出
+        t.setDaemon(true);
+        return t;
+    });
+
+    /**
+     * 正在执行的同步任务 ID 集合。
+     *
+     * <p>两个用途：① 同一任务重复点击「立即执行」时直接拒绝，避免两次任务互相清理对方刚写入的节点；
+     * ② 供前端轮询接口判断当前是否仍在执行。</p>
+     */
+    private final Set<Long> syncRunning = ConcurrentHashMap.newKeySet();
 
     /**
      * 构造注入依赖。
@@ -1570,6 +1596,91 @@ public class DataSourceService {
      * @throws BusinessException 任务不存在时抛出 45021
      */
     public Map<String, Object> runSync(long taskId) {
+        // 同步调用入口：租户取自当前请求上下文（后台线程调用请用 runSync(taskId, tenant)）
+        return runSync(taskId, ContextUtil.tenantId());
+    }
+
+    /**
+     * 触发一次异步同步：接口立即返回「运行中」，实际执行在后台线程完成。
+     *
+     * <p>为什么异步：一次同步要写几百个节点与关系边，每个都要与 Fuseki 做 SPARQL 往返，
+     * 实测 320 行约 50 秒，同步阻塞会让页面长时间无响应。改为异步后前端先拿到「已开始」，
+     * 再轮询 {@link #syncRunStatus(long)} 获取最终结果并弹出完成提示。</p>
+     *
+     * <p>互斥：同一任务正在执行时再次调用抛 45022，避免两次任务互相清理刚写入的节点。</p>
+     *
+     * @param taskId 同步任务主键
+     * @return 运行中结果：status=运行中、taskId、taskName、message
+     * @throws BusinessException 任务不存在 45021、任务正在执行中 45022
+     */
+    public Map<String, Object> triggerSync(long taskId) {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, name FROM ds_sync_task WHERE id = ?", taskId);
+        if (rows.isEmpty()) {
+            throw new BusinessException(45021, "同步任务不存在");
+        }
+        String taskName = String.valueOf(rows.get(0).get("name"));
+        // 先占位再提交：ConcurrentHashMap.newKeySet().add 返回 false 说明已有线程在执行该任务
+        if (!syncRunning.add(taskId)) {
+            throw new BusinessException(45022, "同步任务正在执行中，请等待本次执行完成后再试");
+        }
+        // 后台线程拿不到 HttpServletRequest，必须在请求线程里先取出租户，显式传给执行方法
+        String tenant = ContextUtil.tenantId();
+        syncPool.submit(() -> {
+            try {
+                runSync(taskId, tenant);
+            } catch (Exception ex) {
+                // 线程池任务不能向外抛异常，失败原因已由 runSync 写入 ds_sync_log
+            } finally {
+                // 无论成功失败都要释放互斥标记，否则该任务将永久处于「执行中」
+                syncRunning.remove(taskId);
+            }
+        });
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("status", "运行中");
+        out.put("taskId", taskId);
+        out.put("taskName", taskName);
+        out.put("message", "同步已开始执行，完成后会自动提示，也可在「日志」中查看");
+        return out;
+    }
+
+    /**
+     * 查询同步任务的执行状态，供前端轮询使用。
+     *
+     * <p>返回 running=true 表示后台线程仍在执行；running=false 时带上最近一次执行日志的
+     * status / message / records / edges / finishedAt，前端据此弹出完成或失败提示。</p>
+     *
+     * @param taskId 同步任务主键
+     * @return 状态信息：running、以及最近一次日志的结果字段（无日志时不含这些字段）
+     */
+    public Map<String, Object> syncRunStatus(long taskId) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("taskId", taskId);
+        out.put("running", syncRunning.contains(taskId));
+        List<Map<String, Object>> logs = jdbc.queryForList(
+                "SELECT status, records_count, edges_count, message, finished_at FROM ds_sync_log"
+                        + " WHERE task_id = ? ORDER BY id DESC LIMIT 1", taskId);
+        if (!logs.isEmpty()) {
+            Map<String, Object> last = logs.get(0);
+            out.put("status", last.get("status"));
+            out.put("records", last.get("records_count"));
+            out.put("edges", last.get("edges_count"));
+            out.put("message", last.get("message"));
+            out.put("finishedAt", last.get("finished_at"));
+        }
+        return out;
+    }
+
+    /**
+     * 同步执行实现（显式指定租户）。
+     *
+     * <p>异步入口在后台线程调用本方法，因此租户必须由调用方传入，
+     * 不能依赖 {@link ContextUtil#tenantId()}（后台线程无请求上下文，会退化为 default 租户）。</p>
+     *
+     * @param taskId 同步任务主键
+     * @param tenant 租户 ID，用于确定 ABox 命名图
+     * @return 同步结果
+     */
+    Map<String, Object> runSync(long taskId, String tenant) {
         // 同步任务在公开演示环境放行：演示需要展示「数据源 → ABox」的完整链路，
         // 因此不再调用 sandbox.requireCustomConnection()；读取统一走 readRows（不做沙箱校验），
         // 而数据源测试、表清单、数据预览等其它外部连接仍保持原有拦截。
@@ -1621,7 +1732,7 @@ public class DataSourceService {
         int edges = 0;
         String errorMsg = "";
         List<String> relationErrors = new ArrayList<>();
-        String tenant = ContextUtil.tenantId();
+        // 租户来自方法参数：同步可能是后台线程执行，无法从请求上下文读取
         // 本次生成的节点：nodeId -> 追踪信息（所属映射 ID + 完整属性，用于下次清理旧属性/旧节点）
         Map<String, TrackedNode> newNodes = new LinkedHashMap<>();
         // 每个字段映射本次读取到的源行（保留原始行数据，供关系映射按关联字段匹配）
