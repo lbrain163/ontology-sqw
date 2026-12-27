@@ -5,7 +5,7 @@
     <div class="page-head">
       <div>
         <div class="page-title">系统管理</div>
-        <div class="page-desc">管理平台账号、角色权限、系统参数与服务运行状态；内置管理员账号 admin 不可删除，支持用户密码重置与核心服务真实健康探测。</div>
+        <div class="page-desc">管理平台账号、角色权限、系统参数与服务运行状态；内置管理员账号 admin 不可删除，支持用户密码重置与核心服务健康探测。</div>
       </div>
       <div class="page-actions">
         <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
@@ -41,26 +41,11 @@
       <div class="tabs" style="margin: 0; padding: 0 14px">
         <div class="tab" :class="{ active: activeTab === 'users' }" @click="activeTab = 'users'">用户管理 <span class="muted">{{ users.length }}</span></div>
         <div class="tab" :class="{ active: activeTab === 'roles' }" @click="activeTab = 'roles'">角色管理 <span class="muted">{{ roles.length }}</span></div>
-        <div class="tab" :class="{ active: activeTab === 'menus' }" @click="activeTab = 'menus'">菜单管理</div>
         <div class="tab" :class="{ active: activeTab === 'params' }" @click="activeTab = 'params'">系统参数 <span class="muted">{{ params.length }}</span></div>
         <div class="tab" :class="{ active: activeTab === 'health' }" @click="activeTab = 'health'">服务状态</div>
       </div>
 
       <div style="padding: 14px 16px">
-        <template v-if="activeTab === 'menus'">
-          <div class="filter-bar mb12">
-            <b>选择账号</b>
-            <el-select v-model="menuUserId" filterable placeholder="搜索账号或姓名" style="width: 280px">
-              <el-option v-for="u in users" :key="u.id" :value="u.id" :label="`${u.username} · ${u.name}`" />
-            </el-select>
-            <button class="btn btn-primary" :disabled="!menuUser" @click="saveMenus(false)">保存配置</button>
-            <button class="btn" :disabled="!menuUser" @click="saveMenus(true)">恢复默认</button>
-          </div>
-          <p class="muted mb12">勾选要隐藏的菜单，保存后该账号也无法直接打开对应页面。配置仅在当前浏览器生效。</p>
-          <el-tree v-if="menuUser" :key="menuUser.id" ref="menuTree" node-key="path" show-checkbox default-expand-all
-            :data="menuGroups" :props="{ label: 'title', children: 'items' }" :expand-on-click-node="false"
-            :default-checked-keys="auth.hiddenMenus[menuUser.id] || []" />
-        </template>
         <!-- 用户管理标签页：本地关键词/状态筛选用户表格，支持新增、编辑、重置密码、删除（admin 不可删） -->
         <template v-if="activeTab === 'users'">
           <div class="filter-bar" style="margin-bottom: 12px">
@@ -282,10 +267,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { roleAllows, useAuthStore } from '../stores/auth'
-import type { ElTree } from 'element-plus'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
@@ -299,45 +281,6 @@ const activeTab = ref('users')
 
 /** 系统用户列表（GET /api/system/users） */
 const users = ref<any[]>([])
-const auth = useAuthStore()
-const router = useRouter()
-const navGroups = inject<{ title: string; items: { title: string; path: string }[] }[]>('navGroups')!
-const menuUserId = ref(auth.user.id)
-const menuUser = computed(() => users.value.find(u => u.id === menuUserId.value))
-const menuTree = ref<InstanceType<typeof ElTree>>()
-const menuGroups = computed(() => {
-  const user = menuUser.value
-  if (!user) return []
-  return navGroups.map(group => {
-    const items = group.items.map(({ title, path }) => {
-      const reason = !roleAllows(user.roleCode, path) ? '角色无权限'
-        : user.username === 'admin' && path === '/system' ? '管理员保留入口' : ''
-      return { path, title: reason ? `${title}（${reason}）` : title, disabled: !!reason }
-    })
-    return { title: group.title, path: group.title, items, disabled: items.every(item => item.disabled) }
-  })
-})
-
-function saveMenus(reset: boolean) {
-  const user = menuUser.value
-  if (!user || !menuTree.value) return
-  const checked = reset ? [] : menuTree.value.getCheckedKeys(true)
-  const items = menuGroups.value.flatMap(group => group.items)
-  const hidden = items.filter(item => !item.disabled && checked.includes(item.path)).map(item => item.path)
-  if (!items.some(item => roleAllows(user.roleCode, item.path) && !hidden.includes(item.path))) {
-    ElMessage.warning('请至少保留一个该账号可访问的菜单')
-    return
-  }
-  try {
-    auth.saveHiddenMenus(user.id, hidden)
-  } catch {
-    ElMessage.error('无法保存配置，请检查浏览器本地存储权限或剩余空间')
-    return
-  }
-  if (reset) menuTree.value.setCheckedKeys([])
-  ElMessage.success(reset ? '已恢复角色默认菜单' : '菜单配置已保存')
-  if (!auth.canVisit('/system')) router.replace('/overview')
-}
 /** 角色列表（GET /api/system/roles） */
 const roles = ref<any[]>([])
 /** 系统参数列表（GET /api/system/params） */

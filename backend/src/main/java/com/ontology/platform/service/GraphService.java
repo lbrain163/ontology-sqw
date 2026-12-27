@@ -496,6 +496,28 @@ public class GraphService {
         }
     }
 
+    /**
+     * 总览只传回实例类型组合和关系的分组计数，避免加载属性或截取图谱探索的前几百个节点。
+     * 先按实体合并其全部类型，防止一个设备同时标有父类和子类时被重复计数。
+     */
+    List<Map<String, String>> instanceCounts(String tenant) {
+        return fuseki.query("""
+                SELECT ?types ?relation (COUNT(*) AS ?count) WHERE {
+                  GRAPH <%s> {
+                    {
+                      SELECT ?s (GROUP_CONCAT(DISTINCT STRAFTER(STR(?type), "%s"); SEPARATOR="|") AS ?types)
+                      WHERE { ?s a ?type . FILTER(isIRI(?type) && STRSTARTS(STR(?type), "%s")) }
+                      GROUP BY ?s
+                    } UNION {
+                      ?s ?p ?o .
+                      FILTER(STRSTARTS(STR(?p), "%s") && isIRI(?o))
+                      BIND(STRAFTER(STR(?p), "%s") AS ?relation)
+                    }
+                  }
+                } GROUP BY ?types ?relation
+                """.formatted(aboxGraph(tenant), CLASS_PREFIX, CLASS_PREFIX, REL_PRED_PREFIX, REL_PRED_PREFIX));
+    }
+
     /** 问数只读选中类型的业务属性与两种关联。多取一条检测溢出，避免用截断的图回答数量问题。 */
     Map<String, Object> relatedInstances(String tenant, Set<String> types) {
         String graph = aboxGraph(tenant);

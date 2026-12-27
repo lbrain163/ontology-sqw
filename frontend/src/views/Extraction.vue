@@ -302,6 +302,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
@@ -315,7 +316,8 @@ const busy = ref(false)
 /** 正在执行抽取的任务 ID（禁用对应按钮并显示执行中文案） */
 const runningId = ref<number | null>(null)
 /** 当前激活标签页：tasks（抽取任务）/ candidates（候选复核）/ logs（执行日志） */
-const activeTab = ref('tasks')
+const openCandidates = useRoute().query.tab === 'candidates'
+const activeTab = ref(openCandidates ? 'candidates' : 'tasks')
 
 /** 抽取任务列表（GET /api/extract/tasks） */
 const tasks = ref<any[]>([])
@@ -335,7 +337,7 @@ const sourceTables = ref<string[]>([])
 const stats = ref<any>({})
 
 /** 候选复核状态筛选：all / 待复核 / 已通过 / 已驳回 */
-const candidateStatus = ref('all')
+const candidateStatus = ref(openCandidates ? '待复核' : 'all')
 /** 候选列表按任务筛选（字符串形式的任务 ID，空=全部） */
 const candidateTaskId = ref('')
 /** 执行日志按任务筛选（字符串形式的任务 ID，空=全部） */

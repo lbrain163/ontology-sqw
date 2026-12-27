@@ -75,7 +75,7 @@ const router = createRouter({
  *
  * 逻辑：
  * 1. 访问受保护页面时检查登录态，缺失则跳转登录页，并保留原目标地址；
- * 2. 已登录用户访问登录页或无权限的页面时，跳转到首个可访问页面；
+ * 2. 已登录用户访问登录页或无权限的页面时，返回总览；
  * 3. 放行时设置浏览器标题为「页面标题 · 能源 Ontology 智能平台」。
  *
  * @param to 即将进入的目标路由
@@ -89,10 +89,7 @@ router.beforeEach((to) => {
   // 使用匹配记录的规范路径，确保大小写、结尾斜线等不同写法应用同一规则。
   const path = to.matched[to.matched.length - 1]?.path || to.path
   if (auth.isLogin && (to.name === 'login' || !auth.canVisit(path))) {
-    const first = router.getRoutes().find(record => record.meta.page && auth.canVisit(record.path))
-    if (first) return { path: first.path }
-    auth.logout()
-    return { path: '/login' }
+    return { path: '/overview' }
   }
   document.title = `${to.meta.title || '能源 Ontology 智能平台'} · 能源 Ontology 智能平台`
   return true

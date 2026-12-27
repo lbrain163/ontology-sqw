@@ -82,7 +82,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
@@ -135,7 +135,6 @@ const navGroups = [
     title: '智能应用',
     items: [
       { path: '/qa', title: '智能问答', icon: icon('<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-2.9-.35-4.1-1L3 20l1.05-4.2A8.5 8.5 0 1 1 21 11.5z"/><path d="M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01"/>') },
-      { path: '/apps', title: '本体应用', icon: icon('<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>') },
       { path: '/audit', title: '运营与审计', icon: icon('<path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/>') },
     ],
   },
@@ -147,8 +146,6 @@ const navGroups = [
     ],
   },
 ]
-
-provide('navGroups', navGroups)
 
 const visibleGroups = computed(() => navGroups
   .map(group => ({ ...group, items: group.items.filter(item => auth.canVisit(item.path)) }))

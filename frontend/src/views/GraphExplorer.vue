@@ -560,12 +560,13 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
 
 const router = useRouter()
+const route = useRoute()
 
 /* ============ 画布 DOM 引用与基础状态 ============ */
 // 画布外层容器（全屏目标）与 SVG 元素引用
@@ -577,7 +578,7 @@ const miniEl = ref<HTMLElement | null>(null)
 const searchInputEl = ref<HTMLInputElement | null>(null)
 
 // 当前视图模式：concept 概念图谱 / instance 实例探索
-const mode = ref<'concept' | 'instance'>('concept')
+const mode = ref<'concept' | 'instance'>(route.query.mode === 'instance' ? 'instance' : 'concept')
 // 图谱数据加载中标记、写操作/路径查询进行中标记
 const loading = ref(false)
 const busy = ref(false)
@@ -2194,6 +2195,10 @@ async function runSparql() {
 onMounted(async () => {
   await loadMeta()
   await loadGraph()
+  if (mode.value === 'concept' && route.query.concept) {
+    const node = rawNodes.value.find(n => n.localId === route.query.concept)
+    if (node) selectNode(node.id)
+  }
 })
 
 // 打开新增关系弹窗时刷新一次元数据，确保关系定义下拉为最新
