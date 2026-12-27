@@ -75,7 +75,7 @@
         </template>
         <div v-else-if="busy" role="status" class="empty">正在核对数据源和授权范围…</div>
         <div v-else class="progress">
-          <p v-if="!error">{{ source ? unavailable(source) : '暂无可用来源。请到「数据建模与 ABox」的数据源接入核对连接和授权。' }}</p>
+          <p v-if="!error">{{ source ? unavailable(source) : '暂无可用来源。请到「数据建模」的数据源接入核对连接和授权。' }}</p>
           <button class="btn" @click="reload()">重新检查</button>
         </div>
       </div>
@@ -155,7 +155,7 @@ let timer: number
 let disposed = false
 let request = ''
 function remember() {
-  // 保留当前页面路径（本体建模内嵌或数据建模与 ABox 页面），只更新建模相关查询参数
+  // 保留当前页面路径（本体建模内嵌或数据建模 页面），只更新建模相关查询参数
   if (!disposed && ['ontology', 'datasource', 'data-modeling'].includes(String(route.name))) router.replace({ path: route.path, query: {
     tab: 'ai', mode: 'source', sourceId: source.value?.sourceId ?? scope.value?.sourceId, jobId: jobId.value || undefined,
   } })

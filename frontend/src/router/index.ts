@@ -34,10 +34,10 @@ const routes = [
       { path: 'overview', name: 'overview', component: () => import('../views/Overview.vue'), meta: { title: '平台总览', page: 'P0' } },
       // 知识图谱探索（P1）
       { path: 'graph', name: 'graph', component: () => import('../views/GraphExplorer.vue'), meta: { title: '知识图谱', page: 'P1' } },
-      // 本体模型构建（P2）：专注 TBox 管理
-      { path: 'ontology', name: 'ontology', component: () => import('../views/Ontology.vue'), meta: { title: '本体模型构建', page: 'P2' } },
-      // 数据建模与 ABox（P8）：数据源接入 / AI 辅助建模 / 字段映射 / 同步任务
-      { path: 'data-modeling', name: 'data-modeling', component: () => import('../views/DataSource.vue'), meta: { title: '数据建模与 ABox', page: 'P8' } },
+      // 本体模型（P2）：专注 TBox 管理
+      { path: 'ontology', name: 'ontology', component: () => import('../views/Ontology.vue'), meta: { title: '本体模型', page: 'P2' } },
+      // 数据建模（P8）：数据源接入 / AI 辅助建模 / 字段映射 / 同步任务
+      { path: 'data-modeling', name: 'data-modeling', component: () => import('../views/DataSource.vue'), meta: { title: '数据建模', page: 'P8' } },
       // 知识抽取（P3）
       { path: 'extract', name: 'extract', component: () => import('../views/Extraction.vue'), meta: { title: '知识抽取', page: 'P3' } },
       // 知识库管理（P4）
@@ -48,7 +48,7 @@ const routes = [
       { path: 'workbench', name: 'workbench', component: () => import('../views/Workbench.vue'), meta: { title: 'AI 工作台', page: 'P6' } },
       // 本体应用（P7）
       { path: 'apps', name: 'apps', component: () => import('../views/Apps.vue'), meta: { title: '本体应用', page: 'P7' } },
-      // 兼容旧地址：数据源配置与接入已并入「数据建模与 ABox」菜单
+      // 兼容旧地址：数据源配置与接入已并入「数据建模」菜单
       { path: 'datasource', name: 'datasource', redirect: (to: any) => ({ path: '/data-modeling', query: to.query }) },
       // 质量中心（P9）
       { path: 'quality', name: 'quality', component: () => import('../views/Quality.vue'), meta: { title: '质量中心', page: 'P9' } },

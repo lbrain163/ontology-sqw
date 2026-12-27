@@ -1,11 +1,11 @@
 <template>
-  <!-- 数据建模与 ABox 页：数据源接入 / AI 辅助建模 / 字段映射 / 同步任务与日志 四个标签页 -->
+  <!-- 数据建模 页：数据源接入 / AI 辅助建模 / 字段映射 / 同步任务与日志 四个标签页 -->
   <div class="page modeling-page">
     <!-- 页头：标题说明、刷新按钮（loadAll）与新增数据源按钮（openDsModal） -->
     <div class="page-head">
       <div>
-        <div class="page-title">数据建模与 ABox</div>
-        <div class="page-desc">在一个入口完成「接入数据源 → AI 辅助建模生成 TBox → 字段映射/关系映射 → 同步任务生成 ABox」全流程；本体模型构建页专注管理对象、关系、规则与版本。</div>
+        <div class="page-title">数据建模</div>
+        <div class="page-desc">在一个入口完成「接入数据源 → AI 辅助建模生成 TBox → 字段映射/关系映射 → 同步任务生成 ABox」全流程。在「本体模型」中管理对象、关系和规则。</div>
       </div>
       <div class="page-actions">
         <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
@@ -574,7 +574,7 @@ watch(() => route.query.tab, (tab) => {
   if (['ds', 'ai', 'versions', 'map', 'rel', 'task'].includes(value)) activeTab.value = value
 })
 /**
- * 从数据源建模审核加入草稿后切到本页「版本管理」发布 TBox，不再跳回本体模型构建页。
+ * 从数据源建模审核加入草稿后切到本页「版本管理」发布 TBox，不再跳回本体模型页。
  */
 async function goVersions() {
   activeTab.value = 'versions'

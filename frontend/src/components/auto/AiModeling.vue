@@ -1,5 +1,5 @@
 <template>
-  <!-- AI 辅助建模：支持按业务描述建模与从数据源建模（NVIDIA Auto Ontology），从本体建模页独立到「数据建模与 ABox」菜单 -->
+  <!-- AI 辅助建模：支持按业务描述建模与从数据源建模（NVIDIA Auto Ontology），从本体建模页独立到「数据建模」菜单 -->
   <div class="ao">
     <!-- 建模方式切换：仅系统管理员且后端开启自动建模时显示 -->
     <div v-if="autoEnabled" class="grid g2 mb14 ao" role="group" aria-label="建模方式">
