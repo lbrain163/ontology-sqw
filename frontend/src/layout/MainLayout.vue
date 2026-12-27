@@ -82,7 +82,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
@@ -147,6 +147,8 @@ const navGroups = [
     ],
   },
 ]
+
+provide('navGroups', navGroups)
 
 const visibleGroups = computed(() => navGroups
   .map(group => ({ ...group, items: group.items.filter(item => auth.canVisit(item.path)) }))
