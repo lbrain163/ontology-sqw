@@ -152,10 +152,13 @@ class WorkflowOntologyTests(unittest.IsolatedAsyncioTestCase):
             "instanceTotal": 200,
         }
         text, count = WorkflowRunner._format_ontology_block(out)
-        # 1 个对象类型 + 1 条对象实例统计 + 1 条范围总数 + 1 个实例 = 4 条上下文
-        self.assertEqual(count, 4)
+        # 1 个对象类型 + 1 条对象实例统计 + 1 条统计口径说明 + 1 条范围总数 + 1 个实例 = 5 条上下文
+        self.assertEqual(count, 5)
         self.assertIn("对象实例统计：充电桩（ChargePile）：200 个", text)
         self.assertIn("所选范围实例总数：200", text)
+        # 统计口径说明：泛称（设备/站点）需合并名称包含该词的其它对象类型，避免只统计同名单一类型而少算
+        self.assertIn("统计口径：", text)
+        self.assertIn("合并所有名称包含该词的已勾选对象类型", text)
 
     async def test_preview_injects_ontology_block_from_sparql_rows(self):
         """Prompt 预览应把上游本体节点的 SPARQL rows 注入到 User 消息与上下文统计中。"""

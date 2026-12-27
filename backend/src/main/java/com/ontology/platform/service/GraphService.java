@@ -443,6 +443,58 @@ public class GraphService {
         return parseInstances(tenant, types, limit, rows);
     }
 
+    /**
+     * 统计租户 ABox 中一组对象类型的实例数量（同一实例只计一次）。
+     *
+     * <p>为什么需要这个方法：{@link #instanceGraph} 单次最多读取 5000 条三元组，实例数据量大时
+     * 末尾三元组会被截断，若用“已读取的节点明细”统计数量就会少算（例如站点本应 120 个却统计出 95 个）。
+     * 这里改为在 Fuseki 侧用 SPARQL {@code COUNT(DISTINCT ?s)} 聚合，统计结果与读取上限无关，
+     * 专门用于回答“一共有多少个设备/站点”这类数量问题。</p>
+     *
+     * <p>实现说明：
+     * <ul>
+     *   <li>类型编码转成与写入一致的类 URI（{@code urn:ontology:class:{code}}），保证统计口径与 ABox 实际数据一致；</li>
+     *   <li>使用 {@code VALUES} 一次性传入多个类型，{@code COUNT(DISTINCT ?s)} 保证同一实例声明多个类型时也只计一次；</li>
+     *   <li>调用方需自行把要统计的类型展开为“类型 + 全部子孙类型”，本方法不做继承推导。</li>
+     * </ul>
+     *
+     * @param tenant    租户标识（决定 ABox 命名图）
+     * @param typeCodes 参与统计的对象类型编码列表；为空表示没有类型范围，直接返回 0
+     * @return 去重后的实例数量；Fuseki 查询异常时返回 null，由调用方回退到实例明细计数
+     */
+    public Integer countInstances(String tenant, List<String> typeCodes) {
+        // 1) 类型范围为空表示没有可统计的口径，直接返回 0（不是统计失败，不触发调用方回退）
+        if (typeCodes == null || typeCodes.isEmpty()) {
+            return 0;
+        }
+        try {
+            // 2) 过滤空白编码并拼接为类 URI 列表，用于 SPARQL VALUES；全部为空时同样返回 0
+            String classes = typeCodes.stream()
+                    .filter(code -> code != null && !code.isBlank())
+                    .map(code -> "<" + classUri(identifier(code.trim())) + ">")
+                    .collect(Collectors.joining(" "));
+            if (classes.isEmpty()) {
+                return 0;
+            }
+            // 3) 在 Fuseki 侧聚合计数：VALUES 限定类型，?s a ?t 只取类型断言，COUNT(DISTINCT ?s) 对实例去重
+            String graph = aboxGraph(tenant);
+            String query = PREFIXES + "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { GRAPH <" + graph
+                    + "> { VALUES ?t { " + classes + " } ?s a ?t } }";
+            List<Map<String, String>> rows = fuseki.query(query);
+            if (!rows.isEmpty()) {
+                String c = rows.get(0).get("c");
+                if (c != null && !c.isBlank()) {
+                    // SPARQL COUNT 结果可能是整数字面量字符串，统一按 double 解析再转 int，避免格式差异导致解析失败
+                    return (int) Double.parseDouble(c);
+                }
+            }
+            return 0;
+        } catch (Exception exc) {
+            // 统计异常不向上抛出：调用方据此回退为实例明细计数，避免数量问题直接让整条问数链路失败
+            return null;
+        }
+    }
+
     /** 问数只读选中类型的业务属性与两种关联。多取一条检测溢出，避免用截断的图回答数量问题。 */
     Map<String, Object> relatedInstances(String tenant, Set<String> types) {
         String graph = aboxGraph(tenant);

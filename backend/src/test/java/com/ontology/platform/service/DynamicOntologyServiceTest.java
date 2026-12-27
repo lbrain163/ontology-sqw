@@ -78,6 +78,9 @@ class DynamicOntologyServiceTest {
         Map<String, Object> edge = edge(CP_URI, CO_URI, "produce_order", "产生订单");
         when(graph.instanceGraph(anyString(), anyList(), eq(0))).thenReturn(Map.of(
                 "nodes", List.of(cp, co), "edges", List.of(edge)));
+        // 默认模拟“Fuseki 聚合统计不可用”（返回 null），使范围统计走按实例明细计数的回退分支，
+        // 保证既有用例在无聚合图服务实现时仍可验证回退口径；需要验证聚合口径的用例再单独打桩覆盖。
+        when(graph.countInstances(anyString(), anyList())).thenReturn(null);
     }
 
     private Map<String, Object> typeRow(long id, String code, String name, String parent, String desc) {
@@ -256,6 +259,34 @@ class DynamicOntologyServiceTest {
         assertEquals(0, unscoped.get("instanceTotal"));
         assertTrue(((List<?>) unscoped.get("scopeCounts")).isEmpty());
         assertTrue(nodesOf(unscoped).isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void scopeCountsUseSparqlAggregationWhenInstanceGraphIsTruncated() {
+        // 场景：ABox 三元组超过单次读取上限（5000 条）时实例明细只会读到部分节点（此处仅 CP-9001/CO-9001），
+        // 但数量类问题必须回答 Fuseki 聚合的真实总数，不能按截断后的明细计数（否则出现“设备只有 1 个”这类少算）。
+        // 桩：按勾选类型聚合返回全量数量（充电桩 200、充电订单 35、所选范围合计 235）
+        when(graph.countInstances(anyString(),
+                argThat((List<String> scope) -> scope != null && scope.size() == 1 && scope.contains("ChargePile"))))
+                .thenReturn(200);
+        when(graph.countInstances(anyString(),
+                argThat((List<String> scope) -> scope != null && scope.size() == 1 && scope.contains("ChargeOrder"))))
+                .thenReturn(35);
+        when(graph.countInstances(anyString(),
+                argThat((List<String> scope) -> scope != null && scope.size() == 2 && scope.contains("ChargePile")
+                        && scope.contains("ChargeOrder")))).thenReturn(235);
+
+        Map<String, Object> result = service.query("default",
+                body("一共有多少个", List.of("ChargePile", "ChargeOrder")));
+        List<Map<String, Object>> scopeCounts = (List<Map<String, Object>>) result.get("scopeCounts");
+        // 各类型数量取聚合结果，而不是明细节点数量（明细里两类各只有 1 个）
+        assertEquals(200, scopeCounts.get(0).get("count"));
+        assertEquals(35, scopeCounts.get(1).get("count"));
+        // 所选范围总数取去重聚合结果，不等同于两个类型简单相加（此处 200+35 与 235 刻意不同，验证用聚合值）
+        assertEquals(235, result.get("instanceTotal"));
+        // 实例明细与数量口径解耦：明细仍返回实际读取到的 2 个节点
+        assertEquals(2, nodesOf(result).size());
     }
 
     @Test

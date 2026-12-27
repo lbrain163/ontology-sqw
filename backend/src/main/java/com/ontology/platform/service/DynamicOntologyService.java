@@ -621,15 +621,26 @@ public class DynamicOntologyService {
 
         // 1.1) 统计显式勾选对象类型的全量实例数（在 limit 截断前统计，保证“一共多少个”回答准确）
         //      每个勾选类型单独统计（含继承展开的子类型），instanceTotal 为所选范围去重后的实例总数。
+        //      统计优先走 Fuseki 侧 SPARQL COUNT 聚合：实例图读取有单次 5000 条三元组上限，
+        //      实例较多时末尾三元组会被截断，若基于已读取节点计数会少算（站点 120 个只统计出 95 个），
+        //      因此数量统计与实例明细读取解耦，不依赖 allNodes。
         if (explicitTypes != null && !explicitTypes.isEmpty()) {
             List<Map<String, Object>> scopeCounts = new ArrayList<>();
+            // counted=false 表示聚合统计不可用（类型名无法解析成真实 code，或 Fuseki 查询失败），需要回退
+            boolean counted = true;
             for (String typeCode : explicitTypes) {
                 List<String> typeScope = expandWithDescendants(List.of(typeCode), tbox);
-                int count = 0;
-                for (Map<String, Object> node : allNodes) {
-                    if (inTypeScope(node, typeScope, tbox)) {
-                        count++;
-                    }
+                // 前置校验：类型范围里每个元素都必须能解析为 TBox 中真实存在的 code，
+                // 否则拼出的类 URI 无法命中 ABox 数据（如历史配置里写的中文类型名）
+                if (!allResolvable(typeScope, tbox)) {
+                    counted = false;
+                    break;
+                }
+                // 单个勾选类型的全量实例数（含其全部子孙类型），由图谱服务在 Fuseki 侧聚合
+                Integer count = graphService.countInstances(tenant, typeScope);
+                if (count == null) {
+                    counted = false;
+                    break;
                 }
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("code", typeCode);
@@ -637,14 +648,39 @@ public class DynamicOntologyService {
                 row.put("count", count);
                 scopeCounts.add(row);
             }
-            int total = 0;
-            for (Map<String, Object> node : allNodes) {
-                if (inTypeScope(node, selectedScope, tbox)) {
-                    total++;
+            // 所选范围去重后的实例总数：同样交给 Fuseki 聚合，避免多类型实例被重复计数
+            Integer total = counted && allResolvable(selectedScope, tbox)
+                    ? graphService.countInstances(tenant, selectedScope) : null;
+            if (total != null) {
+                result.put("scopeCounts", scopeCounts);
+                result.put("instanceTotal", total);
+            } else {
+                // 回退：聚合统计不可用时，按已读取的实例明细计数（可能受三元组读取上限影响导致少算）
+                log.warn("本体实例统计降级为节点明细计数：tenant={}, types={}", tenant, explicitTypes);
+                List<Map<String, Object>> fallbackCounts = new ArrayList<>();
+                for (String typeCode : explicitTypes) {
+                    List<String> typeScope = expandWithDescendants(List.of(typeCode), tbox);
+                    int count = 0;
+                    for (Map<String, Object> node : allNodes) {
+                        if (inTypeScope(node, typeScope, tbox)) {
+                            count++;
+                        }
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("code", typeCode);
+                    row.put("name", typeNameOf(typeCode, tbox));
+                    row.put("count", count);
+                    fallbackCounts.add(row);
                 }
+                int fallbackTotal = 0;
+                for (Map<String, Object> node : allNodes) {
+                    if (inTypeScope(node, selectedScope, tbox)) {
+                        fallbackTotal++;
+                    }
+                }
+                result.put("scopeCounts", fallbackCounts);
+                result.put("instanceTotal", fallbackTotal);
             }
-            result.put("scopeCounts", scopeCounts);
-            result.put("instanceTotal", total);
         }
 
         // 2) 建立 URI -> 节点 索引，并按 TBox 属性定义计算每个节点的命中分
@@ -862,6 +898,29 @@ public class DynamicOntologyService {
             }
         }
         return code == null ? "" : code;
+    }
+
+    /**
+     * 判断类型范围里的每个元素都能解析为 TBox 中真实存在的对象类型编码。
+     *
+     * <p>用于 SPARQL 聚合统计前的前置校验：只有能映射到类 URI（{@code urn:ontology:class:{code}}）的类型
+     * 才能被准确计数；无法解析的类型名（例如历史配置里直接写的中文名称）会返回 false，
+     * 由调用方回退为按实例明细计数，避免统计结果凭空变成 0。</p>
+     *
+     * @param scope 待校验的类型范围（code 或可解析的中文名称）
+     * @param tbox  TBox 快照
+     * @return 全部可解析返回 true；范围为空或存在无法解析的元素返回 false
+     */
+    private boolean allResolvable(List<String> scope, Tbox tbox) {
+        if (scope == null || scope.isEmpty()) {
+            return false;
+        }
+        for (String code : scope) {
+            if (code == null || code.isBlank() || resolveTypeCode(code, tbox) == null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

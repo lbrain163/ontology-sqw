@@ -525,6 +525,14 @@ class WorkflowRunner:
         if count_parts:
             lines.append("对象实例统计：" + "；".join(count_parts))
             count += 1
+            # 统计口径说明：问句里的泛称（例如“设备”“站点”）往往同时对应同名的单一类型和名称包含该词的其它类型
+            # （例如“设备”还包含“备电设备”“能源管家设备”）。只统计同名的单一类型会少算整体数量，
+            # 因此显式要求模型合并后给出合计并列出各类型明细，避免出现“只有 10 个设备”这类口径偏差。
+            lines.append(
+                "统计口径：问句中的泛称（如“设备”“站点”）需合并所有名称包含该词的已勾选对象类型后给出合计，"
+                "并分别列出各类型明细，不要只统计同名的单一类型。"
+            )
+            count += 1
         instance_total = out.get("instanceTotal") if isinstance(out, dict) else None
         if instance_total:
             lines.append(f"所选范围实例总数：{instance_total}")
