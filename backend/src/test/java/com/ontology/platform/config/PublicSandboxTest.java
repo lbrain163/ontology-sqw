@@ -36,8 +36,12 @@ class PublicSandboxTest {
         blocked(() -> sources.listTables(1));
         blocked(() -> sources.preview(1, "", 5));
         blocked(() -> sources.queryRows(Map.of(), "", 5, Map.of()));
-        blocked(() -> sources.runSync(1));
         verifyNoInteractions(jdbc);
+
+        // 同步任务是公开演示环境唯一的例外：放行后不再被沙箱拦截，直接进入任务校验。
+        // 这里 mock 未返回任务记录，因此按“同步任务不存在”45021 结束，可证明已越过 40310 拦截。
+        BusinessException notFound = assertThrows(BusinessException.class, () -> sources.runSync(1));
+        assertEquals(45021, notFound.getCode());
 
         when(jdbc.queryForList(contains("FROM ds_datasource"))).thenReturn(List.of(Map.of("id", 1L, "name", "示例")));
         assertEquals("示例", sources.saveDatasource(1, Map.of("name", "示例")).get("name"));

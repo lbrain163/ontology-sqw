@@ -417,7 +417,25 @@ public class DataSourceService {
      * @throws BusinessException 参数缺失/非法（45033/45034/45035）、类型不支持（45031/45036）或读取失败（45037）
      */
     public List<Map<String, Object>> queryRows(Map<String, Object> ds, String table, int limit, Map<String, Object> config) {
+        // 对外入口（表清单、数据预览等由用户直接触发的读取）仍受公开演示沙箱限制
         sandbox.requireCustomConnection();
+        return readRows(ds, table, limit, config);
+    }
+
+    /**
+     * 实际读取数据源的内部实现：不做沙箱校验，由调用方决定是否已经放行。
+     *
+     * <p>为什么单独抽出：同步任务（{@link #runSync(long)}）在公开演示环境按产品要求放行，
+     * 若它继续走 {@link #queryRows} 会被 {@code requireCustomConnection()} 二次拦截；
+     * 因此同步链路直接调用本方法，而其他用户直接触发的读取仍保持原有防护。</p>
+     *
+     * @param ds     数据源行记录
+     * @param table  源表名、文件相对路径或 MinIO 的 bucket/object 路径
+     * @param limit  最大读取行数
+     * @param config 额外配置（REST 的 method/headers/body，MinIO 的 object 等）
+     * @return 数据行列表，每行是 列名 -> 值 的有序 Map
+     */
+    List<Map<String, Object>> readRows(Map<String, Object> ds, String table, int limit, Map<String, Object> config) {
         String type = str(ds.get("type"));
         String url = str(ds.get("connection_url"));
         String user = str(ds.get("username"));
@@ -1552,7 +1570,9 @@ public class DataSourceService {
      * @throws BusinessException 任务不存在时抛出 45021
      */
     public Map<String, Object> runSync(long taskId) {
-        sandbox.requireCustomConnection();
+        // 同步任务在公开演示环境放行：演示需要展示「数据源 → ABox」的完整链路，
+        // 因此不再调用 sandbox.requireCustomConnection()；读取统一走 readRows（不做沙箱校验），
+        // 而数据源测试、表清单、数据预览等其它外部连接仍保持原有拦截。
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ds_sync_task WHERE id = ?", taskId);
         if (rows.isEmpty()) {
             throw new BusinessException(45021, "同步任务不存在");
@@ -1621,8 +1641,9 @@ public class DataSourceService {
                 String sourceTable = mapping.get("source_table") == null ? "" : String.valueOf(mapping.get("source_table")).trim();
                 List<Map<String, Object>> mappings = JsonUtil.parseMapList(String.valueOf(
                         mapping.get("mappings_json") == null ? "" : mapping.get("mappings_json")));
-                // 最多读取 200 行源数据，避免单次同步量过大
-                List<Map<String, Object>> sourceRows = queryRows(ds, sourceTable, 200, new LinkedHashMap<>());
+                // 最多读取 200 行源数据，避免单次同步量过大；这里用 readRows 读取，
+                // 同步任务已在公开演示环境放行，不能再被 queryRows 的沙箱校验拦截
+                List<Map<String, Object>> sourceRows = readRows(ds, sourceTable, 200, new LinkedHashMap<>());
                 readRows += sourceRows.size();
                 List<SyncRow> trackedRows = new ArrayList<>();
                 for (int i = 0; i < sourceRows.size(); i++) {
