@@ -146,15 +146,23 @@ public class DynamicOntologyService {
         // 3. 动态检索实例与关系（属性匹配、类型继承、关系合法性、规则推导均在该方法内完成）
         List<Map<String, Object>> nodes = new ArrayList<>();
         List<Map<String, Object>> edges = new ArrayList<>();
+        List<Map<String, Object>> scopeCounts = new ArrayList<>();
+        int instanceTotal = 0;
         if (!keyword.isEmpty()) {
+            // typeCodes 为显式勾选的对象类型（用于统计各类型全量实例数），expandedTypes 为继承展开后的检索范围
             Map<String, Object> graphResult = retrieveInstances(
-                    tenant, keyword, lowerQuestion, terms, expandedTypes, limit, tbox);
+                    tenant, keyword, lowerQuestion, terms, typeCodes, expandedTypes, limit, tbox);
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> nodeList = (List<Map<String, Object>>) graphResult.get("nodes");
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> edgeList = (List<Map<String, Object>>) graphResult.get("edges");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> countList = (List<Map<String, Object>>) graphResult.get("scopeCounts");
             nodes = nodeList == null ? new ArrayList<>() : nodeList;
             edges = edgeList == null ? new ArrayList<>() : edgeList;
+            scopeCounts = countList == null ? new ArrayList<>() : countList;
+            Object totalRaw = graphResult.get("instanceTotal");
+            instanceTotal = totalRaw instanceof Number number ? number.intValue() : 0;
         }
 
         // 4. 选出需要返回元数据的对象类型：显式勾选的类型（含展开子类），或问题命中的类型 + 命中实例所属类型
@@ -201,6 +209,8 @@ public class DynamicOntologyService {
         result.put("objectTypes", objectTypes);
         result.put("nodes", nodes);
         result.put("edges", edges);
+        result.put("scopeCounts", scopeCounts);
+        result.put("instanceTotal", instanceTotal);
         result.put("count", objectTypes.size() + nodes.size());
         return result;
     }
@@ -575,16 +585,21 @@ public class DynamicOntologyService {
      * @param keyword         原始关键词/问题
      * @param lowerQuestion   小写问题文本
      * @param terms           提取出的检索词
+     * @param explicitTypes   显式勾选的对象类型（用于统计各类型实例总数，空表示未勾选）
      * @param selectedScope   显式勾选的对象类型及其子类型（空表示全部）
      * @param limit           返回实例总数上限
      * @param tbox            TBox 快照
-     * @return nodes（带 matched/depth 的实例列表）与 edges（两端都在结果内且通过 TBox 校验的关系列表）
+     * @return nodes（带 matched/depth 的实例列表）、edges（两端都在结果内且通过 TBox 校验的关系列表）、
+     *         scopeCounts（勾选对象类型的全量实例统计）与 instanceTotal（所选范围全量实例总数）
      */
     private Map<String, Object> retrieveInstances(String tenant, String keyword, String lowerQuestion,
-                                                  List<String> terms, List<String> selectedScope, int limit, Tbox tbox) {
+                                                  List<String> terms, List<String> explicitTypes,
+                                                  List<String> selectedScope, int limit, Tbox tbox) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("nodes", new ArrayList<Map<String, Object>>());
         result.put("edges", new ArrayList<Map<String, Object>>());
+        result.put("scopeCounts", new ArrayList<Map<String, Object>>());
+        result.put("instanceTotal", 0);
         // 1) 读取租户 ABox 实例图；图谱不可用时降级为空实例，仅返回本体元数据，避免打断整个工作流
         List<Map<String, Object>> allNodes;
         List<Map<String, Object>> allEdges;
@@ -602,6 +617,34 @@ public class DynamicOntologyService {
         }
         if (allNodes.isEmpty()) {
             return result;
+        }
+
+        // 1.1) 统计显式勾选对象类型的全量实例数（在 limit 截断前统计，保证“一共多少个”回答准确）
+        //      每个勾选类型单独统计（含继承展开的子类型），instanceTotal 为所选范围去重后的实例总数。
+        if (explicitTypes != null && !explicitTypes.isEmpty()) {
+            List<Map<String, Object>> scopeCounts = new ArrayList<>();
+            for (String typeCode : explicitTypes) {
+                List<String> typeScope = expandWithDescendants(List.of(typeCode), tbox);
+                int count = 0;
+                for (Map<String, Object> node : allNodes) {
+                    if (inTypeScope(node, typeScope, tbox)) {
+                        count++;
+                    }
+                }
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("code", typeCode);
+                row.put("name", typeNameOf(typeCode, tbox));
+                row.put("count", count);
+                scopeCounts.add(row);
+            }
+            int total = 0;
+            for (Map<String, Object> node : allNodes) {
+                if (inTypeScope(node, selectedScope, tbox)) {
+                    total++;
+                }
+            }
+            result.put("scopeCounts", scopeCounts);
+            result.put("instanceTotal", total);
         }
 
         // 2) 建立 URI -> 节点 索引，并按 TBox 属性定义计算每个节点的命中分
@@ -688,6 +731,17 @@ public class DynamicOntologyService {
                     }
                 }
                 seedUris = scoped;
+            }
+        }
+        // 3.4.2 显式勾选了对象类型且前面均未命中种子时，按勾选范围补全实例：
+        //       用户不知道具体编码/名称，只问“有哪些设备/一共有多少个”时，也能返回所选对象范围的数据。
+        //       未勾选对象类型时不触发该兜底，仍保持无关问题返回空结果的旧行为。
+        if (seedUris.isEmpty() && !selectedScope.isEmpty()) {
+            for (Map<String, Object> node : allNodes) {
+                String uri = String.valueOf(node.get("id"));
+                if (inTypeScope(node, selectedScope, tbox)) {
+                    seedUris.add(uri);
+                }
             }
         }
         // 3.5 种子按得分降序、URI 升序排序（得分相同按插入/URI 稳定排序）
@@ -795,6 +849,19 @@ public class DynamicOntologyService {
         result.put("nodes", new ArrayList<>(resultNodes.values()));
         result.put("edges", resultEdges);
         return result;
+    }
+
+    /**
+     * 查询对象类型编码对应的中文名称，用于实例统计结果展示；找不到时回退为类型编码。
+     */
+    private String typeNameOf(String code, Tbox tbox) {
+        for (Map<String, Object> row : tbox.typeRows) {
+            if (code != null && code.equals(value(row, "code"))) {
+                String name = value(row, "name");
+                return name.isEmpty() ? code : name;
+            }
+        }
+        return code == null ? "" : code;
     }
 
     /**

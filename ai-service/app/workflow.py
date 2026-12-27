@@ -513,6 +513,22 @@ class WorkflowRunner:
                 parts.append("规则：" + "；".join(rule_names))
             lines.append("；".join(parts))
             count += 1
+        # 勾选对象类型后的全量实例统计：即使实例列表只返回前 12 条，模型仍能准确回答“一共多少个”
+        scope_counts = out.get("scopeCounts") if isinstance(out, dict) else []
+        count_parts: List[str] = []
+        for item in (scope_counts or [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or item.get("code") or ""
+            code = item.get("code") or ""
+            count_parts.append(f"{name}（{code}）：{item.get('count', 0)} 个")
+        if count_parts:
+            lines.append("对象实例统计：" + "；".join(count_parts))
+            count += 1
+        instance_total = out.get("instanceTotal") if isinstance(out, dict) else None
+        if instance_total:
+            lines.append(f"所选范围实例总数：{instance_total}")
+            count += 1
         # 实例：最多展示 12 个，附带属性键值与是否直接命中标记；
         # 动态检索会把邻近关联实例一并返回（matched=false），用于回答“关联到哪张工单/订单”类问题。
         node_labels: Dict[str, str] = {}
@@ -1241,6 +1257,9 @@ class WorkflowRunner:
                     # 供 LLM 在回答中给出关联依据；旧后端不返回时默认为空列表保持兼容。
                     edges = (data.get("edges") if isinstance(data, dict) else None) or []
                     matched_terms = (data.get("matchedTerms") if isinstance(data, dict) else None) or []
+                    # 显式勾选对象类型时，后端会返回所选范围的全量实例统计，供 LLM 准确回答数量类问题
+                    scope_counts = (data.get("scopeCounts") if isinstance(data, dict) else None) or []
+                    instance_total = (data.get("instanceTotal") if isinstance(data, dict) else None) or 0
                     output = {
                         "mode": "match",
                         "keyword": keyword,
@@ -1249,6 +1268,8 @@ class WorkflowRunner:
                         "objectTypes": object_types,
                         "nodes": nodes,
                         "edges": edges,
+                        "scopeCounts": scope_counts,
+                        "instanceTotal": instance_total,
                         # rows 兼容旧模板 {{nodeId.rows}} 引用，返回匹配到的图谱实例节点
                         "rows": nodes,
                         "count": len(object_types) + len(nodes),
@@ -1264,6 +1285,8 @@ class WorkflowRunner:
                         "objectTypes": [],
                         "nodes": [],
                         "edges": [],
+                        "scopeCounts": [],
+                        "instanceTotal": 0,
                         "rows": [],
                         "count": 0,
                         "warning": f"本体匹配失败：{exc}",

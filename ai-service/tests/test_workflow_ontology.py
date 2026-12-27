@@ -115,6 +115,8 @@ class WorkflowOntologyTests(unittest.IsolatedAsyncioTestCase):
                 "nodes": [{"label": "CP-9001"}],
                 "edges": [{"source": "u1", "target": "u2", "label": "产生订单"}],
                 "matchedTerms": ["cp-9001", "充电订单"],
+                "scopeCounts": [{"code": "ChargePile", "name": "充电桩", "count": 3}],
+                "instanceTotal": 3,
             }
         )
         output, _ = await runner._execute_node(
@@ -124,8 +126,36 @@ class WorkflowOntologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output["count"], 2)
         self.assertEqual(output["edges"][0]["label"], "产生订单")
         self.assertEqual(output["matchedTerms"], ["cp-9001", "充电订单"])
+        # 显式勾选对象类型后的全量实例统计应透传，供 LLM 回答“一共有多少个”
+        self.assertEqual(output["scopeCounts"][0]["count"], 3)
+        self.assertEqual(output["instanceTotal"], 3)
         # 兼容旧模板引用 rows
         self.assertEqual(output["rows"], output["nodes"])
+
+    def test_format_ontology_block_includes_scope_counts(self):
+        """勾选对象类型后的全量统计应注入上下文，即使实例只展示前几条也能准确回答数量。"""
+        out = {
+            "mode": "match",
+            "objectTypes": [{"code": "ChargePile", "name": "充电桩"}],
+            "nodes": [
+                {
+                    "nodeUri": "urn:ontology:abox:default:CP-9001",
+                    "nodeType": "ChargePile",
+                    "nodeTypeName": "充电桩",
+                    "label": "CP-9001",
+                    "props": {"code": "CP-9001"},
+                    "matched": True,
+                }
+            ],
+            "edges": [],
+            "scopeCounts": [{"code": "ChargePile", "name": "充电桩", "count": 200}],
+            "instanceTotal": 200,
+        }
+        text, count = WorkflowRunner._format_ontology_block(out)
+        # 1 个对象类型 + 1 条对象实例统计 + 1 条范围总数 + 1 个实例 = 4 条上下文
+        self.assertEqual(count, 4)
+        self.assertIn("对象实例统计：充电桩（ChargePile）：200 个", text)
+        self.assertIn("所选范围实例总数：200", text)
 
     async def test_preview_injects_ontology_block_from_sparql_rows(self):
         """Prompt 预览应把上游本体节点的 SPARQL rows 注入到 User 消息与上下文统计中。"""

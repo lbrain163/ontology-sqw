@@ -333,7 +333,7 @@
                         </label>
                         <div v-if="!ontologyObjects.length" class="fs12 muted">暂无本体对象类型</div>
                       </div>
-                      <div class="fs12 muted">列表实时读取本体对象维护：新建对象类型后此处可直接勾选；不勾选时自动在全部本体对象中识别。</div>
+                      <div class="fs12 muted">列表实时读取本体对象维护：新建对象类型后此处可直接勾选；不勾选时自动在全部本体对象中识别。勾选后若问题没有命中具体编码，也会按所选类型返回实例列表与总数量。</div>
                     </div>
                     <div class="field mb12">
                       <label>检索问题模板（用于匹配本体对象、实例及其关联关系）</label>

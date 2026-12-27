@@ -234,6 +234,31 @@ class DynamicOntologyServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void selectedScopeFallbackReturnsInstancesAndCountsWhenNoKeywordMatch() {
+        // 用户不知道具体编码，只问“都有哪些/一共有多少个”，但显式勾选了对象类型范围
+        Map<String, Object> result = service.query("default",
+                body("都有哪些设备 一共有多少个", List.of("ChargePile", "ChargeOrder")));
+        List<Map<String, Object>> nodes = nodesOf(result);
+        List<Map<String, Object>> scopeCounts = (List<Map<String, Object>>) result.get("scopeCounts");
+        // 按所选范围补全两个类型下的实例：CP-9001 与 CO-9001
+        assertEquals(2, nodes.size());
+        assertEquals(2, result.get("instanceTotal"));
+        assertEquals(List.of("ChargePile", "ChargeOrder"), scopeCounts.stream().map(m -> m.get("code")).toList());
+        assertEquals(1, scopeCounts.get(0).get("count"));
+        assertEquals("充电桩", scopeCounts.get(0).get("name"));
+        assertEquals(1, scopeCounts.get(1).get("count"));
+        // 返回的节点与关系仍满足 TBox 约束
+        assertEquals(1, edgesOf(result).size());
+        // 未勾选对象类型时不做范围统计：scopeCounts 为空、instanceTotal 为 0，
+        // 且不触发“按勾选范围补全实例”的兜底（问题既没有提到对象类型也没有提到具体实例编码时仍返回空）
+        Map<String, Object> unscoped = service.query("default", body("一共有多少个", List.of()));
+        assertEquals(0, unscoped.get("instanceTotal"));
+        assertTrue(((List<?>) unscoped.get("scopeCounts")).isEmpty());
+        assertTrue(nodesOf(unscoped).isEmpty());
+    }
+
+    @Test
     void graphFailureFallsBackToMetadataWithoutThrowing() {
         when(graph.instanceGraph(anyString(), anyList(), eq(0))).thenThrow(new RuntimeException("fuseki down"));
         Map<String, Object> result = service.query("default", body("充电订单有哪些字段", List.of("ChargeOrder")));
