@@ -114,7 +114,7 @@ public class DynamicOntologyService {
      *
      * @param tenant 租户标识（决定读取哪个租户的 ABox 实例图）
      * @param body   请求体：objectTypes（数组或逗号字符串，可选）、objectType（旧参数）、
-     *               keyword（问题/关键词，通常为渲染后的 {{question}}）、limit（1~50，默认 50）
+     *               keyword（问题/关键词，通常为渲染后的 {{question}}）、limit（1~500，默认 200）
      * @return 统一结果 Map：objectType、selectedObjectTypes、keyword、matchedTerms、
      *         objectTypes（元数据）、nodes（实例+属性）、edges（实例关系）、count
      */
@@ -126,9 +126,9 @@ public class DynamicOntologyService {
         // 1. 解析请求参数（保持与旧接口完全兼容）
         String objectType = JsonUtil.str(body, "objectType").trim();
         String keyword = JsonUtil.str(body, "keyword").trim();
-        // limit 限制在 [1, 50] 区间，默认 50：与 AI 侧实例明细注入上限保持一致，
-        // 避免默认 20 条让模型只看到部分设备明细、误答“只有 10/20 个设备”
-        int limit = Math.min(Math.max(JsonUtil.intVal(body, "limit", 50), 1), 50);
+        // limit 限制在 [1, 500] 区间，默认 200：与 AI 侧实例明细注入上限保持一致，
+        // 用户要求“全部展示”时能一次性返回所选范围内的全部实例明细（200 个能源管家设备即可完整给出）
+        int limit = Math.min(Math.max(JsonUtil.intVal(body, "limit", 200), 1), 500);
         // 解析对象类型编码列表：支持 objectTypes 数组 / 逗号字符串，兼容旧参数 objectType
         List<String> typeCodes = parseTypes(body.get("objectTypes"));
         // explicitTypes=true 表示调用方显式勾选了本体对象类型（工作流“本体匹配”节点）
@@ -845,7 +845,44 @@ public class DynamicOntologyService {
             frontier = next;
         }
 
-        // 6) 收集两端都在结果节点集合内的合法边（关系名称优先取 TBox 定义，保证与模型一致）
+        // 6) 按勾选类型轮询补全实例明细：
+        //    身份命中或类型兜底只覆盖少数类型时（例如问句里的“设备”只命中 9 个种子设备），
+        //    其余已勾选类型（如能源管家设备 200 个）原本一条明细都拿不到，模型只能回答“仅有统计、未提供逐个实例”。
+        //    这里在不超出 limit 的前提下，按类型轮流补入实例，保证每种勾选类型都有明细样本，且不会让单一类型占满额度。
+        if (!selectedScope.isEmpty() && resultNodes.size() < limit) {
+            // 6.1 按类型分组：只收集已勾选范围内、且尚未进入结果的实例，保持 allNodes 的稳定顺序保证结果可复现
+            Map<String, List<String>> pendingByType = new LinkedHashMap<>();
+            for (Map<String, Object> node : allNodes) {
+                String uri = String.valueOf(node.get("id"));
+                if (resultNodes.containsKey(uri) || !inTypeScope(node, selectedScope, tbox)) {
+                    continue;
+                }
+                String type = String.valueOf(node.get("type"));
+                pendingByType.computeIfAbsent(type, key -> new ArrayList<>()).add(uri);
+            }
+            // 6.2 轮询各类型逐条补入：每轮每个类型最多补 1 条，直到结果达到 limit 或没有可补实例
+            boolean appended = true;
+            while (appended && resultNodes.size() < limit) {
+                appended = false;
+                for (List<String> pendingUris : pendingByType.values()) {
+                    if (pendingUris.isEmpty()) {
+                        continue;
+                    }
+                    if (resultNodes.size() >= limit) {
+                        break;
+                    }
+                    String uri = pendingUris.remove(0);
+                    Map<String, Object> node = nodeByUri.get(uri);
+                    if (node != null) {
+                        // 补全实例不是问句直接命中的种子，因此 matched=false、identityMatched=false
+                        resultNodes.put(uri, presentNode(node, false, 0, false));
+                        appended = true;
+                    }
+                }
+            }
+        }
+
+        // 7) 收集两端都在结果节点集合内的合法边（关系名称优先取 TBox 定义，保证与模型一致）
         List<Map<String, Object>> resultEdges = new ArrayList<>();
         int edgeLimit = Math.max(limit * 2, 10);
         Set<String> included = resultNodes.keySet();
@@ -880,7 +917,7 @@ public class DynamicOntologyService {
             resultEdges.add(e);
         }
 
-        // 7) 简单规则推导与校验：推导属性写入节点 derivedProps，约束不满足写入 ruleWarnings
+        // 8) 简单规则推导与校验：推导属性写入节点 derivedProps，约束不满足写入 ruleWarnings
         applyRules(resultNodes, resultEdges, tbox);
 
         result.put("nodes", new ArrayList<>(resultNodes.values()));

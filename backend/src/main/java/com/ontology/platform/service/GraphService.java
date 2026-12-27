@@ -437,9 +437,10 @@ public class GraphService {
      */
     public Map<String, Object> instanceGraph(String tenant, List<String> types, int limit) {
         String graph = aboxGraph(tenant);
-        // 单次最多读取 5000 条三元组
+        // 单次最多读取 30000 条三元组：同步进来的实例带十几个属性，5000 条只能覆盖几十个实例，
+        // 会导致“全部展示”时后半部分实例缺属性或整条丢失；30000 条可覆盖数百个实例的完整明细
         List<Map<String, String>> rows = fuseki.query(PREFIXES +
-                "SELECT ?s ?p ?o WHERE { GRAPH <" + graph + "> { ?s ?p ?o } } LIMIT 5000");
+                "SELECT ?s ?p ?o WHERE { GRAPH <" + graph + "> { ?s ?p ?o } } LIMIT 30000");
         return parseInstances(tenant, types, limit, rows);
     }
 

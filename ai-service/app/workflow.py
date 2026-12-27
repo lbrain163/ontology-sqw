@@ -537,11 +537,11 @@ class WorkflowRunner:
         if instance_total:
             lines.append(f"所选范围实例总数：{instance_total}")
             count += 1
-        # 实例明细注入上限：一次最多向 Prompt 注入 50 个实例的属性键值。
-        # 上限与后端 limit 的最大值（50）保持一致，避免后端已返回但这里又被截掉一半，
-        # 造成“后端查到几十个、模型只看到十个”的口径偏差。
-        instance_detail_limit = 50
-        # 实例：最多展示 50 个，附带属性键值与是否直接命中标记；
+        # 实例明细注入上限：一次最多向 Prompt 注入 200 个实例的属性键值。
+        # 上限与后端 limit 的最大值保持同步，用户问“全部展示”时能把所选范围（如 200 个能源管家设备）完整给到模型，
+        # 避免后端已返回全部、这里又截掉一半，造成“统计有 200 个、明细只有几十条”的口径偏差。
+        instance_detail_limit = 200
+        # 实例：最多展示 200 个，附带属性键值与是否直接命中标记；
         # 动态检索会把邻近关联实例一并返回（matched=false），用于回答“关联到哪张工单/订单”类问题。
         node_labels: Dict[str, str] = {}
         shown_instances = 0
@@ -1258,18 +1258,18 @@ class WorkflowRunner:
                     raise AIError(ERR_WORKFLOW_FAILED, "本体图谱服务查询失败，请检查服务状态和查询范围。") from exc
                 except httpx.HTTPError as exc:
                     raise AIError(ERR_WORKFLOW_FAILED, "本体图谱服务暂不可用，请稍后重试。") from exc
-                # 关联查询模式的实例上限：未配置时取 50，与 match 模式及后端上限保持一致
-                graph = QuestionGraph(data, config.get("limit") or 50)
+                # 关联查询模式的实例上限：未配置时取 200，与 match 模式及后端默认值保持一致
+                graph = QuestionGraph(data, config.get("limit") or 200)
                 output = graph.query(question, inputs.get("history"))
             elif mode in ("match", "structured", "object"):
                 # 关键词模板默认取工作流问题，支持 {{question}} / {{nodeId.field}} 变量
                 keyword = _render_template(str(config.get("keyword") or "{{question}}"), ctx).strip()
                 try:
-                    # 匹配模式实例上限默认 50（后端 limit 最大值），避免默认 20 条把设备清单截断
-                    limit = int(config.get("limit") or 50)
+                    # 匹配模式实例上限默认 200（与后端默认值一致），保证“全部展示”类问句能拿到完整清单
+                    limit = int(config.get("limit") or 200)
                 except (TypeError, ValueError):
-                    limit = 50
-                limit = min(max(limit, 1), 50)
+                    limit = 200
+                limit = min(max(limit, 1), 500)
                 try:
                     data = await self._call_backend(
                         "POST",
