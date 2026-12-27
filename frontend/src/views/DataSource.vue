@@ -13,6 +13,39 @@
       </div>
     </div>
 
+    <!-- TBox / ABox 操作引导：把「接数据源 → 建模 TBox → 字段映射 → 同步 ABox」串联成四步，避免入口分散 -->
+    <div class="card mb14" style="box-shadow: none; background: linear-gradient(135deg, #fbfaff, #f6f3ff)">
+      <div class="row-between wrap" style="margin-bottom: 10px">
+        <div>
+          <div class="bold" style="color: var(--text)">数据源 → TBox → ABox 操作流程</div>
+          <div class="fs12 muted">先到「本体模型构建」从数据源建模并发布 TBox，再返回本页配置字段映射、创建同步任务生成 ABox 实例。</div>
+        </div>
+        <router-link class="btn btn-sm btn-primary" :to="{ path: '/ontology', query: { tab: 'ai', mode: 'source' } }">② 去从数据源建模 TBox →</router-link>
+      </div>
+      <div class="grid g4">
+        <div :style="stepStyle(activeTab === 'ds')" @click="activeTab = 'ds'">
+          <div class="fs12 muted">步骤 1</div>
+          <div class="bold" style="color: var(--text)">接入数据源</div>
+          <div class="fs12 muted">已接入 {{ datasources.length }} 个数据源</div>
+        </div>
+        <router-link :to="{ path: '/ontology', query: { tab: 'ai', mode: 'source' } }" :style="stepStyle(false)">
+          <div class="fs12 muted">步骤 2</div>
+          <div class="bold" style="color: var(--primary)">构建 TBox（从数据源建模）</div>
+          <div class="fs12 muted">勾选业务表生成对象、属性、关系并发布</div>
+        </router-link>
+        <div :style="stepStyle(activeTab === 'map')" @click="activeTab = 'map'">
+          <div class="fs12 muted">步骤 3</div>
+          <div class="bold" style="color: var(--text)">配置字段映射</div>
+          <div class="fs12 muted">已配置 {{ mappings.length }} 条映射</div>
+        </div>
+        <div :style="stepStyle(activeTab === 'task')" @click="activeTab = 'task'">
+          <div class="fs12 muted">步骤 4</div>
+          <div class="bold" style="color: var(--text)">同步 ABox 实例</div>
+          <div class="fs12 muted">已创建 {{ tasks.length }} 个同步任务</div>
+        </div>
+      </div>
+    </div>
+
     <!-- 概览 KPI 区：数据源数（在线/异常）、字段映射数、同步任务数、最近同步成功率 -->
     <div class="grid g4 mb14">
       <div class="kpi">
@@ -364,19 +397,40 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import SourceSettings from '../components/auto/SourceSettings.vue'
 import { useAuthStore } from '../stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
 
+/** 路由对象：支持通过 ?tab=map 或 ?tab=task 直接定位到字段映射 / 同步任务页签 */
+const route = useRoute()
 /** 页面数据加载中标记 */
 const auth = useAuthStore()
 const loading = ref(true)
 /** 弹窗表单提交中标记 */
 const busy = ref(false)
 /** 当前激活标签页：ds（数据源接入）/ map（字段映射）/ task（同步任务与日志） */
-const activeTab = ref('ds')
+const initialTab = String(route.query.tab || 'ds')
+const activeTab = ref(['ds', 'map', 'task'].includes(initialTab) ? initialTab : 'ds')
+
+/**
+ * 生成流程步骤卡片的内联样式：当前页签对应步骤高亮，其余步骤保持普通样式。
+ * @param active 是否高亮当前步骤
+ */
+function stepStyle(active: boolean) {
+  return {
+    display: 'block',
+    padding: '10px 12px',
+    border: active ? '1px solid var(--primary)' : '1px solid var(--line)',
+    borderRadius: '10px',
+    background: active ? '#ffffff' : 'rgba(255,255,255,0.72)',
+    cursor: 'pointer',
+    textDecoration: 'none',
+    color: 'inherit',
+  }
+}
 /** 正在测试连接的数据源 ID（禁用对应按钮并显示测试中文案） */
 const testingId = ref<number | null>(null)
 /** 正在执行同步的任务 ID（禁用对应按钮并显示同步中文案） */

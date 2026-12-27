@@ -377,6 +377,21 @@ public class OntologyService {
     public List<Map<String, Object>> listObjects() {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id, code, name, parent, source, status, term, description FROM ont_object_type ORDER BY id");
+        // 统计当前租户 ABox 辅助表中各对象类型的实例数量，供对象列表展示；失败不影响本体对象查询
+        Map<String, Integer> instanceCounts = new HashMap<>();
+        try {
+            for (Map<String, Object> countRow : jdbc.queryForList(
+                    "SELECT node_type, COUNT(*) AS cnt FROM graph_node_meta WHERE tenant_id = ? GROUP BY node_type",
+                    ContextUtil.tenantId())) {
+                Object type = countRow.get("node_type");
+                Object cnt = countRow.get("cnt");
+                if (type != null && cnt instanceof Number) {
+                    instanceCounts.put(String.valueOf(type), ((Number) cnt).intValue());
+                }
+            }
+        } catch (Exception ignored) {
+            // 图谱实例统计为辅助展示信息，查询失败时实例数按 0 处理，不阻塞对象列表
+        }
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> row : rows) {
             long objectId = ((Number) row.get("id")).longValue();
@@ -412,6 +427,8 @@ public class OntologyService {
             obj.put("attributes", attrs);
             obj.put("attrsCount", attrs.size());
             obj.put("n", attrs.size());
+            // 当前租户下该对象类型已生成的 ABox 实例数量（来源：graph_node_meta）
+            obj.put("instanceCount", instanceCounts.getOrDefault(code, 0));
             result.add(obj);
         }
         return result;

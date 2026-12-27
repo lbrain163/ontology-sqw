@@ -4,7 +4,11 @@
     <h3>{{ isDraft ? '已加入草稿' : '已保存到版本' }} {{ version }} <span class="tag green">{{ isDraft ? '尚未发布' : savedStatus }}</span></h3>
     <p>本次共 {{ total }} 项改动。{{ isDraft ? '现有对象和已发布版本保持不变。' : '可在版本管理中核对当前生效版本。' }}</p>
     <ChangeList :changes="saved" :objects="objects" />
-    <button class="btn btn-primary" @click="emit('saved')">查看版本管理</button>
+    <div class="row wrap" style="margin-top: 12px">
+      <button class="btn btn-primary" @click="emit('saved')">查看版本管理</button>
+      <router-link class="btn" :to="{ path: '/datasource', query: { tab: 'map' } }">去配置 ABox 实例 →</router-link>
+    </div>
+    <p class="fs12 muted" style="margin-top: 8px">下一步：先在版本管理发布该 TBox 版本，再到「数据源配置与接入」配置字段映射并同步 ABox 实例。</p>
   </div>
   <template v-else>
     <div class="audit">

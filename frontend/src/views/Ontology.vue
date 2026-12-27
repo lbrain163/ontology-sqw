@@ -64,11 +64,12 @@
                   <th>对象标识</th>
                   <th>父类</th>
                   <th>属性</th>
+                  <th>实例数</th>
                   <th>来源</th>
                   <th>状态</th>
                   <th>业务术语</th>
                   <th>说明</th>
-                  <th style="width: 160px">操作</th>
+                  <th style="width: 210px">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -82,6 +83,10 @@
                       {{ o.attrs.slice(0, 3).map((a: any) => a.name).join('、') }}<span v-if="o.attrs.length > 3"> 等</span>
                     </div>
                   </td>
+                  <td>
+                    <div><span class="tag">{{ o.instanceCount ?? 0 }} 个实例</span></div>
+                    <router-link class="fs12" :to="{ path: '/datasource', query: { tab: 'map' } }">去配置 ABox →</router-link>
+                  </td>
                   <td>{{ o.source || '—' }}</td>
                   <td><span class="tag" :class="o.status === '已发布' ? 'green' : 'yellow'">{{ o.status }}</span></td>
                   <td>{{ o.term || '—' }}</td>
@@ -94,7 +99,7 @@
                   </td>
                 </tr>
                 <tr v-if="!filteredObjects.length">
-                  <td colspan="9"><div class="empty">暂无匹配的对象类型</div></td>
+                  <td colspan="10"><div class="empty">暂无匹配的对象类型</div></td>
                 </tr>
               </tbody>
             </table>
@@ -361,6 +366,15 @@
             <span class="muted fs12">发布版本会生成完整模型快照并写入 Fuseki schema 与 urn:ontology:schema_v{version} 命名图；回滚会恢复快照并重写 Schema。</span>
             <span style="flex: 1"></span>
             <button class="btn btn-sm btn-primary" @click="openVersionModal">＋ 新建版本</button>
+          </div>
+          <!-- 发布后引导：TBox 发布完成后，提示去数据源页配置字段映射并同步 ABox 实例 -->
+          <div class="row-between wrap" style="margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fbfaff">
+            <span class="fs13">
+              <template v-if="lastPublished">版本 {{ lastPublished }} 已发布，</template>
+              <template v-else>TBox 发布后，</template>
+              到「数据源配置与接入」配置字段映射并同步 ABox 实例。
+            </span>
+            <router-link class="btn btn-sm btn-primary" :to="{ path: '/datasource', query: { tab: 'map' } }">去配置字段映射并同步 ABox →</router-link>
           </div>
           <div class="table-wrap">
             <table>
@@ -931,6 +945,8 @@ watch(bySource, value => { if (value) sourceOpened.value = true })
 const reviewSequence = ref(0)
 const rematchId = ref('')
 const publishError = ref('')
+/** 最近一次发布成功的版本号，用于在版本管理页展示同步 ABox 的后续引导 */
+const lastPublished = ref('')
 const draft = ref<Draft>()
 
 // 属性可选的基础数据类型
@@ -1505,6 +1521,7 @@ async function publishVersion(v: any) {
   try {
     publishError.value = ''
     await http.post(`/api/ontology/versions/${v.id}/publish`, {})
+    lastPublished.value = v.version
     ElMessage.success(`版本 ${v.version} 已发布`)
     await loadAll()
   } catch (e: any) {
