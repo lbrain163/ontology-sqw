@@ -26,7 +26,7 @@
       <div class="sources">
         <div class="row-between wrap">
           <h3>选择数据源</h3>
-          <router-link to="/datasource">管理数据源</router-link>
+          <router-link :to="{ path: '/data-modeling', query: { tab: 'ds' } }">管理数据源</router-link>
         </div>
         <p>MySQL · 仅显示授权范围</p>
         <button v-for="s in sources" :key="s.sourceId" class="choice" :aria-pressed="s.sourceId === source?.sourceId"
@@ -75,7 +75,7 @@
         </template>
         <div v-else-if="busy" role="status" class="empty">正在核对数据源和授权范围…</div>
         <div v-else class="progress">
-          <p v-if="!error">{{ source ? unavailable(source) : '暂无可用来源。请到「数据源配置与接入」核对连接和授权。' }}</p>
+          <p v-if="!error">{{ source ? unavailable(source) : '暂无可用来源。请到「数据建模与 ABox」的数据源接入核对连接和授权。' }}</p>
           <button class="btn" @click="reload()">重新检查</button>
         </div>
       </div>
@@ -137,7 +137,7 @@ const jobId = ref(props.rematchId || (!legacy && String(route.query.jobId || '')
 const user = useAuthStore().user
 onBeforeRouteLeave(to => {
   pendingSelection.delete(user)
-  if (to.name === 'datasource' && !jobId.value && usable(source.value)) {
+  if (['datasource', 'data-modeling'].includes(String(to.name)) && !jobId.value && usable(source.value)) {
     const {sourceId, revision} = source.value
     pendingSelection.set(user, {sourceId, revision, tableIds:[...selected.value]})
   }
@@ -155,7 +155,8 @@ let timer: number
 let disposed = false
 let request = ''
 function remember() {
-  if (!disposed && route.name === 'ontology') router.replace({ path: '/ontology', query: {
+  // 保留当前页面路径（本体建模内嵌或数据建模与 ABox 页面），只更新建模相关查询参数
+  if (!disposed && ['ontology', 'datasource', 'data-modeling'].includes(String(route.name))) router.replace({ path: route.path, query: {
     tab: 'ai', mode: 'source', sourceId: source.value?.sourceId ?? scope.value?.sourceId, jobId: jobId.value || undefined,
   } })
 }
@@ -281,7 +282,15 @@ onMounted(() => {
   if (jobId.value) poll(!!props.rematchId)
   else reload(legacy ? undefined : previous)
 })
-onBeforeUnmount(() => { disposed = true; window.clearTimeout(timer) })
+onBeforeUnmount(() => {
+  // 同一页面切换页签也会卸载本组件，卸载前保存已选范围，回到 AI 建模/数据源页签时不丢失勾选
+  if (!jobId.value && usable(source.value)) {
+    const {sourceId, revision} = source.value
+    pendingSelection.set(user, {sourceId, revision, tableIds:[...selected.value]})
+  }
+  disposed = true
+  window.clearTimeout(timer)
+})
 </script>
 
 <style scoped>

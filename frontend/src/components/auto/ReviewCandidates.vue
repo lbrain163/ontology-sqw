@@ -6,9 +6,9 @@
     <ChangeList :changes="saved" :objects="objects" />
     <div class="row wrap" style="margin-top: 12px">
       <button class="btn btn-primary" @click="emit('saved')">查看版本管理</button>
-      <router-link class="btn" :to="{ path: '/datasource', query: { tab: 'map' } }">去配置 ABox 实例 →</router-link>
+      <router-link class="btn" :to="{ path: '/data-modeling', query: { tab: 'map' } }">去配置 ABox 实例 →</router-link>
     </div>
-    <p class="fs12 muted" style="margin-top: 8px">下一步：先在版本管理发布该 TBox 版本，再到「数据源配置与接入」配置字段映射并同步 ABox 实例。</p>
+    <p class="fs12 muted" style="margin-top: 8px">下一步：先在版本管理发布该 TBox 版本，再回到「数据建模与 ABox」配置字段映射并同步 ABox 实例。</p>
   </div>
   <template v-else>
     <div class="audit">

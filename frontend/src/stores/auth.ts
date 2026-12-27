@@ -41,7 +41,7 @@ export const useAuthStore = defineStore('auth', {
     canVisit: (state) => (path: string) => {
       const role = state.user?.roleCode
       if (path === '/system') return role === 'system'
-      if (['/audit', '/datasource', '/qa'].includes(path)) return !!role && role !== 'readonly'
+      if (['/audit', '/data-modeling', '/datasource', '/qa'].includes(path)) return !!role && role !== 'readonly'
       return true
     },
     /** 展示用用户名：优先 name，其次 username，兜底「用户」 */

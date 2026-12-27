@@ -2,7 +2,7 @@
   <section v-if="enabled" class="model-settings">
     <div class="row-between wrap">
       <h3>MySQL 数据源 · 本体建模</h3>
-      <router-link :to="{path:'/ontology',query:{tab:'ai',mode:'source',sourceId:returnId}}">返回 AI 辅助建模</router-link>
+      <router-link :to="{path:'/data-modeling',query:{tab:'ai',mode:'source',sourceId:returnId}}">返回 AI 辅助建模</router-link>
     </div>
     <p>沿用平台连接。启用后，管理员可在授权范围内选表建模。停用后保留连接、本体和历史结果。</p>
     <p v-if="error" role="alert">{{ error }} <button class="btn btn-xs" @click="load">重新检查</button></p>

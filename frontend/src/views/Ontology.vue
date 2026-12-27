@@ -1,5 +1,5 @@
 <template>
-  <div class="page modeling-page" :class="{compact: autoEnabled && activeTab === 'ai'}">
+  <div class="page modeling-page">
     <!-- 页面头部：标题说明 + 刷新全部本体数据 -->
     <div class="page-head">
       <div>
@@ -35,7 +35,7 @@
       </div>
     </div>
 
-    <!-- 主内容卡片：多页签切换（对象类型 / 对象关系 / 约束规则 / 业务数据类型 / 术语与枚举 / 版本管理 / AI 辅助建模） -->
+    <!-- 主内容卡片：多页签切换（对象类型 / 对象关系 / 约束规则 / 业务数据类型 / 术语与枚举 / 版本管理） -->
     <div class="card flush">
       <div class="tabs" style="margin: 0; padding: 0 14px">
         <div v-for="t in tabs" :key="t.key" class="tab" :class="{ active: activeTab === t.key }" @click="activeTab = t.key">
@@ -69,6 +69,7 @@
                   <th>状态</th>
                   <th>业务术语</th>
                   <th>说明</th>
+                  <th>更新时间</th>
                   <th style="width: 210px">操作</th>
                 </tr>
               </thead>
@@ -85,12 +86,13 @@
                   </td>
                   <td>
                     <div><span class="tag">{{ o.instanceCount ?? 0 }} 个实例</span></div>
-                    <router-link class="fs12" :to="{ path: '/datasource', query: { tab: 'map' } }">去配置 ABox →</router-link>
+                    <router-link class="fs12" :to="{ path: '/data-modeling', query: { tab: 'map' } }">去配置 ABox →</router-link>
                   </td>
                   <td>{{ o.source || '—' }}</td>
                   <td><span class="tag" :class="o.status === '已发布' ? 'green' : 'yellow'">{{ o.status }}</span></td>
                   <td>{{ o.term || '—' }}</td>
                   <td style="max-width: 220px">{{ o.desc || '—' }}</td>
+                  <td class="fs12 muted" style="white-space: nowrap">{{ o.updatedAt || '—' }}</td>
                   <td>
                     <div class="actions">
                       <button class="btn btn-xs" @click="openObjectModal(o)">编辑</button>
@@ -99,7 +101,7 @@
                   </td>
                 </tr>
                 <tr v-if="!filteredObjects.length">
-                  <td colspan="10"><div class="empty">暂无匹配的对象类型</div></td>
+                  <td colspan="11"><div class="empty">暂无匹配的对象类型</div></td>
                 </tr>
               </tbody>
             </table>
@@ -126,6 +128,7 @@
                   <th>反向关系</th>
                   <th>建模目标</th>
                   <th>状态</th>
+                  <th>更新时间</th>
                   <th style="width: 160px">操作</th>
                 </tr>
               </thead>
@@ -143,6 +146,7 @@
                   </td>
                   <td>{{ r.target || '—' }}</td>
                   <td><span class="tag green">{{ r.status || '已发布' }}</span></td>
+                  <td class="fs12 muted" style="white-space: nowrap">{{ r.updatedAt || '—' }}</td>
                   <td>
                     <div class="actions">
                       <button class="btn btn-xs" @click="openRelationModal(r)">编辑</button>
@@ -151,7 +155,7 @@
                   </td>
                 </tr>
                 <tr v-if="!filteredRelations.length">
-                  <td colspan="10"><div class="empty">暂无匹配的对象关系</div></td>
+                  <td colspan="11"><div class="empty">暂无匹配的对象关系</div></td>
                 </tr>
               </tbody>
             </table>
@@ -176,6 +180,7 @@
                   <th>级别</th>
                   <th>启用</th>
                   <th>说明</th>
+                  <th>更新时间</th>
                   <th style="width: 160px">操作</th>
                 </tr>
               </thead>
@@ -193,6 +198,7 @@
                     <button class="btn btn-xs" :class="r.on ? 'btn-green' : ''" @click="toggleRule(r)">{{ r.on ? '已启用' : '已停用' }}</button>
                   </td>
                   <td style="max-width: 240px">{{ r.desc || '—' }}</td>
+                  <td class="fs12 muted" style="white-space: nowrap">{{ r.updatedAt || '—' }}</td>
                   <td>
                     <div class="actions">
                       <button class="btn btn-xs" @click="openRuleModal(r)">编辑</button>
@@ -201,7 +207,7 @@
                   </td>
                 </tr>
                 <tr v-if="!rules.length">
-                  <td colspan="7"><div class="empty">暂无约束规则</div></td>
+                  <td colspan="8"><div class="empty">暂无约束规则</div></td>
                 </tr>
               </tbody>
             </table>
@@ -227,6 +233,7 @@
                   <th>校验规则</th>
                   <th>引用</th>
                   <th>状态</th>
+                  <th>更新时间</th>
                   <th style="width: 160px">操作</th>
                 </tr>
               </thead>
@@ -250,6 +257,7 @@
                   </td>
                   <td><span class="tag" :class="d.refCount > 0 ? 'blue' : 'gray'">{{ d.refCount }} 个属性</span></td>
                   <td><span class="tag" :class="d.status === '启用' ? 'green' : 'gray'">{{ d.status }}</span></td>
+                  <td class="fs12 muted" style="white-space: nowrap">{{ d.updatedAt || '—' }}</td>
                   <td>
                     <div class="actions">
                       <button class="btn btn-xs" @click="openDtypeModal(d)">编辑</button>
@@ -258,7 +266,7 @@
                   </td>
                 </tr>
                 <tr v-if="!dtypes.length">
-                  <td colspan="9"><div class="empty">暂无业务数据类型</div></td>
+                  <td colspan="10"><div class="empty">暂无业务数据类型</div></td>
                 </tr>
               </tbody>
             </table>
@@ -281,6 +289,7 @@
                       <th>定义</th>
                       <th>同义词</th>
                       <th>关联对象</th>
+                      <th>更新时间</th>
                       <th style="width: 110px">操作</th>
                     </tr>
                   </thead>
@@ -290,6 +299,7 @@
                       <td style="max-width: 260px">{{ t.def }}</td>
                       <td>{{ t.syn || '—' }}</td>
                       <td>{{ t.obj || '—' }}</td>
+                      <td class="fs12 muted" style="white-space: nowrap">{{ t.updatedAt || '—' }}</td>
                       <td>
                         <div class="actions">
                           <button class="btn btn-xs" @click="openTermModal(t)">编辑</button>
@@ -298,7 +308,7 @@
                       </td>
                     </tr>
                     <tr v-if="!terms.length">
-                      <td colspan="5"><div class="empty">暂无术语</div></td>
+                      <td colspan="6"><div class="empty">暂无术语</div></td>
                     </tr>
                   </tbody>
                 </table>
@@ -316,6 +326,7 @@
                       <th>枚举名称</th>
                       <th>枚举值</th>
                       <th>说明</th>
+                      <th>更新时间</th>
                       <th style="width: 110px">操作</th>
                     </tr>
                   </thead>
@@ -328,6 +339,7 @@
                         </div>
                       </td>
                       <td>{{ e.description || '—' }}</td>
+                      <td class="fs12 muted" style="white-space: nowrap">{{ e.updatedAt || '—' }}</td>
                       <td>
                         <div class="actions">
                           <button class="btn btn-xs" @click="openEnumModal(e)">编辑</button>
@@ -336,7 +348,7 @@
                       </td>
                     </tr>
                     <tr v-if="!enums.length">
-                      <td colspan="4"><div class="empty">暂无枚举</div></td>
+                      <td colspan="5"><div class="empty">暂无枚举</div></td>
                     </tr>
                   </tbody>
                 </table>
@@ -372,18 +384,20 @@
             <span class="fs13">
               <template v-if="lastPublished">版本 {{ lastPublished }} 已发布，</template>
               <template v-else>TBox 发布后，</template>
-              到「数据源配置与接入」配置字段映射并同步 ABox 实例。
+              到「数据建模与 ABox」配置字段映射并同步 ABox 实例。
             </span>
-            <router-link class="btn btn-sm btn-primary" :to="{ path: '/datasource', query: { tab: 'map' } }">去配置字段映射并同步 ABox →</router-link>
+            <router-link class="btn btn-sm btn-primary" :to="{ path: '/data-modeling', query: { tab: 'map' } }">去配置字段映射并同步 ABox →</router-link>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>版本号</th>
+                  <th>来源</th>
                   <th>状态</th>
                   <th>当前版本</th>
                   <th>发布日期</th>
+                  <th>更新时间</th>
                   <th>操作人</th>
                   <th>更新说明</th>
                   <th style="width: 210px">操作</th>
@@ -392,12 +406,23 @@
               <tbody>
                 <tr v-for="v in versions" :key="v.id">
                   <td class="bold" style="color: var(--text)">{{ v.version }}</td>
+                  <!-- 来源列：直接展示版本来源类型、数据源名称与勾选表，无需点开改动详情 -->
+                  <td style="max-width: 260px">
+                    <span class="tag" :class="v.autoModel ? 'blue' : 'gray'">{{ v.origin || (v.autoModel ? '数据源建模' : '手工创建') }}</span>
+                    <div v-if="v.autoModel" class="fs12 muted" style="margin-top: 4px; line-height: 1.6">
+                      <template v-if="v.sourceName || v.sourceTables?.length">
+                        {{ v.sourceName || '未记录数据源' }}<template v-if="v.sourceTables?.length"> · 表：{{ v.sourceTables.join('、') }}</template>
+                      </template>
+                      <template v-else>未记录来源表</template>
+                    </div>
+                  </td>
                   <td><span class="tag" :class="v.status === '已发布' ? 'green' : 'yellow'">{{ v.status }}</span></td>
                   <td>
                     <span v-if="v.is_current" class="tag">当前</span>
                     <span v-else class="muted">—</span>
                   </td>
                   <td>{{ v.release_date || '—' }}</td>
+                  <td class="fs12 muted" style="white-space: nowrap">{{ v.updated_at || '—' }}</td>
                   <td>{{ v.operator || '—' }}</td>
                   <td style="max-width: 260px">{{ v.note || '—' }}</td>
                   <td>
@@ -411,7 +436,7 @@
                   </td>
                 </tr>
                 <tr v-if="!versions.length">
-                  <td colspan="7"><div class="empty">暂无版本记录</div></td>
+                  <td colspan="9"><div class="empty">暂无版本记录</div></td>
                 </tr>
               </tbody>
             </table>
@@ -420,86 +445,6 @@
         </template>
 
         <PvM1Preview v-if="legacyEnabled && activeTab === 'pv-m1'" />
-        <div v-if="autoEnabled && activeTab === 'ai'" class="grid g2 mb14 ao" role="group" aria-label="建模方式">
-          <button class="choice" :aria-pressed="!bySource" @click="bySource = false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M17 3l4 4-10 10-5 1 1-5z" /></svg>
-            <span class="grow"><b>按业务描述建模</b><small>写下业务需求，生成对象、关系和规则建议</small></span>
-            <span class="radio"></span>
-          </button>
-          <button class="choice" :aria-pressed="bySource" @click="bySource = true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" /></svg>
-            <span class="grow"><b>从数据源建模</b><span class="vendor">NVIDIA Auto Ontology</span><small>勾选业务表，从表结构中识别对象和关联</small></span>
-            <span class="radio"></span>
-          </button>
-        </div>
-        <div v-if="autoEnabled && sourceOpened" v-show="activeTab === 'ai' && bySource">
-          <SourceModel :key="reviewSequence" :rematch-id="rematchId" :objects="objects" :relations="relations" :versions="versions" @saved="showVersions" />
-        </div>
-
-        <!-- AI 辅助建模：左侧输入业务描述由 LLM 生成建议，右侧预览建议对象/关系/规则并支持一键应用 -->
-        <template v-if="activeTab === 'ai' && (!autoEnabled || !bySource)">
-          <div class="grid g2">
-            <div class="card" style="box-shadow: none">
-              <div class="card-title">AI 辅助本体建模<span class="sub">由 LLM 依据业务描述生成对象、关系与规则建议</span></div>
-              <div class="field">
-                <label>业务描述 *</label>
-                <textarea
-                  v-model="aiDescription"
-                  class="txt"
-                  rows="7"
-                  placeholder="例如：我们计划新增「换电站」业务，包含换电站、电池包、换电订单三类对象；换电站挂载于站点，电池包归属换电站，换电订单关联车辆与电池包，需要约束订单状态与电池健康度。"
-                ></textarea>
-              </div>
-              <div class="row mt12">
-                <button class="btn btn-primary" :disabled="aiLoading" @click="runAiSuggest">{{ aiLoading ? '生成中...' : '✦ 生成建模建议' }}</button>
-                <button class="btn" @click="aiDescription = ''">清空</button>
-              </div>
-              <div class="note">
-                建议结果会参考当前已有对象（{{ objects.length }} 个）与关系（{{ relations.length }} 条），应用时自动跳过已存在的对象与同名关系。若未配置 LLM API Key，ai-service 将返回 60001 错误。
-              </div>
-            </div>
-            <div class="card" style="box-shadow: none">
-              <div class="card-title">
-                <span>建议预览</span>
-                <button v-if="aiResult" class="btn btn-sm btn-primary" :disabled="busy" @click="applyAi">应用全部建议</button>
-              </div>
-              <template v-if="aiResult">
-                <div v-if="aiResult.summary || aiResult.reasoning" class="note" style="margin-top: 0; margin-bottom: 10px; color: var(--text-2)">{{ aiResult.summary || aiResult.reasoning }}</div>
-                <div class="mini-title">建议对象（{{ (aiResult.objects || []).length }}）</div>
-                <div v-if="(aiResult.objects || []).length" class="mb12">
-                  <div v-for="o in aiResult.objects" :key="o.code || o.id" class="list-row">
-                    <span class="tag">{{ o.code || o.id }}</span>
-                    <div class="grow">
-                      <div class="bold">{{ o.name || o.cn }}</div>
-                      <div class="fs12 muted">父类：{{ o.parent || '—' }} · 属性 {{ (o.attributes || o.attrs || []).length }} 个 · {{ o.desc || o.description || '' }}</div>
-                    </div>
-                  </div>
-                </div>
-                <div class="mini-title">建议关系（{{ (aiResult.relations || []).length }}）</div>
-                <div v-if="(aiResult.relations || []).length" class="mb12">
-                  <div v-for="r in aiResult.relations" :key="r.name || r.id" class="list-row">
-                    <span class="tag yellow">{{ r.name || r.id }}</span>
-                    <div class="grow">
-                      <div>{{ r.subject || r.subjectType }} <span class="muted">→</span> {{ r.object || r.objectType }}</div>
-                      <div class="fs12 muted">{{ r.desc || r.description || '' }}</div>
-                    </div>
-                  </div>
-                </div>
-                <div class="mini-title">建议规则（{{ (aiResult.rules || []).length }}）</div>
-                <div v-if="(aiResult.rules || []).length">
-                  <div v-for="(r, i) in aiResult.rules" :key="i" class="list-row">
-                    <span class="tag red">{{ r.level || 'warn' }}</span>
-                    <div class="grow">
-                      <div class="bold">{{ r.name }}</div>
-                      <div class="fs12 muted mono">{{ r.expr || r.expression }}</div>
-                    </div>
-                  </div>
-                </div>
-              </template>
-              <div v-else class="empty" style="padding: 50px 10px">填写左侧业务描述并生成建议后，将在此展示可应用的对象、关系与规则</div>
-            </div>
-          </div>
-        </template>
       </div>
     </div>
 
@@ -920,7 +865,6 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
-import SourceModel from '../components/auto/SourceModel.vue'
 import ChangeList from '../components/auto/ChangeList.vue'
 import { api, type Draft } from '../components/auto/model'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -938,12 +882,7 @@ const isAdmin = computed(() => auth.user?.roleCode === 'system')
 const route = useRoute()
 const router = useRouter()
 const oldLink = route.query.tab === 'pv-m1' && isAdmin.value
-const activeTab = ref(oldLink || route.query.tab === 'ai' ? 'ai' : route.query.tab === 'versions' ? 'versions' : 'objects')
-const bySource = ref(oldLink || route.query.mode === 'source')
-const sourceOpened = ref(bySource.value && activeTab.value === 'ai')
-watch(bySource, value => { if (value) sourceOpened.value = true })
-const reviewSequence = ref(0)
-const rematchId = ref('')
+const activeTab = ref(oldLink ? 'pv-m1' : route.query.tab === 'versions' ? 'versions' : 'objects')
 const publishError = ref('')
 /** 最近一次发布成功的版本号，用于在版本管理页展示同步 ABox 的后续引导 */
 const lastPublished = ref('')
@@ -962,7 +901,7 @@ const PvM1Preview = loadPreview ? defineAsyncComponent(loadPreview as () => Prom
 const legacyEnabled = computed(() => !!PvM1Preview && isAdmin.value && !!overview.value && !autoEnabled.value)
 watch(legacyEnabled, enabled => {
   if (enabled && oldLink) activeTab.value = 'pv-m1'
-  else if (!enabled && activeTab.value === 'pv-m1') activeTab.value = 'ai'
+  else if (!enabled && activeTab.value === 'pv-m1') activeTab.value = 'objects'
 })
 // 各类本体资产列表
 const objects = ref<any[]>([])
@@ -978,7 +917,7 @@ const objectKeyword = ref('')
 const objectStatusFilter = ref('')
 const relationKeyword = ref('')
 
-// 页签配置（含各页签数量角标，AI 辅助建模不显示数量）
+// 页签配置（含各页签数量角标；AI 辅助建模已独立到「数据建模与 ABox」菜单）
 const tabs = computed(() => [
   { key: 'objects', label: '对象类型', count: objects.value.length },
   { key: 'relations', label: '对象关系', count: relations.value.length },
@@ -986,7 +925,6 @@ const tabs = computed(() => [
   { key: 'dtypes', label: '业务数据类型', count: dtypes.value.length },
   { key: 'terms', label: '术语与枚举', count: terms.value.length + enums.value.length },
   { key: 'versions', label: '版本管理', count: versions.value.length },
-  { key: 'ai', label: 'AI 辅助建模' },
   ...(legacyEnabled.value ? [{ key: 'pv-m1', label: '光伏自动建模', count: undefined }] : []),
 ])
 
@@ -1469,17 +1407,9 @@ async function viewChanges(v: any) {
   } finally { busy.value = false }
 }
 async function reviewAgain() {
-  rematchId.value = draft.value.jobId
+  const jobId = draft.value?.jobId
   draft.value = undefined
-  await router.replace({ path:'/ontology', query:{ tab:'ai', mode:'source', jobId:rematchId.value } })
-  bySource.value = true
-  reviewSequence.value++
-  activeTab.value = 'ai'
-}
-async function showVersions() {
-  activeTab.value = 'versions'
-  await router.replace({ path:'/ontology', query:{ tab:'versions' } })
-  await loadAll()
+  await router.replace({ path: '/data-modeling', query: { tab: 'ai', mode: 'source', jobId } })
 }
 const versionModal = ref(false)
 const versionForm = reactive({ version: '', note: '' })
@@ -1553,56 +1483,12 @@ async function rollbackVersion(v: any) {
   }
 }
 
-// AI 辅助建模
-// 业务描述输入、AI 生成中标记、AI 建议结果（含 objects / relations / rules）
-const aiDescription = ref('')
-const aiLoading = ref(false)
-const aiResult = ref<any>(null)
-
-// 请求 AI 生成建模建议：POST /api/ontology/ai/suggest，失败时清空结果并提示（未配置 LLM Key 时返回 60001）
-async function runAiSuggest() {
-  if (!aiDescription.value.trim()) {
-    ElMessage.warning('请填写业务描述')
+onMounted(() => {
+  // 兼容旧链接：AI 辅助建模已迁移到独立菜单「数据建模与 ABox」，带 tab=ai 访问本体建模时自动跳转
+  if (route.query.tab === 'ai') {
+    router.replace({ path: '/data-modeling', query: route.query })
     return
   }
-  aiLoading.value = true
-  try {
-    aiResult.value = await http.post('/api/ontology/ai/suggest', { description: aiDescription.value.trim() })
-    ElMessage.success('建模建议生成完成')
-  } catch (e: any) {
-    aiResult.value = null
-    ElMessage.error(e?.message || 'AI 建模建议生成失败')
-  } finally {
-    aiLoading.value = false
-  }
-}
-
-// 应用 AI 建议：确认后 POST /api/ontology/ai/apply 写入对象/关系/规则（后端自动跳过已存在项），
-// 成功后清空预览、刷新数据并切回对象类型页签
-async function applyAi() {
-  if (!aiResult.value) return
-  try {
-    await ElMessageBox.confirm('确认将预览中的对象、关系与规则建议写入本体模型？已存在的对象与同名关系将自动跳过。', '应用确认', { type: 'warning' })
-  } catch {
-    return
-  }
-  busy.value = true
-  try {
-    const res = await http.post('/api/ontology/ai/apply', {
-      objects: aiResult.value.objects || [],
-      relations: aiResult.value.relations || [],
-      rules: aiResult.value.rules || [],
-    })
-    ElMessage.success(`已应用建议：新增对象 ${res?.objectsAdded ?? 0} 个、关系 ${res?.relationsAdded ?? 0} 条、规则 ${res?.rulesAdded ?? 0} 条`)
-    aiResult.value = null
-    await loadAll()
-    activeTab.value = 'objects'
-  } catch (e: any) {
-    ElMessage.error(e?.message || '应用失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-onMounted(loadAll)
+  loadAll()
+})
 </script>

@@ -1,11 +1,11 @@
 <template>
-  <!-- 数据源配置与接入页：数据源接入 / 字段映射 / 同步任务与日志 三个标签页 -->
+  <!-- 数据建模与 ABox 页：数据源接入 / AI 辅助建模 / 字段映射 / 同步任务与日志 四个标签页 -->
   <div class="page modeling-page">
     <!-- 页头：标题说明、刷新按钮（loadAll）与新增数据源按钮（openDsModal） -->
     <div class="page-head">
       <div>
-        <div class="page-title">数据源配置与接入</div>
-        <div class="page-desc">统一接入业务库、时序库、IoT 总线、对象存储与第三方 API，通过字段映射将源表字段映射到本体对象属性，并按同步任务幂等写入租户实例图谱。</div>
+        <div class="page-title">数据建模与 ABox</div>
+        <div class="page-desc">在一个入口完成「接入数据源 → AI 辅助建模生成 TBox → 字段映射 → 同步任务生成 ABox」全流程；本体模型构建页专注管理对象、关系、规则与版本。</div>
       </div>
       <div class="page-actions">
         <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
@@ -13,14 +13,14 @@
       </div>
     </div>
 
-    <!-- TBox / ABox 操作引导：把「接数据源 → 建模 TBox → 字段映射 → 同步 ABox」串联成四步，避免入口分散 -->
+    <!-- TBox / ABox 操作引导：把「接数据源 → AI 辅助建模 TBox → 字段映射 → 同步 ABox」串联成四步 -->
     <div class="card mb14" style="box-shadow: none; background: linear-gradient(135deg, #fbfaff, #f6f3ff)">
       <div class="row-between wrap" style="margin-bottom: 10px">
         <div>
           <div class="bold" style="color: var(--text)">数据源 → TBox → ABox 操作流程</div>
-          <div class="fs12 muted">先到「本体模型构建」从数据源建模并发布 TBox，再返回本页配置字段映射、创建同步任务生成 ABox 实例。</div>
+          <div class="fs12 muted">先接入数据源，再到「AI 辅助建模」生成并发布 TBox，最后配置字段映射、创建同步任务生成 ABox 实例。</div>
         </div>
-        <router-link class="btn btn-sm btn-primary" :to="{ path: '/ontology', query: { tab: 'ai', mode: 'source' } }">② 去从数据源建模 TBox →</router-link>
+        <button class="btn btn-sm btn-primary" @click="activeTab = 'ai'">② 去 AI 辅助建模 TBox →</button>
       </div>
       <div class="grid g4">
         <div :style="stepStyle(activeTab === 'ds')" @click="activeTab = 'ds'">
@@ -28,11 +28,11 @@
           <div class="bold" style="color: var(--text)">接入数据源</div>
           <div class="fs12 muted">已接入 {{ datasources.length }} 个数据源</div>
         </div>
-        <router-link :to="{ path: '/ontology', query: { tab: 'ai', mode: 'source' } }" :style="stepStyle(false)">
+        <div :style="stepStyle(activeTab === 'ai')" @click="activeTab = 'ai'">
           <div class="fs12 muted">步骤 2</div>
-          <div class="bold" style="color: var(--primary)">构建 TBox（从数据源建模）</div>
-          <div class="fs12 muted">勾选业务表生成对象、属性、关系并发布</div>
-        </router-link>
+          <div class="bold" style="color: var(--text)">AI 辅助建模（TBox）</div>
+          <div class="fs12 muted">按业务描述或从数据源建模并发布版本</div>
+        </div>
         <div :style="stepStyle(activeTab === 'map')" @click="activeTab = 'map'">
           <div class="fs12 muted">步骤 3</div>
           <div class="bold" style="color: var(--text)">配置字段映射</div>
@@ -70,15 +70,21 @@
       </div>
     </div>
 
-    <!-- 主内容卡片：标签页切换数据源接入 / 字段映射 / 同步任务与日志 -->
+    <!-- 主内容卡片：标签页切换数据源接入 / AI 辅助建模 / 字段映射 / 同步任务与日志 -->
     <div class="card flush">
       <div class="tabs" style="margin: 0; padding: 0 14px">
         <div class="tab" :class="{ active: activeTab === 'ds' }" @click="activeTab = 'ds'">数据源接入 <span class="muted">{{ datasources.length }}</span></div>
+        <div class="tab" :class="{ active: activeTab === 'ai' }" @click="activeTab = 'ai'">AI 辅助建模</div>
         <div class="tab" :class="{ active: activeTab === 'map' }" @click="activeTab = 'map'">字段映射 <span class="muted">{{ mappings.length }}</span></div>
         <div class="tab" :class="{ active: activeTab === 'task' }" @click="activeTab = 'task'">同步任务与日志 <span class="muted">{{ tasks.length }}</span></div>
       </div>
 
       <div style="padding: 14px 16px">
+        <!-- AI 辅助建模标签页：按业务描述建模 + 从数据源建模，生成 TBox 草稿并跳转版本管理发布 -->
+        <template v-if="activeTab === 'ai'">
+          <AiModeling @saved="goVersions" />
+        </template>
+
         <!-- 数据源接入标签页：数据源列表，支持测试连接（真实探测）、编辑、删除 -->
         <template v-if="activeTab === 'ds'">
           <SourceSettings v-if="auth.user?.roleCode === 'system' && !loading" />
@@ -396,24 +402,36 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import SourceSettings from '../components/auto/SourceSettings.vue'
+import AiModeling from '../components/auto/AiModeling.vue'
 import { useAuthStore } from '../stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { http } from '../utils/http'
 
-/** 路由对象：支持通过 ?tab=map 或 ?tab=task 直接定位到字段映射 / 同步任务页签 */
+/** 路由对象：支持通过 ?tab=ds|ai|map|task 直接定位对应页签 */
 const route = useRoute()
+const router = useRouter()
 /** 页面数据加载中标记 */
 const auth = useAuthStore()
 const loading = ref(true)
 /** 弹窗表单提交中标记 */
 const busy = ref(false)
-/** 当前激活标签页：ds（数据源接入）/ map（字段映射）/ task（同步任务与日志） */
+/** 当前激活标签页：ds（数据源接入）/ ai（AI 辅助建模）/ map（字段映射）/ task（同步任务与日志） */
 const initialTab = String(route.query.tab || 'ds')
-const activeTab = ref(['ds', 'map', 'task'].includes(initialTab) ? initialTab : 'ds')
+const activeTab = ref(['ds', 'ai', 'map', 'task'].includes(initialTab) ? initialTab : 'ds')
+watch(() => route.query.tab, (tab) => {
+  const value = String(tab || '')
+  if (['ds', 'ai', 'map', 'task'].includes(value)) activeTab.value = value
+})
+/**
+ * 从数据源建模加入草稿后跳转到本体模型构建的版本管理页，发布 TBox 后再回来配置 ABox。
+ */
+async function goVersions() {
+  await router.push({ path: '/ontology', query: { tab: 'versions' } })
+}
 
 /**
  * 生成流程步骤卡片的内联样式：当前页签对应步骤高亮，其余步骤保持普通样式。

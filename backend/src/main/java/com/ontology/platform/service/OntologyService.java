@@ -136,7 +136,7 @@ public class OntologyService {
         var versions = jdbc.queryForList("""
             SELECT v.id,v.version,v.status,v.release_date,v.note,v.operator,v.is_current,
                 DATE_FORMAT(v.updated_at,'%Y-%m-%d %H:%i:%s') AS updated_at,
-                d.version_id AS draft_id,p.operation_type AS pending_action,
+                d.version_id AS draft_id,d.task_json AS draft_task,p.operation_type AS pending_action,
                 CASE WHEN v.status IN ('已发布','已归档') AND LENGTH(TRIM(v.snapshot_json)) > 0 THEN 1 ELSE 0 END AS has_snapshot
             FROM ont_version v LEFT JOIN ont_auto_draft d ON d.version_id=v.id
             LEFT JOIN ont_auto_operation p ON p.version_id=v.id AND p.state='pending'
@@ -144,7 +144,28 @@ public class OntologyService {
             ORDER BY v.id DESC
             """, access.canViewDrafts());
         for (var row : versions) {
-            row.put("autoModel",row.remove("draft_id") != null);
+            boolean autoModel = row.remove("draft_id") != null;
+            // 从数据源建模草稿的 task_json 中读取来源数据源与勾选表，直接在版本列表展示来源，无需点开详情
+            String sourceName = "";
+            List<String> sourceTables = new ArrayList<>();
+            Object draftTask = row.remove("draft_task");
+            if (autoModel && draftTask != null) {
+                Map<String, Object> task = JsonUtil.parseMap(String.valueOf(draftTask));
+                Map<String, Object> scope = JsonUtil.asMap(task.get("scope"));
+                sourceName = JsonUtil.str(scope, "sourceName");
+                Object tablesObj = scope.get("tables");
+                if (tablesObj instanceof List<?> tables) {
+                    for (Object t : tables) {
+                        if (t instanceof Map<?, ?> table && table.get("name") != null) {
+                            sourceTables.add(String.valueOf(table.get("name")));
+                        }
+                    }
+                }
+            }
+            row.put("autoModel", autoModel);
+            row.put("origin", autoModel ? "数据源建模" : "手工创建");
+            row.put("sourceName", sourceName);
+            row.put("sourceTables", sourceTables);
             row.put("canRollback",JsonUtil.bool(row,"has_snapshot",false));
             row.remove("has_snapshot");
             Object action = row.remove("pending_action");
@@ -377,7 +398,8 @@ public class OntologyService {
      */
     public List<Map<String, Object>> listObjects() {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id, code, name, parent, source, status, term, description FROM ont_object_type ORDER BY id");
+                "SELECT id, code, name, parent, source, status, term, description, " +
+                        "DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_at FROM ont_object_type ORDER BY id");
         // 统计当前租户 ABox 辅助表中各对象类型的实例数量，供对象列表展示；失败不影响本体对象查询
         Map<String, Integer> instanceCounts = new HashMap<>();
         try {
@@ -430,6 +452,8 @@ public class OntologyService {
             obj.put("n", attrs.size());
             // 当前租户下该对象类型已生成的 ABox 实例数量（来源：graph_node_meta）
             obj.put("instanceCount", instanceCounts.getOrDefault(code, 0));
+            // 对象类型最近更新时间，供列表直接展示
+            obj.put("updatedAt", row.get("updated_at"));
             result.add(obj);
         }
         return result;
@@ -611,7 +635,8 @@ public class OntologyService {
      * @return 关系列表，同时提供 id/relationKey、subject/object、card/reversible/rev/desc 等字段
      */
     public List<Map<String, Object>> listRelations() {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ont_relation ORDER BY id");
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT *, DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_fmt FROM ont_relation ORDER BY id");
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> rel = new LinkedHashMap<>();
@@ -627,6 +652,7 @@ public class OntologyService {
             rel.put("description", r.get("description"));
             rel.put("target", r.get("target"));
             rel.put("status", r.get("status"));
+            rel.put("updatedAt", r.get("updated_fmt"));
             result.add(rel);
         }
         return result;
@@ -732,7 +758,8 @@ public class OntologyService {
      * @return 规则列表，包含 id、name、type、expr、level、on（是否启用）、axType、domain、range、drCond、join、fail、desc
      */
     public List<Map<String, Object>> listRules() {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ont_rule ORDER BY id");
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT *, DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_fmt FROM ont_rule ORDER BY id");
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> rule = new LinkedHashMap<>();
@@ -749,6 +776,7 @@ public class OntologyService {
             rule.put("join", r.get("join_type"));
             rule.put("fail", r.get("fail_msg"));
             rule.put("desc", r.get("description"));
+            rule.put("updatedAt", r.get("updated_fmt"));
             result.add(rule);
         }
         return result;
@@ -854,7 +882,8 @@ public class OntologyService {
      * @return 数据类型列表，包含 refCount（引用数）
      */
     public List<Map<String, Object>> listDtypes() {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ont_dtype ORDER BY id");
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT *, DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_fmt FROM ont_dtype ORDER BY id");
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> d : rows) {
             // 统计属性表中引用该数据类型名称的属性数量
@@ -879,6 +908,7 @@ public class OntologyService {
             dt.put("status", d.get("status"));
             dt.put("desc", d.get("description"));
             dt.put("refCount", ref == null ? 0 : ref);
+            dt.put("updatedAt", d.get("updated_fmt"));
             result.add(dt);
         }
         return result;
@@ -972,7 +1002,13 @@ public class OntologyService {
      * @return 术语列表，字段别名 def=definition、syn=synonyms、obj=related_object
      */
     public List<Map<String, Object>> listTerms() {
-        return jdbc.queryForList("SELECT id, name, definition AS def, synonyms AS syn, related_object AS obj FROM ont_term ORDER BY id");
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT id, name, definition AS def, synonyms AS syn, related_object AS obj, " +
+                        "DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_fmt FROM ont_term ORDER BY id");
+        for (Map<String, Object> row : rows) {
+            row.put("updatedAt", row.remove("updated_fmt"));
+        }
+        return rows;
     }
 
     /**
@@ -1031,7 +1067,9 @@ public class OntologyService {
      * @return 枚举列表，items 与 values 为同一枚举值列表的别名
      */
     public List<Map<String, Object>> listEnums() {
-        List<Map<String, Object>> enums = jdbc.queryForList("SELECT id, name, description FROM ont_enum ORDER BY id");
+        List<Map<String, Object>> enums = jdbc.queryForList(
+                "SELECT id, name, description, DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_fmt " +
+                        "FROM ont_enum ORDER BY id");
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> e : enums) {
             List<String> items = jdbc.queryForList("SELECT item_value FROM ont_enum_item WHERE enum_id = ? ORDER BY sort_order, id",
@@ -1040,6 +1078,7 @@ public class OntologyService {
             m.put("id", e.get("id"));
             m.put("name", e.get("name"));
             m.put("description", e.get("description"));
+            m.put("updatedAt", e.get("updated_fmt"));
             m.put("items", items);
             m.put("values", items);
             result.add(m);
