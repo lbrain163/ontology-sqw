@@ -35,10 +35,14 @@ import java.sql.ResultSetMetaData;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -161,7 +165,16 @@ public class DataSourceService {
      * @param id 数据源主键
      */
     public void deleteDatasource(long id) {
-        // 级联清理该数据源下的字段映射
+        // 级联清理该数据源下的字段映射，以及引用这些映射关系映射与同步任务关联
+        List<Long> mappingIds = jdbc.queryForList("SELECT id FROM ds_mapping WHERE datasource_id = ?", Long.class, id);
+        jdbc.update("DELETE FROM ds_relation_mapping WHERE datasource_id = ?", id);
+        if (!mappingIds.isEmpty()) {
+            String placeholders = mappingIds.stream().map(x -> "?").collect(Collectors.joining(","));
+            Object[] args = mappingIds.toArray();
+            jdbc.update("DELETE FROM ds_relation_mapping WHERE subject_mapping_id IN (" + placeholders + ")", args);
+            jdbc.update("DELETE FROM ds_relation_mapping WHERE object_mapping_id IN (" + placeholders + ")", args);
+            jdbc.update("DELETE FROM ds_sync_task_mapping WHERE mapping_id IN (" + placeholders + ")", args);
+        }
         jdbc.update("DELETE FROM ds_mapping WHERE datasource_id = ?", id);
         jdbc.update("DELETE FROM ds_datasource WHERE id = ?", id);
         auditService.log("删除数据源", String.valueOf(id), "成功", "");
@@ -1204,7 +1217,177 @@ public class DataSourceService {
      * @param id 映射主键
      */
     public void deleteMapping(long id) {
+        // 被关系映射引用的字段映射禁止直接删除，避免关系映射配置悬空
+        Integer refs = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ds_relation_mapping WHERE subject_mapping_id = ? OR object_mapping_id = ?",
+                Integer.class, id, id);
+        if (refs != null && refs > 0) {
+            throw new BusinessException(45035, "该字段映射已被关系映射引用，请先删除相关关系映射");
+        }
+        jdbc.update("DELETE FROM ds_sync_task_mapping WHERE mapping_id = ?", id);
         jdbc.update("DELETE FROM ds_mapping WHERE id = ?", id);
+    }
+
+    // ==================== 关系映射 ====================
+
+    /**
+     * 查询所有数据源关系映射配置。
+     *
+     * <p>返回字段包含关系映射基本信息，以及数据源名称、起点/终点字段映射名称和目标对象类型，
+     * 便于前端列表直接展示与编辑回填。</p>
+     *
+     * @return 关系映射列表
+     */
+    public List<Map<String, Object>> listRelationMappings() {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT r.*, d.name AS ds_name, sm.name AS subject_mapping_name, om.name AS object_mapping_name, " +
+                        "sm.target_object AS subject_target, om.target_object AS object_target, " +
+                        "rel.name AS relation_name, rel.subject_type AS relation_subject_type, rel.object_type AS relation_object_type, " +
+                        "DATE_FORMAT(r.updated_at, '%Y-%m-%d %H:%i:%s') AS updated_fmt " +
+                        "FROM ds_relation_mapping r " +
+                        "LEFT JOIN ds_datasource d ON d.id = r.datasource_id " +
+                        "LEFT JOIN ds_mapping sm ON sm.id = r.subject_mapping_id " +
+                        "LEFT JOIN ds_mapping om ON om.id = r.object_mapping_id " +
+                        "LEFT JOIN ont_relation rel ON rel.relation_key = r.relation_key " +
+                        "ORDER BY r.id");
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> r : rows) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", r.get("id"));
+            item.put("name", r.get("name"));
+            item.put("dsId", r.get("datasource_id"));
+            item.put("datasourceId", r.get("datasource_id"));
+            item.put("dsName", r.get("ds_name"));
+            item.put("relationKey", r.get("relation_key"));
+            item.put("relationName", r.get("relation_name"));
+            item.put("relationSubjectType", r.get("relation_subject_type"));
+            item.put("relationObjectType", r.get("relation_object_type"));
+            item.put("subjectMappingId", r.get("subject_mapping_id"));
+            item.put("subjectMappingName", r.get("subject_mapping_name"));
+            item.put("subjectTarget", r.get("subject_target"));
+            item.put("subjectColumn", r.get("subject_column"));
+            item.put("objectMappingId", r.get("object_mapping_id"));
+            item.put("objectMappingName", r.get("object_mapping_name"));
+            item.put("objectTarget", r.get("object_target"));
+            item.put("objectColumn", r.get("object_column"));
+            item.put("status", r.get("status"));
+            item.put("updatedAt", r.get("updated_fmt"));
+            result.add(item);
+        }
+        return result;
+    }
+
+    /**
+     * 新增或更新关系映射：把源表字段关联到 TBox 中已定义的实例关系。
+     *
+     * <p>校验规则：关系标识必须存在；起点/终点字段映射必须存在且属于同一数据源；
+     * 两端目标对象类型必须与关系定义要求的 subject/object 类型兼容（支持子类）。</p>
+     *
+     * @param id   关系映射主键，大于 0 表示更新
+     * @param body 请求体，兼容 dsId/datasourceId、subjectMappingId/subjectId、objectMappingId/objectId 等别名
+     * @return 保存后的关系映射视图
+     * @throws BusinessException 参数非法或关系/类型校验失败
+     */
+    public Map<String, Object> saveRelationMapping(long id, Map<String, Object> body) {
+        long dsId = JsonUtil.lng(body, "dsId", JsonUtil.lng(body, "datasourceId", 0));
+        String relationKey = JsonUtil.str(body, "relationKey");
+        long subjectMappingId = JsonUtil.lng(body, "subjectMappingId", JsonUtil.lng(body, "subjectId", 0));
+        String subjectColumn = JsonUtil.str(body, "subjectColumn").trim();
+        long objectMappingId = JsonUtil.lng(body, "objectMappingId", JsonUtil.lng(body, "objectId", 0));
+        String objectColumn = JsonUtil.str(body, "objectColumn").trim();
+        String status = JsonUtil.str(body, "status", "启用");
+        if (relationKey.isEmpty()) {
+            throw new BusinessException(45030, "本体关系不能为空");
+        }
+        if (subjectMappingId <= 0 || objectMappingId <= 0 || subjectColumn.isEmpty() || objectColumn.isEmpty()) {
+            throw new BusinessException(45031, "起点/终点字段映射及关联字段不能为空");
+        }
+        Map<String, Object> subjectMapping = requireMappingRow(subjectMappingId);
+        Map<String, Object> objectMapping = requireMappingRow(objectMappingId);
+        long subjectDsId = asLong(subjectMapping.get("datasource_id"), 0);
+        long objectDsId = asLong(objectMapping.get("datasource_id"), 0);
+        if (subjectDsId <= 0 || objectDsId <= 0 || subjectDsId != objectDsId) {
+            throw new BusinessException(45032, "关系映射两端字段映射必须属于同一数据源");
+        }
+        if (dsId > 0 && dsId != subjectDsId) {
+            throw new BusinessException(45032, "所选数据源与字段映射所属数据源不一致");
+        }
+        if (dsId <= 0) {
+            dsId = subjectDsId;
+        }
+        // 校验 TBox 中存在该关系定义
+        List<Map<String, Object>> relRows = jdbc.queryForList("SELECT * FROM ont_relation WHERE relation_key = ?", relationKey);
+        if (relRows.isEmpty()) {
+            throw new BusinessException(45033, "本体中不存在该关系定义：" + relationKey);
+        }
+        Map<String, Object> relation = relRows.get(0);
+        String subjectTarget = String.valueOf(subjectMapping.get("target_object"));
+        String objectTarget = String.valueOf(objectMapping.get("target_object"));
+        String requiredSubject = String.valueOf(relation.get("subject_type"));
+        String requiredObject = String.valueOf(relation.get("object_type"));
+        if (!graphService.isTypeCompatible(subjectTarget, requiredSubject)) {
+            throw new BusinessException(45034, "起点对象类型「" + subjectTarget + "」与关系要求「" + requiredSubject + "」不兼容");
+        }
+        if (!graphService.isTypeCompatible(objectTarget, requiredObject)) {
+            throw new BusinessException(45034, "终点对象类型「" + objectTarget + "」与关系要求「" + requiredObject + "」不兼容");
+        }
+        String name = JsonUtil.str(body, "name").trim();
+        if (name.isEmpty()) {
+            // 未填写名称时自动生成可读名称，便于同步日志与列表识别
+            name = String.valueOf(relation.get("name")) + "：" + subjectMapping.get("name") + "." + subjectColumn
+                    + " → " + objectMapping.get("name") + "." + objectColumn;
+        }
+        if (name.length() > 128) {
+            name = name.substring(0, 128);
+        }
+        if (id > 0) {
+            jdbc.update("UPDATE ds_relation_mapping SET name=?, datasource_id=?, relation_key=?, subject_mapping_id=?, " +
+                            "subject_column=?, object_mapping_id=?, object_column=?, status=? WHERE id=?",
+                    name, dsId, relationKey, subjectMappingId, subjectColumn, objectMappingId, objectColumn, status, id);
+        } else {
+            jdbc.update("INSERT INTO ds_relation_mapping (name, datasource_id, relation_key, subject_mapping_id, subject_column, " +
+                            "object_mapping_id, object_column, status) VALUES (?,?,?,?,?,?,?,?)",
+                    name, dsId, relationKey, subjectMappingId, subjectColumn, objectMappingId, objectColumn, status);
+        }
+        long savedId = id;
+        if (savedId <= 0) {
+            // 新增后用名称+关系标识回查主键，避免跨连接使用 LAST_INSERT_ID 导致取不到值
+            Long generated = jdbc.queryForObject(
+                    "SELECT id FROM ds_relation_mapping WHERE name = ? AND relation_key = ? ORDER BY id DESC LIMIT 1",
+                    Long.class, name, relationKey);
+            savedId = generated == null ? 0 : generated;
+        }
+        auditService.log(id > 0 ? "更新关系映射" : "新增关系映射", name, "成功", relationKey);
+        long finalSavedId = savedId;
+        return listRelationMappings().stream()
+                .filter(r -> asLong(r.get("id"), 0) == finalSavedId)
+                .findFirst().orElse(new LinkedHashMap<>());
+    }
+
+    /**
+     * 删除关系映射配置。
+     *
+     * <p>历史已生成的 ABox 关系边不会立即删除，将在同步任务下次执行时按差量清理。</p>
+     *
+     * @param id 关系映射主键
+     */
+    public void deleteRelationMapping(long id) {
+        jdbc.update("DELETE FROM ds_relation_mapping WHERE id = ?", id);
+        auditService.log("删除关系映射", String.valueOf(id), "成功", "");
+    }
+
+    /**
+     * 按主键读取字段映射行，不存在时抛出业务异常。
+     *
+     * @param id 字段映射主键
+     * @return 字段映射表原始行
+     */
+    private Map<String, Object> requireMappingRow(long id) {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ds_mapping WHERE id = ?", id);
+        if (rows.isEmpty()) {
+            throw new BusinessException(45031, "字段映射不存在：" + id);
+        }
+        return rows.get(0);
     }
 
     // ==================== 同步任务 ====================
@@ -1218,13 +1401,31 @@ public class DataSourceService {
         // 格式化 last_run_at 便于前端展示
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT t.*, DATE_FORMAT(t.last_run_at, '%Y-%m-%d %H:%i:%s') AS last_run_fmt FROM ds_sync_task t ORDER BY t.id");
+        // 一次性读取任务与字段映射关联，避免逐条任务查询
+        Map<Long, List<Long>> taskMappings = new HashMap<>();
+        List<Map<String, Object>> links = jdbc.queryForList("SELECT task_id, mapping_id FROM ds_sync_task_mapping ORDER BY id");
+        for (Map<String, Object> link : links) {
+            long tid = asLong(link.get("task_id"), 0);
+            long mid = asLong(link.get("mapping_id"), 0);
+            if (tid > 0 && mid > 0) {
+                taskMappings.computeIfAbsent(tid, k -> new ArrayList<>()).add(mid);
+            }
+        }
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
+            long taskId = asLong(r.get("id"), 0);
+            long legacyMappingId = asLong(r.get("mapping_id"), 0);
+            List<Long> mappingIds = new ArrayList<>(taskMappings.getOrDefault(taskId, new ArrayList<>()));
+            // 兼容旧任务：未写入关联表时回退到 ds_sync_task.mapping_id
+            if (mappingIds.isEmpty() && legacyMappingId > 0) {
+                mappingIds.add(legacyMappingId);
+            }
             m.put("id", r.get("id"));
             m.put("name", r.get("name"));
             m.put("dsId", r.get("datasource_id"));
-            m.put("mappingId", r.get("mapping_id"));
+            m.put("mappingId", legacyMappingId);
+            m.put("mappingIds", mappingIds);
             m.put("source", r.get("source_desc"));
             m.put("target", r.get("target_desc"));
             m.put("freq", r.get("frequency"));
@@ -1239,10 +1440,13 @@ public class DataSourceService {
     /**
      * 新增或更新同步任务配置。
      *
+     * <p>支持一次绑定多个字段映射（mappingIds），同步时先写入全部节点再按关系映射生成关系边；
+     * 找不到关联表记录的旧任务继续使用单 mappingId。</p>
+     *
      * @param id   任务主键，大于 0 表示更新
-     * @param body 请求体，兼容 freq/frequency、dsId/datasourceId 别名
+     * @param body 请求体，兼容 freq/frequency、dsId/datasourceId、mappingIds/mappingId 别名
      * @return 保存后的任务视图
-     * @throws BusinessException 任务名称为空时抛出 45020
+     * @throws BusinessException 任务名称为空（45020）、未选择映射（45022）或映射不存在/数据源不一致（45023）
      */
     public Map<String, Object> saveSyncTask(long id, Map<String, Object> body) {
         String name = JsonUtil.str(body, "name");
@@ -1250,20 +1454,59 @@ public class DataSourceService {
             throw new BusinessException(45020, "同步任务名称不能为空");
         }
         long dsId = JsonUtil.lng(body, "dsId", JsonUtil.lng(body, "datasourceId", 0));
-        long mappingId = JsonUtil.lng(body, "mappingId", 0);
+        // 解析字段映射多选：兼容旧前端只传单个 mappingId
+        Set<Long> mappingIds = new LinkedHashSet<>();
+        Object mappingIdsObj = body.get("mappingIds");
+        if (mappingIdsObj instanceof Collection<?> coll) {
+            for (Object v : coll) {
+                long mid = asLong(v, 0);
+                if (mid > 0) {
+                    mappingIds.add(mid);
+                }
+            }
+        }
+        long singleMappingId = JsonUtil.lng(body, "mappingId", 0);
+        if (mappingIds.isEmpty() && singleMappingId > 0) {
+            mappingIds.add(singleMappingId);
+        }
+        if (mappingIds.isEmpty()) {
+            throw new BusinessException(45022, "请至少选择一个字段映射");
+        }
+        // 校验每个字段映射存在，且与任务数据源一致；未指定数据源时自动取首个映射所属数据源
+        for (Long mid : mappingIds) {
+            Map<String, Object> mapping = requireMappingRow(mid);
+            long mappingDsId = asLong(mapping.get("datasource_id"), 0);
+            if (dsId > 0 && mappingDsId > 0 && dsId != mappingDsId) {
+                throw new BusinessException(45023, "字段映射「" + mapping.get("name") + "」不属于所选数据源");
+            }
+            if (dsId <= 0 && mappingDsId > 0) {
+                dsId = mappingDsId;
+            }
+        }
+        long primaryMappingId = mappingIds.iterator().next();
         String source = JsonUtil.str(body, "source");
         String target = JsonUtil.str(body, "target");
         String freq = JsonUtil.str(body, "freq", JsonUtil.str(body, "frequency", "每 10 分钟"));
         String status = JsonUtil.str(body, "status", "启用");
+        long savedId = id;
         if (id > 0) {
             jdbc.update("UPDATE ds_sync_task SET name=?, datasource_id=?, mapping_id=?, source_desc=?, target_desc=?, frequency=?, status=? WHERE id=?",
-                    name, dsId > 0 ? dsId : null, mappingId > 0 ? mappingId : null, source, target, freq, status, id);
+                    name, dsId > 0 ? dsId : null, primaryMappingId, source, target, freq, status, id);
         } else {
             jdbc.update("INSERT INTO ds_sync_task (name, datasource_id, mapping_id, source_desc, target_desc, frequency, status) VALUES (?,?,?,?,?,?,?)",
-                    name, dsId > 0 ? dsId : null, mappingId > 0 ? mappingId : null, source, target, freq, status);
+                    name, dsId > 0 ? dsId : null, primaryMappingId, source, target, freq, status);
+            Long generated = jdbc.queryForObject(
+                    "SELECT id FROM ds_sync_task WHERE name = ? ORDER BY id DESC LIMIT 1", Long.class, name);
+            savedId = generated == null ? 0 : generated;
+        }
+        // 重写任务与字段映射关联表，保证多次编辑后关联关系准确
+        jdbc.update("DELETE FROM ds_sync_task_mapping WHERE task_id = ?", savedId);
+        for (Long mid : mappingIds) {
+            jdbc.update("INSERT INTO ds_sync_task_mapping (task_id, mapping_id) VALUES (?,?)", savedId, mid);
         }
         auditService.log(id > 0 ? "更新同步任务" : "新建同步任务", name, "成功", freq);
-        return listSyncTasks().stream().filter(t -> name.equals(t.get("name"))).findFirst().orElse(new LinkedHashMap<>());
+        long finalSavedId = savedId;
+        return listSyncTasks().stream().filter(t -> asLong(t.get("id"), 0) == finalSavedId).findFirst().orElse(new LinkedHashMap<>());
     }
 
     /**
@@ -1274,7 +1517,11 @@ public class DataSourceService {
      * @param id 任务主键
      */
     public void deleteSyncTask(long id) {
+        // 清理任务日志、字段映射关联及同步台账（图谱中已生成的数据不在此处自动删除）
         jdbc.update("DELETE FROM ds_sync_log WHERE task_id = ?", id);
+        jdbc.update("DELETE FROM ds_sync_task_mapping WHERE task_id = ?", id);
+        jdbc.update("DELETE FROM ds_sync_node WHERE task_id = ?", id);
+        jdbc.update("DELETE FROM ds_sync_edge WHERE task_id = ?", id);
         jdbc.update("DELETE FROM ds_sync_task WHERE id = ?", id);
     }
 
@@ -1286,7 +1533,7 @@ public class DataSourceService {
      */
     public List<Map<String, Object>> syncLogs(long taskId) {
         return jdbc.queryForList(
-                "SELECT id, task_id AS taskId, status, records_count AS records, message, " +
+                "SELECT id, task_id AS taskId, status, records_count AS records, edges_count AS edges, message, " +
                         "DATE_FORMAT(started_at, '%Y-%m-%d %H:%i:%s') AS startedAt, DATE_FORMAT(finished_at, '%Y-%m-%d %H:%i:%s') AS finishedAt " +
                         "FROM ds_sync_log WHERE task_id = ? ORDER BY id DESC LIMIT 50", taskId);
     }
@@ -1312,8 +1559,8 @@ public class DataSourceService {
         }
         Map<String, Object> task = rows.get(0);
         String taskName = String.valueOf(task.get("name"));
-        long dsId = task.get("datasource_id") == null ? 0 : ((Number) task.get("datasource_id")).longValue();
-        long mappingId = task.get("mapping_id") == null ? 0 : ((Number) task.get("mapping_id")).longValue();
+        long dsId = asLong(task.get("datasource_id"), 0);
+        long legacyMappingId = asLong(task.get("mapping_id"), 0);
         Map<String, Object> result = new LinkedHashMap<>();
         // 前置校验 1：必须绑定数据源
         if (dsId <= 0) {
@@ -1330,76 +1577,223 @@ public class DataSourceService {
         if ("异常".equals(dsStatus)) {
             return failSync(taskId, taskName, dsId, result, "数据源「" + dsName + "」连接状态异常，请先执行连接测试");
         }
-        Map<String, Object> mapping = null;
-        if (mappingId > 0) {
-            List<Map<String, Object>> mRows = jdbc.queryForList("SELECT * FROM ds_mapping WHERE id = ?", mappingId);
-            if (!mRows.isEmpty()) {
-                mapping = mRows.get(0);
-            }
-        }
-        // 前置校验 3：必须配置有效映射
-        if (mapping == null) {
+        // 前置校验 3：任务至少绑定一个字段映射（优先关联表，兼容旧任务单 mapping_id）
+        List<Long> mappingIds = loadTaskMappingIds(taskId, legacyMappingId);
+        if (mappingIds.isEmpty()) {
             return failSync(taskId, taskName, dsId, result, "同步任务未配置有效的字段映射");
         }
-        String targetObject = String.valueOf(mapping.get("target_object"));
-        String sourceTable = mapping.get("source_table") == null ? "" : String.valueOf(mapping.get("source_table")).trim();
-        List<Map<String, Object>> mappings = JsonUtil.parseMapList(String.valueOf(mapping.get("mappings_json") == null ? "" : mapping.get("mappings_json")));
-        if (mappings.isEmpty()) {
-            return failSync(taskId, taskName, dsId, result, "字段映射为空，无法执行同步");
+        List<Map<String, Object>> mappingRows = new ArrayList<>();
+        for (Long mid : mappingIds) {
+            List<Map<String, Object>> mRows = jdbc.queryForList("SELECT * FROM ds_mapping WHERE id = ?", mid);
+            if (mRows.isEmpty()) {
+                return failSync(taskId, taskName, dsId, result, "同步任务绑定的字段映射不存在：" + mid);
+            }
+            Map<String, Object> mapping = mRows.get(0);
+            List<Map<String, Object>> mappingItems = JsonUtil.parseMapList(String.valueOf(
+                    mapping.get("mappings_json") == null ? "" : mapping.get("mappings_json")));
+            if (mappingItems.isEmpty()) {
+                return failSync(taskId, taskName, dsId, result, "字段映射「" + mapping.get("name") + "」为空，无法执行同步");
+            }
+            mappingRows.add(mapping);
         }
         int records = 0;
         int readRows = 0;
+        int edges = 0;
         String errorMsg = "";
+        List<String> relationErrors = new ArrayList<>();
+        String tenant = ContextUtil.tenantId();
+        // 本次生成的节点：nodeId -> 追踪信息（所属映射 ID + 完整属性，用于下次清理旧属性/旧节点）
+        Map<String, TrackedNode> newNodes = new LinkedHashMap<>();
+        // 每个字段映射本次读取到的源行（保留原始行数据，供关系映射按关联字段匹配）
+        Map<Long, List<SyncRow>> rowsByMapping = new HashMap<>();
+        // 本次成功生成的关系边：relationKey|source|target -> 边追踪信息
+        Map<String, EdgeTrack> successfulEdges = new LinkedHashMap<>();
+        // 读取上次同步台账，用于差量清理旧节点、旧属性与旧关系边
+        List<Map<String, Object>> priorNodes = jdbc.queryForList(
+                "SELECT node_id, mapping_id, props_json FROM ds_sync_node WHERE task_id = ?", taskId);
+        List<Map<String, Object>> priorEdges = jdbc.queryForList(
+                "SELECT relation_mapping_id, relation_key, source_node_id, target_node_id FROM ds_sync_edge WHERE task_id = ?", taskId);
         try {
-            // 最多读取 200 行源数据，避免单次同步量过大
-            List<Map<String, Object>> sourceRows = queryRows(ds, sourceTable, 200, new LinkedHashMap<>());
-            readRows = sourceRows.size();
-            for (int i = 0; i < sourceRows.size(); i++) {
-                Map<String, Object> row = sourceRows.get(i);
-                Map<String, Object> props = new LinkedHashMap<>();
-                // 按字段映射逐项从源行取值，源字段名忽略大小写匹配
-                for (Map<String, Object> m : mappings) {
-                    String source = JsonUtil.str(m, "source");
-                    String target = JsonUtil.str(m, "target");
-                    if (target.isEmpty()) {
+            // 第一阶段：同步所有字段映射，先写入全部实体节点并缓存源行数据
+            for (Map<String, Object> mapping : mappingRows) {
+                long mid = asLong(mapping.get("id"), 0);
+                String targetObject = String.valueOf(mapping.get("target_object"));
+                String sourceTable = mapping.get("source_table") == null ? "" : String.valueOf(mapping.get("source_table")).trim();
+                List<Map<String, Object>> mappings = JsonUtil.parseMapList(String.valueOf(
+                        mapping.get("mappings_json") == null ? "" : mapping.get("mappings_json")));
+                // 最多读取 200 行源数据，避免单次同步量过大
+                List<Map<String, Object>> sourceRows = queryRows(ds, sourceTable, 200, new LinkedHashMap<>());
+                readRows += sourceRows.size();
+                List<SyncRow> trackedRows = new ArrayList<>();
+                for (int i = 0; i < sourceRows.size(); i++) {
+                    Map<String, Object> row = sourceRows.get(i);
+                    Map<String, Object> props = buildProps(row, mappings);
+                    if (props.isEmpty()) {
                         continue;
                     }
-                    Object value = getRowValue(row, source);
-                    if (value != null) {
-                        props.put(target, value);
+                    // 节点 ID 优先级：code > id > alarmId > 任务+映射+行号兜底；标签优先级：name > label > 节点 ID
+                    String fallbackId = "sync-" + taskId + "-" + mid + "-" + (i + 1);
+                    String nodeId = normalizeNodeId(firstNonBlank(
+                            str(props.get("code")), str(props.get("id")), str(props.get("alarmId")), fallbackId));
+                    String label = firstNonBlank(str(props.get("name")), str(props.get("label")), nodeId);
+                    Map<String, Object> node = new LinkedHashMap<>();
+                    node.put("id", nodeId);
+                    node.put("type", targetObject);
+                    node.put("label", label);
+                    node.put("props", props);
+                    // 写入当前租户的 ABox 命名图
+                    graphService.addNode(tenant, node);
+                    records++;
+                    newNodes.put(nodeId, new TrackedNode(mid, props));
+                    trackedRows.add(new SyncRow(nodeId, row));
+                }
+                rowsByMapping.put(mid, trackedRows);
+            }
+            if (errorMsg.isEmpty()) {
+                // 清理仍在本次结果中的节点上被移除的旧属性
+                for (Map<String, Object> prior : priorNodes) {
+                    String nodeId = String.valueOf(prior.get("node_id"));
+                    TrackedNode current = newNodes.get(nodeId);
+                    if (current == null) {
+                        continue;
+                    }
+                    Map<String, Object> oldProps = JsonUtil.parseMap(
+                            prior.get("props_json") == null ? "{}" : String.valueOf(prior.get("props_json")));
+                    List<String> removedKeys = new ArrayList<>();
+                    for (String oldKey : oldProps.keySet()) {
+                        if (!current.props.containsKey(oldKey)) {
+                            removedKeys.add(oldKey);
+                        }
+                    }
+                    if (!removedKeys.isEmpty()) {
+                        graphService.deleteNodeProperties(tenant, nodeId, removedKeys);
                     }
                 }
-                if (props.isEmpty()) {
-                    continue;
+                // 第二阶段：按启用的关系映射生成关系边
+                List<Map<String, Object>> relMappings = jdbc.queryForList(
+                        "SELECT * FROM ds_relation_mapping WHERE status = '启用' ORDER BY id");
+                Map<String, EdgeTrack> candidateEdges = new LinkedHashMap<>();
+                for (Map<String, Object> rel : relMappings) {
+                    long relDsId = asLong(rel.get("datasource_id"), 0);
+                    if (relDsId > 0 && relDsId != dsId) {
+                        continue;
+                    }
+                    long subjMid = asLong(rel.get("subject_mapping_id"), 0);
+                    long objMid = asLong(rel.get("object_mapping_id"), 0);
+                    // 关系两端字段映射必须都在本任务中，才能保证两端节点均已写入
+                    if (!rowsByMapping.containsKey(subjMid) || !rowsByMapping.containsKey(objMid)) {
+                        continue;
+                    }
+                    String relationKey = JsonUtil.str(rel, "relation_key");
+                    String subjectColumn = JsonUtil.str(rel, "subject_column");
+                    String objectColumn = JsonUtil.str(rel, "object_column");
+                    List<SyncRow> subjRows = rowsByMapping.get(subjMid);
+                    List<SyncRow> objRows = rowsByMapping.get(objMid);
+                    if (!subjRows.isEmpty() && !rowHasColumn(subjRows.get(0).row, subjectColumn)) {
+                        throw new BusinessException(45405, "关系映射「" + rel.get("name") + "」起点关联字段不存在：" + subjectColumn);
+                    }
+                    if (!objRows.isEmpty() && !rowHasColumn(objRows.get(0).row, objectColumn)) {
+                        throw new BusinessException(45405, "关系映射「" + rel.get("name") + "」终点关联字段不存在：" + objectColumn);
+                    }
+                    // 建立关联值 -> 节点 ID 索引，按等值条件匹配生成候选关系边
+                    Map<String, List<String>> subjectIndex = indexRows(subjRows, subjectColumn);
+                    Map<String, List<String>> objectIndex = indexRows(objRows, objectColumn);
+                    long relId = asLong(rel.get("id"), 0);
+                    for (Map.Entry<String, List<String>> entry : subjectIndex.entrySet()) {
+                        List<String> targets = objectIndex.get(entry.getKey());
+                        if (targets == null || targets.isEmpty()) {
+                            continue;
+                        }
+                        for (String sourceNodeId : entry.getValue()) {
+                            for (String targetNodeId : targets) {
+                                String edgeKey = edgeKey(relationKey, sourceNodeId, targetNodeId);
+                                candidateEdges.putIfAbsent(edgeKey,
+                                        new EdgeTrack(relId, relationKey, sourceNodeId, targetNodeId));
+                            }
+                        }
+                    }
                 }
-                // 节点 ID 优先级：code > id > alarmId > 任务+行号兜底；标签优先级：name > label > 节点 ID
-                String nodeId = firstNonBlank(str(props.get("code")), str(props.get("id")), str(props.get("alarmId")), "sync-" + taskId + "-" + (i + 1));
-                String label = firstNonBlank(str(props.get("name")), str(props.get("label")), nodeId);
-                Map<String, Object> node = new LinkedHashMap<>();
-                node.put("id", nodeId);
-                node.put("type", targetObject);
-                node.put("label", label);
-                node.put("props", props);
-                // 写入当前租户的 ABox 命名图
-                graphService.addNode(ContextUtil.tenantId(), node);
-                records++;
+                // 逐条写入关系边，GraphService.createEdge 会校验关系定义、类型兼容与基数
+                for (Map.Entry<String, EdgeTrack> entry : candidateEdges.entrySet()) {
+                    EdgeTrack edge = entry.getValue();
+                    try {
+                        Map<String, Object> edgeBody = new LinkedHashMap<>();
+                        edgeBody.put("source", GraphService.aboxNodeUri(tenant, edge.sourceNodeId));
+                        edgeBody.put("target", GraphService.aboxNodeUri(tenant, edge.targetNodeId));
+                        edgeBody.put("relationKey", edge.relationKey);
+                        graphService.createEdge(tenant, edgeBody);
+                        successfulEdges.put(entry.getKey(), edge);
+                    } catch (Exception ex) {
+                        relationErrors.add(rootMessage(ex));
+                    }
+                }
+                edges = successfulEdges.size();
+                // 第三阶段：差量清理上次生成本次不再产生的关系边（保护其他任务拥有的边）
+                for (Map<String, Object> prior : priorEdges) {
+                    String relationKey = String.valueOf(prior.get("relation_key"));
+                    String sourceNodeId = String.valueOf(prior.get("source_node_id"));
+                    String targetNodeId = String.valueOf(prior.get("target_node_id"));
+                    String key = edgeKey(relationKey, sourceNodeId, targetNodeId);
+                    if (successfulEdges.containsKey(key)) {
+                        continue;
+                    }
+                    if (edgeOwnedByOtherTask(taskId, relationKey, sourceNodeId, targetNodeId)) {
+                        continue;
+                    }
+                    try {
+                        graphService.deleteEdge(tenant,
+                                GraphService.aboxNodeUri(tenant, sourceNodeId),
+                                GraphService.aboxNodeUri(tenant, targetNodeId),
+                                relationKey);
+                    } catch (Exception ex) {
+                        relationErrors.add("清理旧关系边失败：" + rootMessage(ex));
+                    }
+                }
+                // 第四阶段：清理本次不再产生的旧节点（保护其他任务仍在使用的节点）
+                for (Map<String, Object> prior : priorNodes) {
+                    String nodeId = String.valueOf(prior.get("node_id"));
+                    if (newNodes.containsKey(nodeId) || nodeReferencedByOtherTask(taskId, nodeId)) {
+                        continue;
+                    }
+                    try {
+                        graphService.deleteNode(tenant, nodeId);
+                    } catch (Exception ex) {
+                        relationErrors.add("清理旧节点失败：" + rootMessage(ex));
+                    }
+                }
+                // 第五阶段：更新同步台账，供下一次同步做差量比对
+                jdbc.update("DELETE FROM ds_sync_node WHERE task_id = ?", taskId);
+                for (Map.Entry<String, TrackedNode> entry : newNodes.entrySet()) {
+                    jdbc.update("INSERT INTO ds_sync_node (task_id, mapping_id, node_id, props_json) VALUES (?,?,?,?)",
+                            taskId, entry.getValue().mappingId, entry.getKey(), JsonUtil.toJson(entry.getValue().props));
+                }
+                jdbc.update("DELETE FROM ds_sync_edge WHERE task_id = ?", taskId);
+                for (Map.Entry<String, EdgeTrack> entry : successfulEdges.entrySet()) {
+                    EdgeTrack edge = entry.getValue();
+                    jdbc.update("INSERT INTO ds_sync_edge (task_id, relation_mapping_id, relation_key, source_node_id, target_node_id, edge_hash) VALUES (?,?,?,?,?,?)",
+                            taskId, edge.relationMappingId > 0 ? edge.relationMappingId : null,
+                            edge.relationKey, edge.sourceNodeId, edge.targetNodeId, edgeHash(entry.getKey()));
+                }
             }
         } catch (Exception e) {
             // 读取或写入异常记录到 errorMsg，后续统一落失败日志
             errorMsg = rootMessage(e);
         }
-        String status = errorMsg.isEmpty() ? "成功" : "失败";
+        String status = errorMsg.isEmpty() && relationErrors.isEmpty() ? "成功" : "失败";
         String message;
         if (!errorMsg.isEmpty()) {
             message = "同步失败：" + errorMsg;
-        } else if (sourceTable.isBlank()) {
-            message = "同步完成：从「" + dsName + "」读取 " + readRows + " 行，写入 " + records + " 条 " + targetObject + " 实例";
+        } else if (!relationErrors.isEmpty()) {
+            message = "同步部分失败：" + String.join("；", relationErrors)
+                    + "（已写入 " + records + " 个节点、" + edges + " 条关系）";
+        } else if (edges > 0) {
+            message = "同步完成：从「" + dsName + "」读取 " + readRows + " 行，写入 " + records + " 条实例，生成 " + edges + " 条关系边";
         } else {
-            message = "同步完成：从「" + dsName + "」表 " + sourceTable + " 读取 " + readRows + " 行，写入 " + records + " 条 " + targetObject + " 实例";
+            message = "同步完成：从「" + dsName + "」读取 " + readRows + " 行，写入 " + records + " 条实例";
         }
         // 落库同步日志、更新任务最近执行结果；成功时刷新数据源最后同步时间
-        jdbc.update("INSERT INTO ds_sync_log (task_id, status, records_count, message, started_at, finished_at) VALUES (?,?,?,?,NOW(),NOW())",
-                taskId, status, records, message);
+        jdbc.update("INSERT INTO ds_sync_log (task_id, status, records_count, edges_count, message, started_at, finished_at) VALUES (?,?,?,?,?,NOW(),NOW())",
+                taskId, status, records, edges, message);
         jdbc.update("UPDATE ds_sync_task SET last_run_at = NOW(), last_result = ? WHERE id = ?", status, taskId);
         if ("成功".equals(status)) {
             jdbc.update("UPDATE ds_datasource SET last_sync_at = NOW() WHERE id = ?", dsId);
@@ -1407,6 +1801,7 @@ public class DataSourceService {
         result.put("status", status);
         result.put("records", records);
         result.put("readRows", readRows);
+        result.put("edges", edges);
         result.put("message", message);
         auditService.log("执行数据同步", taskName, status, message);
         return result;
@@ -1420,18 +1815,255 @@ public class DataSourceService {
      * @param dsId     数据源主键（当前未使用，保留参数）
      * @param result   待填充并返回的结果 Map
      * @param msg      失败原因
-     * @return 填充后的结果 Map（status=失败，records/readRows=0）
+     * @return 填充后的结果 Map（status=失败，records/readRows/edges=0）
      */
     private Map<String, Object> failSync(long taskId, String taskName, long dsId, Map<String, Object> result, String msg) {
-        jdbc.update("INSERT INTO ds_sync_log (task_id, status, records_count, message, started_at, finished_at) VALUES (?,?,?,?,NOW(),NOW())",
-                taskId, "失败", 0, msg);
+        jdbc.update("INSERT INTO ds_sync_log (task_id, status, records_count, edges_count, message, started_at, finished_at) VALUES (?,?,?,?,?,NOW(),NOW())",
+                taskId, "失败", 0, 0, msg);
         jdbc.update("UPDATE ds_sync_task SET last_run_at = NOW(), last_result = '失败' WHERE id = ?", taskId);
         result.put("status", "失败");
         result.put("records", 0);
         result.put("readRows", 0);
+        result.put("edges", 0);
         result.put("message", msg);
         auditService.log("执行数据同步", taskName, "失败", msg);
         return result;
+    }
+
+    /**
+     * 读取同步任务绑定的字段映射 ID 列表；关联表为空时回退旧字段 mapping_id。
+     *
+     * @param taskId          任务主键
+     * @param legacyMappingId 旧单映射字段
+     * @return 字段映射 ID 列表
+     */
+    private List<Long> loadTaskMappingIds(long taskId, long legacyMappingId) {
+        List<Long> ids = jdbc.queryForList(
+                "SELECT mapping_id FROM ds_sync_task_mapping WHERE task_id = ? ORDER BY id", Long.class, taskId);
+        if ((ids == null || ids.isEmpty()) && legacyMappingId > 0) {
+            ids = new ArrayList<>();
+            ids.add(legacyMappingId);
+        }
+        return ids == null ? new ArrayList<>() : ids;
+    }
+
+    /**
+     * 按字段映射把源行转换成节点属性（源字段名忽略大小写匹配）。
+     *
+     * @param row      源数据行
+     * @param mappings 字段映射项列表（source/target）
+     * @return 本体属性集合
+     */
+    private Map<String, Object> buildProps(Map<String, Object> row, List<Map<String, Object>> mappings) {
+        Map<String, Object> props = new LinkedHashMap<>();
+        for (Map<String, Object> m : mappings) {
+            String source = JsonUtil.str(m, "source");
+            String target = JsonUtil.str(m, "target");
+            if (target.isEmpty()) {
+                continue;
+            }
+            Object value = getRowValue(row, source);
+            if (value != null) {
+                props.put(target, value);
+            }
+        }
+        return props;
+    }
+
+    /**
+     * 规范化节点 ID：空白字符替换为下划线，与 GraphService.addNode 内部规则保持一致。
+     *
+     * @param rawId 原始节点 ID
+     * @return 规范化后的节点 ID
+     */
+    private String normalizeNodeId(String rawId) {
+        return rawId == null ? "" : rawId.trim().replaceAll("\\s+", "_");
+    }
+
+    /**
+     * 判断源数据行中是否存在指定列名（忽略大小写）。
+     *
+     * @param row    源数据行
+     * @param column 列名
+     * @return 存在返回 true
+     */
+    private boolean rowHasColumn(Map<String, Object> row, String column) {
+        if (row == null || column == null || column.isBlank()) {
+            return false;
+        }
+        for (String key : row.keySet()) {
+            if (key != null && key.equalsIgnoreCase(column.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 按指定关联字段把同步行数据建立「关联值 -> 节点 ID 列表」索引。
+     *
+     * @param rows   同步行集合（含节点 ID 与原始行）
+     * @param column 关联字段名
+     * @return 关联值到节点 ID 列表的有序映射
+     */
+    private Map<String, List<String>> indexRows(List<SyncRow> rows, String column) {
+        Map<String, List<String>> index = new LinkedHashMap<>();
+        for (SyncRow row : rows) {
+            Object value = getRowValue(row.row, column);
+            String key = normalizeJoinKey(value);
+            if (key.isEmpty()) {
+                continue;
+            }
+            List<String> list = index.computeIfAbsent(key, k -> new ArrayList<>());
+            if (!list.contains(row.nodeId)) {
+                list.add(row.nodeId);
+            }
+        }
+        return index;
+    }
+
+    /**
+     * 规范化关联字段值：数字统一用去尾零的普通字符串，避免 1 与 1.0 无法匹配；字符串仅去首尾空白。
+     *
+     * @param value 源字段值
+     * @return 用于等值匹配的键
+     */
+    private String normalizeJoinKey(Object value) {
+        if (value == null) {
+            return "";
+        }
+        if (value instanceof Number) {
+            try {
+                return new java.math.BigDecimal(String.valueOf(value)).stripTrailingZeros().toPlainString();
+            } catch (Exception ignored) {
+                // 数字格式异常时回退普通字符串
+            }
+        }
+        return String.valueOf(value).trim();
+    }
+
+    /**
+     * 生成关系边唯一键：relationKey|sourceNodeId|targetNodeId。
+     *
+     * @param relationKey  关系标识
+     * @param sourceNodeId 起点节点 ID
+     * @param targetNodeId 终点节点 ID
+     * @return 边唯一键
+     */
+    private String edgeKey(String relationKey, String sourceNodeId, String targetNodeId) {
+        return relationKey + "|" + sourceNodeId + "|" + targetNodeId;
+    }
+
+    /**
+     * 根据关系边唯一键生成 32 位十六进制摘要，用于 ds_sync_edge.edge_hash 唯一索引。
+     *
+     * @param edgeKey 边唯一键
+     * @return 摘要字符串
+     */
+    private String edgeHash(String edgeKey) {
+        return UUID.nameUUIDFromBytes(edgeKey.getBytes(StandardCharsets.UTF_8)).toString().replace("-", "");
+    }
+
+    /**
+     * 判断指定关系边是否仍被其他同步任务拥有（用于避免清理时误删其他任务的边）。
+     *
+     * @param taskId       当前任务 ID
+     * @param relationKey  关系标识
+     * @param sourceNodeId 起点节点 ID
+     * @param targetNodeId 终点节点 ID
+     * @return 其他任务仍拥有返回 true
+     */
+    private boolean edgeOwnedByOtherTask(long taskId, String relationKey, String sourceNodeId, String targetNodeId) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ds_sync_edge WHERE task_id <> ? AND relation_key = ? AND source_node_id = ? AND target_node_id = ?",
+                Integer.class, taskId, relationKey, sourceNodeId, targetNodeId);
+        return count != null && count > 0;
+    }
+
+    /**
+     * 判断指定节点是否仍被其他同步任务引用（节点所有者或关系边端点）。
+     *
+     * @param taskId 当前任务 ID
+     * @param nodeId 节点 ID
+     * @return 其他任务仍引用返回 true
+     */
+    private boolean nodeReferencedByOtherTask(long taskId, String nodeId) {
+        Integer nodeCount = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ds_sync_node WHERE task_id <> ? AND node_id = ?",
+                Integer.class, taskId, nodeId);
+        if (nodeCount != null && nodeCount > 0) {
+            return true;
+        }
+        Integer edgeCount = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ds_sync_edge WHERE task_id <> ? AND (source_node_id = ? OR target_node_id = ?)",
+                Integer.class, taskId, nodeId, nodeId);
+        return edgeCount != null && edgeCount > 0;
+    }
+
+    /**
+     * 将 Object 安全转换为 long，转换失败时返回默认值。
+     *
+     * @param value        原始值
+     * @param defaultValue 默认值
+     * @return long 值
+     */
+    private long asLong(Object value, long defaultValue) {
+        if (value instanceof Number n) {
+            return n.longValue();
+        }
+        if (value == null) {
+            return defaultValue;
+        }
+        try {
+            return Long.parseLong(String.valueOf(value).trim());
+        } catch (Exception e) {
+            return defaultValue;
+        }
+    }
+
+    /** 同步过程中写入的一条节点追踪信息：所属字段映射与完整属性。 */
+    private static final class TrackedNode {
+        /** 字段映射 ID */
+        final long mappingId;
+        /** 节点本次写入的完整属性集合 */
+        final Map<String, Object> props;
+
+        TrackedNode(long mappingId, Map<String, Object> props) {
+            this.mappingId = mappingId;
+            this.props = props;
+        }
+    }
+
+    /** 同步过程中保留的一条源数据行及其转换出的节点 ID。 */
+    private static final class SyncRow {
+        /** 该行写入 ABox 后对应的节点 ID */
+        final String nodeId;
+        /** 源数据行原始键值，用于关系映射按关联字段取值 */
+        final Map<String, Object> row;
+
+        SyncRow(String nodeId, Map<String, Object> row) {
+            this.nodeId = nodeId;
+            this.row = row;
+        }
+    }
+
+    /** 同步任务生成的一条关系边追踪信息。 */
+    private static final class EdgeTrack {
+        /** 关系映射 ID */
+        final long relationMappingId;
+        /** 本体关系标识 */
+        final String relationKey;
+        /** 起点节点 ID */
+        final String sourceNodeId;
+        /** 终点节点 ID */
+        final String targetNodeId;
+
+        EdgeTrack(long relationMappingId, String relationKey, String sourceNodeId, String targetNodeId) {
+            this.relationMappingId = relationMappingId;
+            this.relationKey = relationKey;
+            this.sourceNodeId = sourceNodeId;
+            this.targetNodeId = targetNodeId;
+        }
     }
 
     // ==================== 工具方法 ====================

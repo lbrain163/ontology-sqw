@@ -190,6 +190,60 @@ public class DataSourceController {
     }
 
     /**
+     * 查询关系映射列表。
+     *
+     * <p>接口：{@code GET /api/datasource/relation-mappings}。</p>
+     *
+     * @return 关系映射列表的统一成功响应
+     */
+    @GetMapping("/relation-mappings")
+    public ApiResponse<Object> listRelationMappings() {
+        return ApiResponse.ok(service.listRelationMappings());
+    }
+
+    /**
+     * 新建关系映射。
+     *
+     * <p>接口：{@code POST /api/datasource/relation-mappings}；id=0 表示新增。</p>
+     *
+     * @param body 关系映射配置请求体
+     * @return 保存后关系映射数据的统一成功响应
+     */
+    @PostMapping("/relation-mappings")
+    public ApiResponse<Map<String, Object>> createRelationMapping(@RequestBody Map<String, Object> body) {
+        return ApiResponse.ok(service.saveRelationMapping(0, body));
+    }
+
+    /**
+     * 更新关系映射。
+     *
+     * <p>接口：{@code PUT /api/datasource/relation-mappings/{id}}。</p>
+     *
+     * @param id   关系映射 ID
+     * @param body 关系映射配置请求体
+     * @return 更新后关系映射数据的统一成功响应
+     */
+    @PutMapping("/relation-mappings/{id}")
+    public ApiResponse<Map<String, Object>> updateRelationMapping(@PathVariable long id,
+                                                                  @RequestBody Map<String, Object> body) {
+        return ApiResponse.ok(service.saveRelationMapping(id, body));
+    }
+
+    /**
+     * 删除关系映射。
+     *
+     * <p>接口：{@code DELETE /api/datasource/relation-mappings/{id}}。</p>
+     *
+     * @param id 关系映射 ID
+     * @return 无数据的统一成功响应
+     */
+    @DeleteMapping("/relation-mappings/{id}")
+    public ApiResponse<Void> deleteRelationMapping(@PathVariable long id) {
+        service.deleteRelationMapping(id);
+        return ApiResponse.ok();
+    }
+
+    /**
      * 查询同步任务列表。
      *
      * <p>接口：{@code GET /api/datasource/sync-tasks}。</p>

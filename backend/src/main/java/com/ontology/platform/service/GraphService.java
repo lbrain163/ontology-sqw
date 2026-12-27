@@ -146,6 +146,21 @@ public class GraphService {
     }
 
     /**
+     * 构建指定租户 ABox 中实例节点的完整 URI。
+     *
+     * <p>同一租户、同一原始节点 ID 始终映射到同一 URI；原始 ID 中的空白字符会替换为下划线，
+     * 与 {@link #addNode(String, Map)} 的写入规则保持一致。</p>
+     *
+     * @param tenant 租户标识
+     * @param rawId  原始节点 ID（即写入时传入的 localId）
+     * @return 完整节点 URI，形如 {@code urn:ontology:abox:{tenant}:{rawId}}
+     */
+    public static String aboxNodeUri(String tenant, String rawId) {
+        String safeId = rawId == null ? "" : rawId.replaceAll("\\s+", "_");
+        return aboxGraph(tenant) + ":" + safeId;
+    }
+
+    /**
      * 清洗标识符：将非字母、数字、点、下划线、连字符的字符替换为下划线，避免 URI/命名图名非法。
      *
      * @param value 原始标识
@@ -694,7 +709,8 @@ public class GraphService {
             label = JsonUtil.str(props, "name", rawId);
         }
         String graph = aboxGraph(tenant);
-        String uri = "urn:ontology:abox:" + sanitize(tenant) + ":" + rawId;
+        // 使用统一的节点 URI 构建方法，保证同步任务写入与关系/清理操作使用同一 URI 规则
+        String uri = aboxNodeUri(tenant, rawId);
         // 构造删除语句：先移除旧类型、旧标签及本次涉及的属性谓词旧值，实现幂等覆盖
         List<String> deletes = new ArrayList<>();
         deletes.add("DELETE WHERE { GRAPH <" + graph + "> { <" + uri + "> a ?oldType } }");
@@ -875,6 +891,101 @@ public class GraphService {
         edge.put("label", relation.get("name"));
         edge.put("predicate", predicate);
         return edge;
+    }
+
+    /**
+     * 删除指定节点上不再需要的属性三元组（用于字段映射变化后的旧属性清理）。
+     *
+     * <p>只删除指定属性谓词对应的三元组，不影响节点类型、标签、其他属性与关系边；
+     * 同时同步更新 graph_node_meta 中的 props_json，保持辅助表与图谱一致。</p>
+     *
+     * @param tenant 租户标识
+     * @param rawId  原始节点 ID
+     * @param keys   需要移除的属性 key 集合
+     */
+    public void deleteNodeProperties(String tenant, String rawId, java.util.Collection<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        String graph = aboxGraph(tenant);
+        String uri = aboxNodeUri(tenant, rawId);
+        // 逐属性构造 DELETE WHERE，只移除目标谓词上的三元组
+        List<String> updates = new ArrayList<>();
+        for (String key : keys) {
+            if (key == null || key.isBlank()) {
+                continue;
+            }
+            updates.add("DELETE WHERE { GRAPH <" + graph + "> { <" + uri + "> <" + attrPredicate(safeKey(key)) + "> ?oldVal } }");
+        }
+        if (updates.isEmpty()) {
+            return;
+        }
+        fuseki.update(PREFIXES + String.join(" ; ", updates));
+        // 同步维护辅助表 props_json，移除本次清理的属性 key
+        try {
+            List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT props_json FROM graph_node_meta WHERE tenant_id = ? AND node_uri = ?", tenant, uri);
+            if (!rows.isEmpty() && rows.get(0).get("props_json") != null) {
+                Map<String, Object> props = JsonUtil.parseMap(String.valueOf(rows.get(0).get("props_json")));
+                boolean changed = false;
+                for (String key : keys) {
+                    if (key != null && props.remove(key) != null) {
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    jdbc.update("UPDATE graph_node_meta SET props_json = ? WHERE tenant_id = ? AND node_uri = ?",
+                            JsonUtil.toJson(props), tenant, uri);
+                }
+            }
+        } catch (Exception ignored) {
+            // 元数据辅助表维护失败不影响图谱清理结果
+        }
+    }
+
+    /**
+     * 删除租户 ABox 中的一个节点以及所有与它关联的三元组。
+     *
+     * <p>用于同步任务重新执行时清理本任务不再产生的旧实例；调用方需自行确认该节点未被其他任务或手工数据引用。</p>
+     *
+     * @param tenant 租户标识
+     * @param rawId  原始节点 ID
+     */
+    public void deleteNode(String tenant, String rawId) {
+        String graph = aboxGraph(tenant);
+        String uri = aboxNodeUri(tenant, rawId);
+        // 删除节点作为主语、宾语出现的全部三元组，并清理辅助表记录
+        fuseki.update(PREFIXES
+                + "DELETE WHERE { GRAPH <" + graph + "> { <" + uri + "> ?p ?o } } ; "
+                + "DELETE WHERE { GRAPH <" + graph + "> { ?s ?p <" + uri + "> } }");
+        try {
+            jdbc.update("DELETE FROM graph_node_meta WHERE tenant_id = ? AND node_uri = ?", tenant, uri);
+        } catch (Exception ignored) {
+            // 元数据辅助表清理失败不影响图谱删除结果
+        }
+    }
+
+    /**
+     * 删除租户 ABox 中一条指定的实例关系边。
+     *
+     * <p>仅删除起终点都能归属当前租户实例图的目标三元组，用于关系映射变化后清理旧关系边。</p>
+     *
+     * @param tenant       租户标识
+     * @param sourceNodeUri 起点节点完整 URI
+     * @param targetNodeUri 终点节点完整 URI
+     * @param relationKey   关系标识
+     */
+    public void deleteEdge(String tenant, String sourceNodeUri, String targetNodeUri, String relationKey) {
+        String graph = aboxGraph(tenant);
+        if (sourceNodeUri == null || targetNodeUri == null || relationKey == null || relationKey.isBlank()) {
+            return;
+        }
+        // 拒绝删除非当前租户实例图内的边，避免误删其他租户数据
+        if (!sourceNodeUri.startsWith(graph + ":") || !targetNodeUri.startsWith(graph + ":")) {
+            return;
+        }
+        fuseki.update(PREFIXES + "DELETE WHERE { GRAPH <" + graph + "> { <" + sourceNodeUri + "> <"
+                + relationPredicate(relationKey) + "> <" + targetNodeUri + "> } }");
     }
 
     /**

@@ -5,7 +5,7 @@
     <div class="page-head">
       <div>
         <div class="page-title">数据建模与 ABox</div>
-        <div class="page-desc">在一个入口完成「接入数据源 → AI 辅助建模生成 TBox → 字段映射 → 同步任务生成 ABox」全流程；本体模型构建页专注管理对象、关系、规则与版本。</div>
+        <div class="page-desc">在一个入口完成「接入数据源 → AI 辅助建模生成 TBox → 字段映射/关系映射 → 同步任务生成 ABox」全流程；本体模型构建页专注管理对象、关系、规则与版本。</div>
       </div>
       <div class="page-actions">
         <button class="btn btn-sm" :disabled="loading" @click="loadAll">{{ loading ? '刷新中...' : '刷新' }}</button>
@@ -18,7 +18,7 @@
       <div class="row-between wrap" style="margin-bottom: 10px">
         <div>
           <div class="bold" style="color: var(--text)">数据源 → TBox → ABox 操作流程</div>
-          <div class="fs12 muted">先接入数据源，再到「AI 辅助建模」生成并发布 TBox，最后配置字段映射、创建同步任务生成 ABox 实例。</div>
+          <div class="fs12 muted">先接入数据源，再到「AI 辅助建模」生成并发布 TBox，最后配置字段映射、关系映射并创建同步任务生成 ABox 实例与关系边。</div>
         </div>
         <button class="btn btn-sm btn-primary" @click="activeTab = 'ai'">② 去 AI 辅助建模 TBox →</button>
       </div>
@@ -33,10 +33,10 @@
           <div class="bold" style="color: var(--text)">AI 辅助建模（TBox）</div>
           <div class="fs12 muted">按业务描述或从数据源建模并发布版本</div>
         </div>
-        <div :style="stepStyle(activeTab === 'map')" @click="activeTab = 'map'">
+        <div :style="stepStyle(activeTab === 'map' || activeTab === 'rel')" @click="activeTab = 'map'">
           <div class="fs12 muted">步骤 3</div>
-          <div class="bold" style="color: var(--text)">配置字段映射</div>
-          <div class="fs12 muted">已配置 {{ mappings.length }} 条映射</div>
+          <div class="bold" style="color: var(--text)">配置字段 / 关系映射</div>
+          <div class="fs12 muted">字段 {{ mappings.length }} 条 · 关系 {{ relationMappings.length }} 条</div>
         </div>
         <div :style="stepStyle(activeTab === 'task')" @click="activeTab = 'task'">
           <div class="fs12 muted">步骤 4</div>
@@ -77,6 +77,7 @@
         <div class="tab" :class="{ active: activeTab === 'ai' }" @click="activeTab = 'ai'">AI 辅助建模</div>
         <div class="tab" :class="{ active: activeTab === 'versions' }" @click="activeTab = 'versions'">版本管理</div>
         <div class="tab" :class="{ active: activeTab === 'map' }" @click="activeTab = 'map'">字段映射 <span class="muted">{{ mappings.length }}</span></div>
+        <div class="tab" :class="{ active: activeTab === 'rel' }" @click="activeTab = 'rel'">关系映射 <span class="muted">{{ relationMappings.length }}</span></div>
         <div class="tab" :class="{ active: activeTab === 'task' }" @click="activeTab = 'task'">同步任务与日志 <span class="muted">{{ tasks.length }}</span></div>
       </div>
 
@@ -188,10 +189,65 @@
           </div>
         </template>
 
+        <!-- 关系映射标签页：把源表关联字段映射到 TBox 关系，同步时生成 ABox 实例关系边 -->
+        <template v-if="activeTab === 'rel'">
+          <div class="filter-bar" style="margin-bottom: 12px">
+            <span class="muted fs12">关系映射用于把两张源表的关联字段（如 site.id = device.site_id）转换成本体关系边；同步任务需同时勾选两端字段映射才能生成关系。</span>
+            <span style="flex: 1"></span>
+            <button class="btn btn-sm btn-primary" @click="openRelModal()">＋ 新增关系映射</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>映射名称</th>
+                  <th>数据源</th>
+                  <th>本体关系</th>
+                  <th>起点映射.字段 → 终点映射.字段</th>
+                  <th>状态</th>
+                  <th>更新时间</th>
+                  <th style="width: 150px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in relationMappings" :key="r.id">
+                  <td class="bold" style="color: var(--text)">{{ r.name }}</td>
+                  <td>{{ dsName(r.dsId) }}</td>
+                  <td>
+                    <span class="tag blue">{{ r.relationKey }}</span>
+                    <span class="muted fs12" style="margin-left: 4px">{{ r.relationName || '' }}</span>
+                    <div class="fs12 muted" v-if="r.relationSubjectType">要求 {{ typeName(r.relationSubjectType) }} → {{ typeName(r.relationObjectType) }}</div>
+                  </td>
+                  <td class="fs12">
+                    <span class="mono">{{ r.subjectMappingName || ('映射 #' + r.subjectMappingId) }}</span>
+                    <span class="muted">.</span>
+                    <span class="mono">{{ r.subjectColumn }}</span>
+                    <span class="muted"> → </span>
+                    <span class="mono">{{ r.objectMappingName || ('映射 #' + r.objectMappingId) }}</span>
+                    <span class="muted">.</span>
+                    <span class="mono">{{ r.objectColumn }}</span>
+                  </td>
+                  <td><span class="tag" :class="r.status === '启用' ? 'green' : 'gray'">{{ r.status }}</span></td>
+                  <td class="fs12">{{ r.updatedAt || '—' }}</td>
+                  <td>
+                    <div class="actions">
+                      <button class="btn btn-xs" @click="openRelModal(r)">编辑</button>
+                      <button class="btn btn-xs btn-danger" @click="removeRel(r)">删除</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!relationMappings.length">
+                  <td colspan="7"><div class="empty">暂无关系映射，点击右上角「新增关系映射」配置</div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
         <!-- 同步任务标签页：同步任务列表，支持立即同步、查看同步日志、编辑、删除 -->
         <template v-if="activeTab === 'task'">
           <div class="filter-bar" style="margin-bottom: 12px">
-            <span class="muted fs12">执行同步会真实读取数据源（JDBC / TDengine REST / REST API / MinIO / 文件系统）并按字段映射幂等写入 abox 图谱；MQTT 仅支持连接测试。数据源异常或未配置映射时任务失败并记录日志。</span>
+            <span class="muted fs12">执行同步会真实读取数据源（JDBC / TDengine REST / REST API / MinIO / 文件系统）并按字段映射幂等写入 abox 图谱；同步任务可同时勾选多个字段映射，写入节点后按启用的关系映射生成关系边；上次同步生成但本次不再产生的旧节点与旧关系会被清理。</span>
             <span style="flex: 1"></span>
             <button class="btn btn-sm btn-primary" @click="openTaskModal()">＋ 新增同步任务</button>
           </div>
@@ -214,7 +270,14 @@
                 <tr v-for="t in tasks" :key="t.id">
                   <td class="bold" style="color: var(--text)">{{ t.name }}</td>
                   <td>{{ dsName(t.dsId) }}</td>
-                  <td class="fs12">{{ mapName(t.mappingId) }}</td>
+                  <td class="fs12">
+                    <div class="row wrap" style="gap: 4px">
+                      <span v-for="mid in taskMappingIds(t)" :key="mid" class="tag">{{ mapName(mid) }}</span>
+                    </div>
+                    <div v-if="relationsForTask(t).length" class="fs12 muted" style="margin-top: 4px">
+                      自动生成关系：{{ relationsForTask(t).map((r) => r.relationKey).join('、') }}
+                    </div>
+                  </td>
                   <td class="fs12">{{ t.source || '—' }} <span class="muted">→</span> {{ t.target || '—' }}</td>
                   <td><span class="tag gray">{{ t.freq }}</span></td>
                   <td><span class="tag" :class="t.status === '启用' ? 'green' : 'gray'">{{ t.status }}</span></td>
@@ -335,23 +398,94 @@
       </template>
     </Modal>
 
+    <!-- 关系映射新增/编辑弹窗：选择本体关系及两端字段映射与关联字段，提交调用 submitRel -->
+    <Modal v-model="relModal" :title="relForm.id ? '编辑关系映射' : '新增关系映射'" width="wide">
+      <div class="form-grid">
+        <div class="field"><label>映射名称</label><input v-model="relForm.name" class="txt" placeholder="留空自动生成" /></div>
+        <div class="field">
+          <label>数据源 *</label>
+          <select v-model.number="relForm.dsId" @change="onRelDsChange">
+            <option :value="0">请选择</option>
+            <option v-for="d in datasources" :key="d.id" :value="d.id">{{ d.name }}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>本体关系 *</label>
+          <select v-model="relForm.relationKey">
+            <option value="">请选择</option>
+            <option v-for="r in relations" :key="r.relationKey" :value="r.relationKey">
+              {{ r.name }}（{{ r.relationKey }}）：{{ typeName(r.subject) }} → {{ typeName(r.object) }}
+            </option>
+          </select>
+        </div>
+        <div class="field"><label>状态</label><select v-model="relForm.status"><option>启用</option><option>停用</option></select></div>
+        <div class="field">
+          <label>起点字段映射 *</label>
+          <select v-model.number="relForm.subjectMappingId" @change="loadRelColumns('subject')">
+            <option :value="0">请选择</option>
+            <option v-for="m in relDsMappings" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>起点关联字段 *</label>
+          <input v-model="relForm.subjectColumn" class="txt mono" list="rel-subject-columns" placeholder="如 id" />
+          <datalist id="rel-subject-columns">
+            <option v-for="c in relSubjectColumns" :key="c" :value="c" />
+          </datalist>
+        </div>
+        <div class="field">
+          <label>终点字段映射 *</label>
+          <select v-model.number="relForm.objectMappingId" @change="loadRelColumns('object')">
+            <option :value="0">请选择</option>
+            <option v-for="m in relDsMappings" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>终点关联字段 *</label>
+          <input v-model="relForm.objectColumn" class="txt mono" list="rel-object-columns" placeholder="如 site_id" />
+          <datalist id="rel-object-columns">
+            <option v-for="c in relObjectColumns" :key="c" :value="c" />
+          </datalist>
+        </div>
+      </div>
+      <div class="note">
+        生成规则：起点行[起点关联字段] = 终点行[终点关联字段]，匹配成功后生成「起点节点 — 本体关系 → 终点节点」的 ABox 关系边。<br />
+        例如关系 Site hasDevice Device：起点选 Site 字段映射、起点字段填主键 id；终点选 Device 字段映射、终点字段填外键 site_id。
+      </div>
+      <template #footer>
+        <button class="btn" @click="relModal = false">取消</button>
+        <button class="btn btn-primary" :disabled="busy" @click="submitRel">保存</button>
+      </template>
+    </Modal>
+
     <!-- 同步任务新增/编辑弹窗：绑定数据源与字段映射，配置同步频率与启停状态，提交调用 submitTask -->
     <Modal v-model="taskModal" :title="taskForm.id ? '编辑同步任务' : '新增同步任务'" width="wide">
       <div class="form-grid">
         <div class="field"><label>任务名称 *</label><input v-model="taskForm.name" class="txt" /></div>
         <div class="field">
           <label>数据源</label>
-          <select v-model="taskForm.dsId">
+          <select v-model.number="taskForm.dsId" @change="onTaskDsChange">
             <option :value="0">未绑定</option>
             <option v-for="d in datasources" :key="d.id" :value="d.id">{{ d.name }}</option>
           </select>
         </div>
-        <div class="field">
-          <label>字段映射</label>
-          <select v-model="taskForm.mappingId">
-            <option :value="0">未绑定</option>
-            <option v-for="m in mappings" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
-          </select>
+        <div class="field full">
+          <label>字段映射（可多选，至少选择一个）*</label>
+          <div class="row wrap" style="gap: 8px">
+            <label
+              v-for="m in mappings"
+              :key="m.id"
+              class="chip"
+              style="cursor: pointer; display: inline-flex; align-items: center; gap: 4px"
+            >
+              <input type="checkbox" :value="m.id" v-model="taskForm.mappingIds" />
+              {{ m.name }}（{{ m.target }}）
+            </label>
+          </div>
+          <div class="fs12 muted" style="margin-top: 4px">同步时先写入所选映射的实例节点，再按启用的关系映射自动生成关系边；关系两端所在映射需同时勾选。</div>
+          <div v-if="taskFormRelations.length" class="fs12 muted" style="margin-top: 4px">
+            将自动生成关系：{{ taskFormRelations.map((r) => r.relationKey).join('、') }}
+          </div>
         </div>
         <div class="field">
           <label>同步频率</label>
@@ -383,6 +517,7 @@
               <th>结束时间</th>
               <th>状态</th>
               <th>记录数</th>
+              <th>关系数</th>
               <th>说明</th>
             </tr>
           </thead>
@@ -392,10 +527,11 @@
               <td class="fs12 mono">{{ l.finishedAt }}</td>
               <td><span class="tag" :class="l.status === '成功' ? 'green' : 'red'">{{ l.status }}</span></td>
               <td class="num">{{ l.records ?? 0 }}</td>
+              <td class="num">{{ l.edges ?? 0 }}</td>
               <td>{{ l.message }}</td>
             </tr>
             <tr v-if="!logs.length">
-              <td colspan="5"><div class="empty">暂无同步日志</div></td>
+              <td colspan="6"><div class="empty">暂无同步日志</div></td>
             </tr>
           </tbody>
         </table>
@@ -428,10 +564,10 @@ const loading = ref(true)
 const busy = ref(false)
 /** 当前激活标签页：ds（数据源接入）/ ai（AI 辅助建模）/ versions（版本管理）/ map（字段映射）/ task（同步任务与日志） */
 const initialTab = String(route.query.tab || 'ds')
-const activeTab = ref(['ds', 'ai', 'versions', 'map', 'task'].includes(initialTab) ? initialTab : 'ds')
+const activeTab = ref(['ds', 'ai', 'versions', 'map', 'rel', 'task'].includes(initialTab) ? initialTab : 'ds')
 watch(() => route.query.tab, (tab) => {
   const value = String(tab || '')
-  if (['ds', 'ai', 'versions', 'map', 'task'].includes(value)) activeTab.value = value
+  if (['ds', 'ai', 'versions', 'map', 'rel', 'task'].includes(value)) activeTab.value = value
 })
 /**
  * 从数据源建模审核加入草稿后切到本页「版本管理」发布 TBox，不再跳回本体模型构建页。
@@ -471,10 +607,14 @@ const runningId = ref<number | null>(null)
 const datasources = ref<any[]>([])
 /** 字段映射列表（GET /api/datasource/mappings） */
 const mappings = ref<any[]>([])
+/** 关系映射列表（GET /api/datasource/relation-mappings） */
+const relationMappings = ref<any[]>([])
 /** 同步任务列表（GET /api/datasource/sync-tasks） */
 const tasks = ref<any[]>([])
 /** 本体对象类型列表（GET /api/ontology/objects，用于映射目标对象选择与名称展示） */
 const objects = ref<any[]>([])
+/** 本体关系定义列表（GET /api/ontology/relations，用于关系映射选择） */
+const relations = ref<any[]>([])
 
 /** 状态为「在线」的数据源数量 */
 const onlineCount = computed(() => datasources.value.filter((d) => d.status === '在线').length)
@@ -521,14 +661,18 @@ async function loadAll() {
     const res = await Promise.allSettled([
       http.get('/api/datasource/datasources'),
       http.get('/api/datasource/mappings'),
+      http.get('/api/datasource/relation-mappings'),
       http.get('/api/datasource/sync-tasks'),
       http.get('/api/ontology/objects'),
+      http.get('/api/ontology/relations'),
     ])
     const setters = [
       (v: any) => (datasources.value = v || []),
       (v: any) => (mappings.value = v || []),
+      (v: any) => (relationMappings.value = v || []),
       (v: any) => (tasks.value = v || []),
       (v: any) => (objects.value = v || []),
+      (v: any) => (relations.value = v || []),
     ]
     let failed = false
     res.forEach((r, i) => {
@@ -796,23 +940,208 @@ async function removeMap(m: any) {
   }
 }
 
+// 关系映射
+/** 关系映射弹窗显隐状态 */
+const relModal = ref(false)
+/** 关系映射表单：选择数据源、本体关系与两端字段映射及关联字段 */
+const relForm = reactive<any>({
+  id: 0,
+  name: '',
+  dsId: 0,
+  relationKey: '',
+  subjectMappingId: 0,
+  subjectColumn: '',
+  objectMappingId: 0,
+  objectColumn: '',
+  status: '启用',
+})
+/** 起点源表字段候选（用于关联字段 datalist 提示） */
+const relSubjectColumns = ref<string[]>([])
+/** 终点源表字段候选 */
+const relObjectColumns = ref<string[]>([])
+/** 当前关系映射弹窗所选数据源下的字段映射列表 */
+const relDsMappings = computed(() => mappings.value.filter((m: any) => Number(m.dsId) === Number(relForm.dsId)))
+
+/**
+ * 关系映射弹窗切换数据源时清空已选映射与关联字段，避免跨数据源残留。
+ */
+function onRelDsChange() {
+  relForm.subjectMappingId = 0
+  relForm.objectMappingId = 0
+  relForm.subjectColumn = ''
+  relForm.objectColumn = ''
+  relSubjectColumns.value = []
+  relObjectColumns.value = []
+}
+
+/**
+ * 根据选中字段映射的源表读取字段名清单，作为关联字段输入框的候选下拉。
+ * @param side subject（起点）或 object（终点）
+ */
+async function loadRelColumns(side: 'subject' | 'object') {
+  const mid = side === 'subject' ? relForm.subjectMappingId : relForm.objectMappingId
+  const mapping = mappings.value.find((m: any) => Number(m.id) === Number(mid))
+  const targetRef = side === 'subject' ? relSubjectColumns : relObjectColumns
+  targetRef.value = []
+  if (!mapping || !mapping.dsId || !mapping.table) return
+  try {
+    const res = await http.get(
+      `/api/datasource/datasources/${mapping.dsId}/preview?table=${encodeURIComponent(mapping.table)}&limit=1`,
+    )
+    targetRef.value = res?.columns || []
+  } catch {
+    targetRef.value = []
+  }
+}
+
+/**
+ * 打开关系映射弹窗：编辑态回填配置并按需加载两端字段清单，新增态默认选中首个数据源。
+ * @param r 可选，待编辑的关系映射
+ */
+function openRelModal(r?: any) {
+  Object.assign(relForm, {
+    id: r?.id || 0,
+    name: r?.name || '',
+    dsId: r?.dsId ? Number(r.dsId) : datasources.value[0]?.id || 0,
+    relationKey: r?.relationKey || '',
+    subjectMappingId: r?.subjectMappingId ? Number(r.subjectMappingId) : 0,
+    subjectColumn: r?.subjectColumn || '',
+    objectMappingId: r?.objectMappingId ? Number(r.objectMappingId) : 0,
+    objectColumn: r?.objectColumn || '',
+    status: r?.status || '启用',
+  })
+  relSubjectColumns.value = []
+  relObjectColumns.value = []
+  relModal.value = true
+  if (relForm.subjectMappingId) loadRelColumns('subject')
+  if (relForm.objectMappingId) loadRelColumns('object')
+}
+
+/**
+ * 提交关系映射表单：校验必填项后调用新增/更新接口，成功后刷新全部列表。
+ */
+async function submitRel() {
+  if (!relForm.dsId) {
+    ElMessage.warning('请选择数据源')
+    return
+  }
+  if (!relForm.relationKey) {
+    ElMessage.warning('请选择本体关系')
+    return
+  }
+  if (!relForm.subjectMappingId || !relForm.subjectColumn.trim()) {
+    ElMessage.warning('请选择起点字段映射并填写起点关联字段')
+    return
+  }
+  if (!relForm.objectMappingId || !relForm.objectColumn.trim()) {
+    ElMessage.warning('请选择终点字段映射并填写终点关联字段')
+    return
+  }
+  busy.value = true
+  try {
+    const payload = {
+      ...relForm,
+      name: (relForm.name || '').trim(),
+      subjectColumn: relForm.subjectColumn.trim(),
+      objectColumn: relForm.objectColumn.trim(),
+    }
+    if (relForm.id) await http.put(`/api/datasource/relation-mappings/${relForm.id}`, payload)
+    else await http.post('/api/datasource/relation-mappings', payload)
+    ElMessage.success('关系映射已保存')
+    relModal.value = false
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+/**
+ * 删除关系映射：二次确认后调用 DELETE /api/datasource/relation-mappings/:id。
+ * @param r 目标关系映射
+ */
+async function removeRel(r: any) {
+  try {
+    await ElMessageBox.confirm(`确认删除关系映射「${r.name}」？已生成的历史关系边将在关联同步任务下次执行时清理。`, '删除确认', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await http.del(`/api/datasource/relation-mappings/${r.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '删除失败')
+  }
+}
+
 // 同步任务
 /** 同步任务弹窗显隐状态 */
 const taskModal = ref(false)
-/** 同步任务表单：dsId / mappingId 为 0 表示未绑定；freq 为同步频率 */
-const taskForm = reactive<any>({ id: 0, name: '', dsId: 0, mappingId: 0, source: '', target: '', freq: '每 10 分钟', status: '启用' })
+/** 同步任务表单：dsId / mappingIds 支持一次绑定多个字段映射；mappingId 为兼容旧接口的首个映射 */
+const taskForm = reactive<any>({ id: 0, name: '', dsId: 0, mappingId: 0, mappingIds: [] as number[], source: '', target: '', freq: '每 10 分钟', status: '启用' })
+
+/**
+ * 获取同步任务实际绑定的字段映射 ID 列表：优先 mappingIds，兼容旧任务单 mappingId。
+ * @param t 同步任务
+ */
+function taskMappingIds(t: any): number[] {
+  if (Array.isArray(t?.mappingIds) && t.mappingIds.length) return t.mappingIds.map((x: any) => Number(x))
+  return t?.mappingId ? [Number(t.mappingId)] : []
+}
+
+/**
+ * 计算同步任务会触发的启用关系映射：关系两端字段映射都在任务中且数据源一致。
+ * @param t 同步任务
+ */
+function relationsForTask(t: any) {
+  const ids = new Set(taskMappingIds(t))
+  return relationMappings.value.filter(
+    (r: any) =>
+      r.status === '启用' &&
+      ids.has(Number(r.subjectMappingId)) &&
+      ids.has(Number(r.objectMappingId)) &&
+      (!r.dsId || !t?.dsId || Number(r.dsId) === Number(t.dsId)),
+  )
+}
+
+/** 当前同步任务表单将自动触发的关系映射（用于新建/编辑弹窗预览） */
+const taskFormRelations = computed(() => {
+  const ids = new Set((taskForm.mappingIds || []).map((x: any) => Number(x)))
+  return relationMappings.value.filter(
+    (r: any) =>
+      r.status === '启用' &&
+      ids.has(Number(r.subjectMappingId)) &&
+      ids.has(Number(r.objectMappingId)) &&
+      (!r.dsId || !taskForm.dsId || Number(r.dsId) === Number(taskForm.dsId)),
+  )
+})
+
+/**
+ * 同步任务弹窗切换数据源时，默认勾选该数据源下的首个字段映射。
+ */
+function onTaskDsChange() {
+  const first = mappings.value.find((m: any) => Number(m.dsId) === Number(taskForm.dsId))
+  taskForm.mappingIds = first ? [Number(first.id)] : []
+}
 
 /**
  * 打开同步任务弹窗。
- * 传入任务对象为编辑态并回填；否则为新增态，默认绑定首个数据源与首个字段映射。
+ * 传入任务对象为编辑态并回填；否则为新增态，默认绑定首个数据源与其下首个字段映射。
  * @param t 可选，待编辑的同步任务
  */
 function openTaskModal(t?: any) {
+  const defaultDsId = t?.dsId ? Number(t.dsId) : datasources.value[0]?.id || 0
+  const defaultIds = t ? taskMappingIds(t) : (mappings.value.find((m: any) => Number(m.dsId) === Number(defaultDsId))?.id
+    ? [Number(mappings.value.find((m: any) => Number(m.dsId) === Number(defaultDsId)).id)]
+    : [])
   Object.assign(taskForm, {
     id: t?.id || 0,
     name: t?.name || '',
-    dsId: t?.dsId ? Number(t.dsId) : datasources.value[0]?.id || 0,
-    mappingId: t?.mappingId ? Number(t.mappingId) : mappings.value[0]?.id || 0,
+    dsId: defaultDsId,
+    mappingId: defaultIds[0] || 0,
+    mappingIds: defaultIds,
     source: t?.source || '',
     target: t?.target || '',
     freq: t?.freq || '每 10 分钟',
@@ -823,7 +1152,7 @@ function openTaskModal(t?: any) {
 
 /**
  * 提交同步任务表单。
- * 校验任务名称非空 → 按 id 新增（POST /api/datasource/sync-tasks）或更新（PUT /api/datasource/sync-tasks/:id）
+ * 校验任务名称与至少一个字段映射 → 按 id 新增（POST /api/datasource/sync-tasks）或更新（PUT /api/datasource/sync-tasks/:id）
  * → 成功后关闭弹窗并 loadAll 刷新。
  */
 async function submitTask() {
@@ -831,9 +1160,14 @@ async function submitTask() {
     ElMessage.warning('请填写任务名称')
     return
   }
+  const mappingIds = (taskForm.mappingIds || []).map((x: any) => Number(x)).filter((x: number) => x > 0)
+  if (!mappingIds.length) {
+    ElMessage.warning('请至少选择一个字段映射')
+    return
+  }
   busy.value = true
   try {
-    const payload = { ...taskForm, name: taskForm.name.trim() }
+    const payload = { ...taskForm, name: taskForm.name.trim(), mappingId: mappingIds[0], mappingIds }
     if (taskForm.id) await http.put(`/api/datasource/sync-tasks/${taskForm.id}`, payload)
     else await http.post('/api/datasource/sync-tasks', payload)
     ElMessage.success('同步任务已保存')
