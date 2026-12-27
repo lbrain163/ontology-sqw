@@ -66,7 +66,7 @@
 | 理解架构 | [系统架构](docs/architecture.md)介绍 Vue 前端、Spring Boot 后端、Python AI 服务和存储组件 |
 | 自行部署 | 参照[自托管指南](docs/self-hosting.md)初始化环境和独立账号 |
 | 参与开发 | 从最新的 `main` 创建 `feature/*` 分支，使用 `develop` 联调。详见[开发指南](docs/development.md) |
-| 更新演示环境 | 服务器从 `demo` 拉取审核过的提交，手动构建发布。推送代码不会自动上线。参见[发布与运维](docs/operations.md)和[验收清单](docs/verification.md) |
+| 更新演示环境 | 服务器从 `main` 拉取审核过的提交，手动构建发布。推送代码不会自动上线。参见[发布与运维](docs/operations.md)和[验收清单](docs/verification.md) |
 
 ### 快速启动
 

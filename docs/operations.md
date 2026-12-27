@@ -32,23 +32,23 @@ docker compose -f access-edge/compose.yaml ps
 
 ### 1. 确认候选提交
 
-在 [demo 分支](https://github.com/lbrain163/ontology-sqw/tree/demo)检查代码、数据迁移、配置变更和测试结果。记录审核过的完整 40 位小写提交号。在演示服务器的 Bash 中执行下列命令。暂存步骤只预览差异。
+在 [main 分支](https://github.com/lbrain163/ontology-sqw/tree/main) 检查代码、数据迁移、配置变更和测试结果。记录审核过的完整 40 位小写提交号。在演示服务器的 Bash 中执行下列命令。暂存步骤只预览差异。
 
 ```bash
 cd /opt/ontology-sqw/deploy
 ./ops/check
 read -r -p '输入已审核的完整提交号 ' sha
-./ops/stage-commit demo "$sha" .
+./ops/stage-commit main "$sha" .
 ```
 
-脚本从 GitHub 读取 `demo` 最新提交，核对 SHA 并比较 `frontend/`、`backend/`、`ai-service/`、`docker/`。分支已前进时，先复核新提交。仅修改 README 或文档时，无需构建或重启服务。
+脚本从 GitHub 读取 `main` 最新提交，核对 SHA 并比较 `frontend/`、`backend/`、`ai-service/`、`docker/`。分支已前进时，先复核新提交。仅修改 README 或文档时，无需构建或重启服务。
 
 ### 2. 构建与切换
 
 确认预览结果，在同一个终端执行。切换期间可能出现短暂中断，先确认没有待恢复的工作流或进行中的演示。
 
 ```bash
-./ops/publish-demo "$sha"
+./ops/publish-main "$sha"
 ```
 
 - **拉取与备份** · 工作副本只允许快进更新。脚本保存当前版本，导出 MySQL 和 PostgreSQL 数据。

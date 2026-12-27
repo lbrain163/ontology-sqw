@@ -11,7 +11,7 @@
 | Java 研究工作区 | [独立 Java 服务](dsh-plugins/ontology/README.md#java-access) · `/opt/deepseek-harness/java-ontology` | 通过 SSH 隧道访问，独立登录，不发布端口 |
 | 本体查询流程与审计 | [`energy-ontology`](dsh-plugins/energy-ontology/README.md) · `/opt/deepseek-harness/energy-ontology` | 服务器上执行 `./energy check`。独立的 Headless 容器按次启动，无网络和 Web 入口。已通过模拟数据验收，尚未连接真实数据源与模型 |
 
-DSH Web 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `demo` 分支不会安装或更新 DSH。
+DSH Web 与能源 Ontology Demo 各自使用独立的 Docker Compose 项目。Demo 的业务请求不经过 DSH，DSH 也没有挂载 Demo 的源码和数据库。启动本仓库的 Compose 或发布 `main` 分支不会安装或更新 DSH。
 
 ## 如何打开 Web 工作区
 

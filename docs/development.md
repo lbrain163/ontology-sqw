@@ -6,10 +6,10 @@
 
 | 分支 | 用途 |
 | --- | --- |
-| `main` | 稳定基线。新功能都从最新的 `origin/main` 开始 |
+| `main` | 稳定基线与主要发布分支。新功能都从最新的 `origin/main` 开始 |
 | `feature/<name>` | 单个功能或修复。开始开发时再创建 |
 | `develop` | 团队联调与回归 |
-| `demo` | 演示环境的发布候选。合入后由发布人核对提交并手动发布 |
+| `demo` | 保留的演示分支，仅在明确指定时手动发布 |
 
 先按[自托管指南](self-hosting.md)取得代码。确认当前目录下没有需要保留的未提交改动，再创建分支。下例用 `feature/energy-report` 演示。
 
@@ -78,6 +78,6 @@ docker compose -f docker/docker-compose.yml ps -a
 1. 根据[功能规格](../openspec/changes/local-poc-ontology-platform/specs/)描述改动前后的行为。影响菜单、部署、权限或运行条件时，同步修改文档。
 2. 逐个暂存相关文件。检查 `git diff --cached --check`、`git diff --cached --stat` 和 `git diff --cached`，另行查看图片与二进制附件。
 3. 提交后执行 `git push -u origin HEAD`。没有仓库写权限时，可从自己的 fork 创建 Pull Request。
-4. 在 PR 中写明目标分支、复现步骤、实测结果、未覆盖范围和迁移影响。团队联调使用 `develop`，演示发布前确认目标改动已进入 `demo`。合入任一分支均不会自动重启服务器。
+4. 在 PR 中写明目标分支、复现步骤、实测结果、未覆盖范围和迁移影响。团队联调使用 `develop`，发布前确认目标改动已进入 `main`。合入任一分支均不会自动重启服务器。
 
 只提交脱敏示例。环境文件、私有历史迁移、登录凭据、访问令牌、真实客户资料、数据库导出和构建产物均应留在仓库之外。发现敏感信息时请通过私下渠道联系维护者，避免在公开 Issue 中粘贴原文。
