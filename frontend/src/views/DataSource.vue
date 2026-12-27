@@ -243,18 +243,28 @@
         </div>
         <div class="field">
           <label>目标对象类型 *</label>
-          <select v-model="mapForm.target">
+          <select v-model="mapForm.target" @change="onMapTargetChange">
             <option value="">请选择</option>
             <option v-for="o in objects" :key="o.code" :value="o.code">{{ o.cn }}（{{ o.code }}）</option>
           </select>
+          <!-- 提示：选择目标对象后会自动带出该对象在本体中已定义的属性 -->
+          <div class="fs12 muted" style="margin-top: 4px">选择目标对象类型后，自动带出该对象已定义的属性，只需填写对应的源字段。</div>
         </div>
         <div class="field"><label>状态</label><select v-model="mapForm.status"><option>启用</option><option>停用</option></select></div>
       </div>
       <div class="divider"></div>
       <div class="row-between mb12">
-        <div class="bold">字段映射（{{ mapForm.mappings.length }}）</div>
+        <div class="row">
+          <div class="bold">字段映射（{{ mapForm.mappings.length }}）</div>
+          <!-- 已选择目标对象时展示带出的属性数量，便于确认预填结果 -->
+          <span v-if="mapTargetAttrs.length" class="muted fs12">已带出对象属性 {{ mapTargetAttrs.length }} 个</span>
+        </div>
         <button class="btn btn-sm btn-ghost" @click="mapForm.mappings.push({ source: '', target: '' })">＋ 添加映射</button>
       </div>
+      <!-- 本体属性候选：展示当前目标对象已定义的属性标识，输入时可直接选择 -->
+      <datalist id="map-attr-options">
+        <option v-for="a in mapTargetAttrs" :key="a.key" :value="a.key">{{ a.name }}{{ a.type ? ' · ' + a.type : '' }}</option>
+      </datalist>
       <div v-if="mapForm.mappings.length" class="table-wrap" style="border: 1px solid var(--line); border-radius: 8px">
         <table>
           <thead>
@@ -263,7 +273,11 @@
           <tbody>
             <tr v-for="(m, i) in mapForm.mappings" :key="i">
               <td><input v-model="m.source" class="txt input-sm w100 mono" placeholder="如 dev_code" /></td>
-              <td><input v-model="m.target" class="txt input-sm w100 mono" placeholder="如 code" /></td>
+              <td>
+                <!-- 本体属性：预填目标对象属性标识，同时展示中文名与数据类型，仍允许手动修改 -->
+                <input v-model="m.target" class="txt input-sm w100 mono" list="map-attr-options" placeholder="如 code" />
+                <div v-if="mapAttrMeta(m.target)" class="fs12 muted" style="margin-top: 4px">{{ mapAttrMeta(m.target) }}</div>
+              </td>
               <td><button class="btn btn-xs btn-danger" @click="mapForm.mappings.splice(i, 1)">删</button></td>
             </tr>
           </tbody>
@@ -531,6 +545,70 @@ const dsTables = ref<string[]>([])
 /** 字段映射表单：dsId=0 未绑定，mappings 为 { source, target } 数组 */
 const mapForm = reactive<any>({ id: 0, name: '', dsId: 0, table: '', target: '', status: '启用', mappings: [] as any[] })
 
+/** 当前目标对象类型在本体中已定义的属性列表（由 /api/ontology/objects 的 attrs 字段提供） */
+const mapTargetAttrs = computed<any[]>(() => {
+  const obj = objects.value.find((o: any) => o.code === mapForm.target)
+  return obj?.attrs || []
+})
+
+/**
+ * 根据本体属性标识获取展示文案（中文名 · 数据类型）。
+ * 用于在字段映射表格的本体属性列下方提示属性含义，未匹配到则返回空串。
+ * @param key 本体属性标识（attrKey）
+ */
+function mapAttrMeta(key: string) {
+  if (!key) return ''
+  const attr = mapTargetAttrs.value.find((a: any) => a.key === key)
+  if (!attr) return ''
+  return [attr.name, attr.type].filter(Boolean).join(' · ')
+}
+
+/**
+ * 按当前目标对象类型的属性重建字段映射行。
+ * - 每个已定义属性生成一行，本体属性列预填 attrKey；
+ * - 如果当前映射行已有相同 attrKey 的源字段，则保留已填写的源字段；
+ * - keepExtra=true 时保留不属于该对象属性的已有映射行（编辑历史映射时使用）。
+ */
+function buildMappingsFromTarget(keepExtra = false) {
+  const attrs = mapTargetAttrs.value
+  const current = (mapForm.mappings || []).map((m: any) => ({
+    source: m.source || '',
+    target: m.target || '',
+  }))
+  if (!attrs.length) {
+    // 未找到目标对象属性时保持原映射；若当前没有任何行则补一行空白映射便于手工输入
+    if (!current.length) mapForm.mappings = [{ source: '', target: '' }]
+    return
+  }
+  // 先记录已有映射中「目标属性 -> 源字段」的对应关系，避免重建时丢失用户已填写的源字段
+  const sourceByTarget = new Map<string, string>()
+  for (const m of current) {
+    if (m.target && m.source) sourceByTarget.set(m.target, m.source)
+  }
+  // 按目标对象属性顺序生成映射行，确保每个已定义属性都显示出来
+  const rows = attrs
+    .filter((a: any) => a && a.key)
+    .map((a: any) => ({ source: sourceByTarget.get(a.key) || '', target: a.key }))
+  // 编辑历史映射时补充保留不在当前对象属性清单中的旧映射，避免保存时意外丢失
+  if (keepExtra) {
+    for (const m of current) {
+      if (m.target && !rows.some((r) => r.target === m.target) && (m.source || m.target)) {
+        rows.push(m)
+      }
+    }
+  }
+  // 极端情况下对象属性为空且无历史行时仍保留一行空映射
+  if (!rows.length) rows.push({ source: '', target: '' })
+  mapForm.mappings = rows
+}
+
+/**
+ * 目标对象类型下拉变更：按新选择的已定义属性重建字段映射行，并尽量保留同属性已填写的源字段。
+ */
+function onMapTargetChange() {
+  buildMappingsFromTarget(false)
+}
+
 /**
  * 加载指定数据源可用的表 / 主题 / 文件清单（GET /api/datasource/datasources/:id/tables）。
  * 无 dsId 或请求失败时置为空数组。
@@ -570,6 +648,8 @@ function openMapModal(m?: any) {
     mappings: (m?.mappings || []).map((x: any) => ({ source: x.source, target: x.target })),
   })
   if (!mapForm.mappings.length) mapForm.mappings.push({ source: '', target: '' })
+  // 编辑已有映射或回填了目标对象时，把该对象已定义的属性一并带出并保留已填写的源字段
+  if (mapForm.target) buildMappingsFromTarget(true)
   mapModal.value = true
   loadDsTables(Number(mapForm.dsId) || 0)
 }
@@ -589,7 +669,10 @@ async function submitMap() {
     ElMessage.warning('请选择目标对象类型')
     return
   }
-  const list = mapForm.mappings.filter((m: any) => m.source.trim() || m.target.trim())
+  // 过滤掉源字段与本体属性均为空的行；仅保留 source/target 两个字段，避免把前端展示辅助字段写入映射配置
+  const list = mapForm.mappings
+    .map((m: any) => ({ source: (m.source || '').trim(), target: (m.target || '').trim() }))
+    .filter((m: any) => m.source || m.target)
   if (!list.length) {
     ElMessage.warning('请至少配置一条字段映射')
     return
