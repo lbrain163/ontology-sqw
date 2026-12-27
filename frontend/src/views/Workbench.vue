@@ -1,13 +1,13 @@
 <template>
-  <div class="page workbench">
-    <header class="wb-head">
+  <div class="page workbench" :class="{ 'wb-open': currentDefId, 'wb-focused': focused }">
+    <header v-if="!currentDefId" class="wb-head">
       <div>
-        <h1 class="page-title">AI 工作台</h1>
-        <p>在工作流中配置查询和回答步骤，发布后由业务智能体提供对话。</p>
+        <h1 class="page-title">{{ openApprovals ? '人工审核' : 'AI 工作台' }}</h1>
+        <p v-if="!openApprovals">在白板上编排工作流，试问并发布后，交给业务智能体使用。</p>
       </div>
       <div class="page-actions">
-        <button v-if="currentDefId || openApprovals" class="btn" :disabled="locked" @click="router.push('/workbench')">← 返回工作流列表</button>
-        <button class="btn" :disabled="locked" @click="refreshAll()">刷新</button>
+        <button v-if="openApprovals" class="btn" :disabled="locked" @click="router.push('/workbench')">返回工作流列表</button>
+        <button class="btn" :disabled="locked" @click="refreshAll()"><Refresh />刷新</button>
         <button class="btn btn-primary" :disabled="locked" @click="openNewDefModal()">＋ 新建工作流</button>
       </div>
     </header>
@@ -19,9 +19,16 @@
       <nav v-if="visibleDefs.length" aria-label="选择工作流">
         <button v-for="d in visibleDefs" :key="d.id" class="card wb-entry" :disabled="locked"
           :title="d.name + ' · ' + d.code" @click="router.push({ query: { defId: String(d.id) } })">
-          <strong class="ellipsis">{{ d.name }}</strong>
-          <span class="ellipsis">{{ d.code }}</span>
           <span class="row-between">
+            <strong class="ellipsis">{{ d.name }}</strong>
+            <ArrowRight />
+          </span>
+          <span class="ellipsis">{{ d.code }}</span>
+          <span class="wb-preview">
+            <NodeIcon v-for="node in previewNodes(d.graph)" :key="node.id" :kind="node.type || node.kind" :size="26" />
+            <span>{{ d.graph?.nodes?.length || 0 }} 个节点</span>
+          </span>
+          <span class="row-between wb-entry-foot">
             <span><i :class="{ live: d.latestVersion || d.status === '已发布' }"></i>
               {{ d.latestVersion || d.status || '草稿' }}
               <template v-if="d.draftChanged && d.latestVersion"> · 有草稿</template>
@@ -32,143 +39,141 @@
       </nav>
       <p v-else class="empty">{{ busy ? '正在加载…' : search ? '没有匹配的工作流' : '暂无工作流，请点击「新建工作流」' }}</p>
     </section>
-    <div v-else class="card flush">
-      <div v-if="openApprovals" class="tabs wb-tabs"><span class="tab active">人工审核</span></div>
-      <div v-else class="tabs wb-tabs">
-        <button class="tab" :class="{ active: activeTab === 'canvas' }" @click="switchTab('canvas')">工作流 <span>{{ defs.length }}</span></button>
+    <section v-else class="card flush wb-current">
+      <header v-if="currentDefId" class="wb-tools">
+        <div class="wb-identity">
+          <button class="wb-icon wb-back" aria-label="返回工作流列表" title="返回工作流列表" :disabled="locked" @click="router.push('/workbench')"><Back /></button>
+          <button class="wb-title" :title="currentDefName + ' · 编辑名称和说明'" aria-label="编辑工作流名称和说明"
+            :disabled="locked" @click="editDetails">
+            <span class="ellipsis">{{ currentDefName }}</span><EditPen />
+          </button>
+          <span v-if="versions.length" class="tag green">{{ versions[0].version }} 已发布</span>
+          <span v-if="dirty || draftChanged || !versions.length" class="tag yellow">{{ dirty ? '未保存' : versions.length ? '草稿有变更' : '草稿' }}</span>
+        </div>
+        <div class="page-actions">
+          <button class="btn" :disabled="locked" @click="saveDraft()">保存草稿</button>
+          <button class="btn btn-ghost" :disabled="busy" @click="openTrial()"><ChatDotRound />{{ runStreaming ? '查看试问' : '试问' }}</button>
+          <button class="btn" :disabled="locked" title="使用 JSON 参数运行" @click="openRunModal"><VideoPlay />试运行</button>
+          <button class="btn btn-primary" :disabled="locked" @click="openPublish"><Promotion />发布</button>
+          <el-dropdown trigger="click" :disabled="locked">
+            <button class="wb-icon" aria-label="更多" title="更多" :disabled="locked"><MoreFilled /></button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item @click="validateCurrent">校验图定义</el-dropdown-item>
+                <el-dropdown-item @click="openVersionsModal">版本历史（{{ versions.length }}）</el-dropdown-item>
+                <el-dropdown-item @click="openOpsModal">调度与容错</el-dropdown-item>
+                <el-dropdown-item @click="refreshAll()">刷新</el-dropdown-item>
+                <el-dropdown-item @click="openNewDefModal()">新建工作流</el-dropdown-item>
+                <el-dropdown-item divided @click="removeCurrentDef"><span style="color:var(--red)">删除工作流</span></el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </header>
+
+      <nav v-if="currentDefId" class="tabs wb-tabs" aria-label="工作流视图">
+        <button class="tab" :class="{ active: activeTab === 'canvas' }" @click="switchTab('canvas')"><Share />编排白板</button>
         <button class="tab" :class="{ active: activeTab === 'runs' }" @click="switchTab('runs')">运行记录 <span>{{ stats.runs ?? runs.length }}</span></button>
         <button class="tab" :class="{ active: activeTab === 'approvals' }" @click="switchTab('approvals')">人工审核 <span>{{ stats.pendingApprovals ?? 0 }}</span></button>
         <button class="tab" :class="{ active: activeTab === 'meta' }" @click="switchTab('meta')">工具与模型</button>
-        <span v-if="stats.runs" class="wb-stats">累计运行 {{ stats.runs }} 次 · 成功 {{ stats.success ?? 0 }} 次</span>
-      </div>
+        <div class="wb-links">
+          <span v-if="!references.length" class="wb-muted">尚未关联智能体</span>
+          <el-dropdown v-else trigger="click">
+            <button class="wb-link">
+              <Link /><span class="ellipsis">{{ references.length === 1 ? references[0].name : references.length + ' 个智能体引用' }}</span><ArrowDown />
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="a in references" :key="a.id" :disabled="a.status && a.status !== '运行中'"
+                  @click="openAgentApp(a.id)">
+                  {{ a.name }} · {{ a.workflowVersion }} · {{ a.status && a.status !== '运行中' ? a.status : '打开对话' }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <button class="wb-link" :aria-pressed="focused" :title="focused ? '退出全屏（Esc）' : '全屏编排'" @click="focused = !focused">
+            <FullScreen />{{ focused ? '退出全屏' : '全屏编排' }}
+          </button>
+        </div>
+      </nav>
 
-      <div :class="{ 'other-tabs': visibleTab !== 'canvas' }">
-        <div v-if="visibleTab === 'canvas'" class="wb-editor">
-          <section class="wb-current">
-            <div class="wb-tools">
-              <div class="wb-identity">
-                <button class="wb-title" :title="currentDefName + ' · 编辑名称和说明'" aria-label="编辑工作流名称和说明"
-                  :disabled="locked" @click="editDetails">
-                  <span class="ellipsis">{{ currentDefName }}</span>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                    <path d="M14 5l5 5M4 20l5-1L21 7a2 2 0 000-3l-1-1a2 2 0 00-3 0L5 15z"/>
-                  </svg>
-                </button>
-                <span v-if="versions.length" class="tag green">{{ versions[0].version }} 已发布</span>
-                <span v-if="dirty || draftChanged || !versions.length" class="tag yellow">{{ dirty ? '未保存' : versions.length ? '草稿有变更' : '草稿' }}</span>
+      <div :class="visibleTab === 'canvas' ? 'wb-editor' : 'other-tabs'">
+        <template v-if="visibleTab === 'canvas'">
+          <div v-if="unreachable.length" class="wb-warning">
+            以下节点无法从开始节点到达，请检查连线
+            <button v-for="n in unreachable" :key="n.id" class="btn btn-xs" @click="focusNode(n.id)">{{ n.data.label }}</button>
+          </div>
+          <div class="wb-layout">
+            <aside v-if="paletteOpen" class="wb-palette" aria-label="节点库">
+              <div class="row-between">
+                <strong>节点库</strong>
+                <button class="wb-icon" aria-label="收起节点库" title="收起节点库" @click="paletteOpen = false"><Fold /></button>
               </div>
-              <div class="page-actions">
-                <button class="btn" :disabled="locked" @click="saveDraft()">保存草稿</button>
-                <button class="btn btn-ghost" :disabled="busy" @click="openTrial()">{{ runStreaming ? '查看试问' : '试问' }}</button>
-                <button class="btn btn-primary" :disabled="locked" @click="openPublish">发布</button>
-                <el-dropdown trigger="click" :disabled="locked">
-                  <button class="btn" :disabled="locked">更多 ▾</button>
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item @click="validateCurrent">校验图定义</el-dropdown-item>
-                      <el-dropdown-item @click="openVersionsModal">版本历史（{{ versions.length }}）</el-dropdown-item>
-                      <el-dropdown-item @click="openOpsModal">调度与容错</el-dropdown-item>
-                      <el-dropdown-item @click="openRunModal">高级输入（JSON）</el-dropdown-item>
-                      <el-dropdown-item divided @click="removeCurrentDef"><span style="color:var(--red)">删除工作流</span></el-dropdown-item>
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
-              </div>
-            </div>
-            <div class="wb-modes">
-              <div class="pill-tabs" role="group" aria-label="工作流编辑模式">
-                <button :aria-pressed="mode === 'simple'" @click="setMode('simple')">简易模式</button>
-                <button :aria-pressed="mode === 'pro'" @click="setMode('pro')">专业编排</button>
-              </div>
-              <span v-if="!references.length" class="wb-muted">尚未关联智能体</span>
-              <el-dropdown v-else trigger="click">
-                <button class="btn btn-sm">
-                  <span class="ellipsis">{{ references.length === 1 ? references[0].name : references.length + ' 个智能体引用' }}</span> ▾
-                </button>
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item v-for="a in references" :key="a.id" :disabled="a.status && a.status !== '运行中'"
-                      @click="openAgentApp(a.id)">
-                      {{ a.name }} · {{ a.workflowVersion }} · {{ a.status && a.status !== '运行中' ? a.status : '打开对话' }}
-                    </el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
-              <button v-if="mode === 'pro'" class="btn btn-sm" :disabled="locked" title="使用 JSON 参数运行" @click="openRunModal">▶ 试运行</button>
-            </div>
-            <div v-if="unreachable.length" class="wb-warning">
-              以下节点无法从开始节点到达，请在专业编排中检查连线
-              <button v-for="n in unreachable" :key="n.id" class="btn btn-xs" @click="focusNode(n.id)">{{ n.data.label }}</button>
-            </div>
-            <SimpleFlow v-if="mode === 'simple'" :steps="steps" :nodes="nodes" :edges="edges" :disabled="locked"
-              @try="openTrial" @edit="setMode('pro')" @update="patchScope" />
-            <div v-else class="wb-layout">
-            <!-- 节点面板 -->
-            <div class="wb-side">
-              <div class="mini-title">节点面板（拖拽或点击添加）</div>
-              <template v-for="group in paletteGroups" :key="group.title">
-                <div class="mini-title" style="margin-top: 10px">{{ group.title }}</div>
-                <div
-                  v-for="item in group.items"
-                  :key="item.kind"
-                  class="palette-item"
-                  draggable="true"
-                  @dragstart="onPaletteDragStart($event, item.kind)"
-                  @click="addNodeAtCenter(item.kind)"
-                >
-                  <span class="palette-icon" :style="{ background: item.color }">{{ item.icon }}</span>
-                  <div>
-                    <div style="font-weight: 600; color: var(--text)">{{ item.label }}</div>
-                    <div class="fs12 muted">{{ item.desc }}</div>
-                  </div>
+              <input v-model="nodeSearch" class="txt" aria-label="搜索节点" type="search" placeholder="搜索节点" />
+              <div class="wb-kinds">
+                <div v-for="group in filteredGroups" :key="group.title">
+                  <div class="wb-group">{{ group.title }}</div>
+                  <button v-for="item in group.items" :key="item.kind" class="palette-item" :title="item.desc"
+                    draggable="true" @dragstart="onPaletteDragStart($event, item.kind)" @click="addNodeAtCenter(item.kind)">
+                    <NodeIcon :kind="item.kind" :size="22" />{{ item.label }}
+                  </button>
                 </div>
-              </template>
-              <div class="note" style="margin-top: 12px">连线：从节点右侧圆点拖拽至目标节点左侧圆点；点击连线或节点可在右侧配置。</div>
-            </div>
-
-            <!-- 画布：VueFlow 渲染节点与连线；支持从节点面板拖放新增、右侧圆点拖拽连线、点击选中节点/连线 -->
-            <div>
-              <div class="wb-canvas" @dragover.prevent @drop="onDrop">
-                <VueFlow
-                  ref="canvas"
-                  @init="fitCanvas"
-                  v-model:nodes="nodes"
-                  v-model:edges="edges"
-                  :node-types="nodeTypes"
-                  :default-edge-options="defaultEdgeOptions"
-                  :min-zoom="0.3"
-                  :max-zoom="2"
-                  fit-view-on-init
-                  @connect="onConnect"
-                  @node-click="onNodeClick"
-                  @edge-click="onEdgeClick"
-                  @pane-click="onPaneClick"
-                />
-                <div class="graph-tip">拖拽节点调整位置 · 右侧圆点拖出连线 · 点击节点/连线配置属性</div>
+                <p v-if="!filteredGroups.length" class="empty">未找到节点</p>
               </div>
-              <div class="row-between mt8">
-                <div class="fs12 muted">节点 {{ nodes.length }} 个 · 连线 {{ edges.length }} 条 · 画布支持缩放与平移</div>
-                <div class="row">
-                  <button class="btn btn-sm" @click="fitCanvas">适应画布</button>
-                  <button class="btn btn-sm" @click="resetNodeStatus">清除运行状态</button>
+              <span class="wb-muted">点击或拖入白板添加</span>
+            </aside>
+
+            <div class="wb-board">
+              <div ref="board" class="wb-canvas" @dragover.prevent @drop="onDrop">
+                <VueFlow ref="canvas" v-model:nodes="nodes" v-model:edges="edges"
+                  :node-types="nodeTypes" :default-edge-options="defaultEdgeOptions"
+                  :min-zoom="0.1" :max-zoom="2"
+                  @init="scheduleFit" @nodes-initialized="scheduleFit" @viewport-change="zoom = $event.zoom"
+                  @connect="onConnect" @node-click="onNodeClick" @edge-click="onEdgeClick" @pane-click="onPaneClick">
+                  <EdgeLabelRenderer v-if="firstStep">
+                    <div class="wb-insert nodrag nopan" :style="{ left: firstStep.x + 'px', top: firstStep.y + 'px' }">
+                      <el-dropdown trigger="click" :max-height="268" @command="insertFirstStep">
+                        <button class="wb-link"><Plus />插入节点</button>
+                        <template #dropdown>
+                          <el-dropdown-menu>
+                            <el-dropdown-item v-for="item in middleKinds" :key="item.kind" :command="item.kind">
+                              <NodeIcon :kind="item.kind" :size="20" />&nbsp; {{ item.label }}
+                            </el-dropdown-item>
+                          </el-dropdown-menu>
+                        </template>
+                      </el-dropdown>
+                    </div>
+                  </EdgeLabelRenderer>
+                </VueFlow>
+                <button v-if="!paletteOpen" class="wb-link floating wb-expand" aria-label="展开节点库" @click="paletteOpen = true">
+                  <Expand />节点库
+                </button>
+                <div v-if="!nodes.length" class="wb-empty">从节点库添加「开始」节点，开始编排</div>
+                <div class="wb-zoom floating" role="group" aria-label="白板缩放">
+                  <button class="wb-icon" aria-label="缩小" title="缩小" :disabled="zoom <= 0.1" @click="canvas?.zoomOut()"><Minus /></button>
+                  <button class="wb-link num" aria-label="重置缩放" title="重置为 100%" @click="canvas?.zoomTo(1)">{{ Math.round(zoom * 100) }}%</button>
+                  <button class="wb-icon" aria-label="放大" title="放大" :disabled="zoom >= 2" @click="canvas?.zoomIn()"><Plus /></button>
+                  <button class="wb-icon" aria-label="适应画布" title="适应画布" @click="fitCanvas"><Aim /></button>
+                </div>
+                <div class="wb-log-tools floating">
+                  <button v-if="nodes.some(n => n.data.status)" class="wb-icon" aria-label="清除运行状态" title="清除运行状态" @click="resetNodeStatus"><Brush /></button>
+                  <button class="wb-link" :aria-expanded="logsOpen" @click="toggleLogs">
+                    <Tickets />运行日志 <span v-if="runStreaming" class="wb-dot"></span><ArrowDown v-if="logsOpen" /><ArrowUp v-else />
+                  </button>
                 </div>
               </div>
-
-              <!-- 试运行实时日志区：接收 SSE 推送的 start / delta / tool / end / error 事件并追加展示 -->
-              <div class="run-log" ref="runLogEl" style="max-height: 200px">
-                <div v-if="!runLogs.length" class="muted">运行日志将在此实时输出（SSE：start / delta / tool / end / error）</div>
+              <div v-if="logsOpen" class="run-log" ref="runLogEl">
+                <div v-if="!runLogs.length">试问或试运行后，可在这里查看各节点的执行情况。</div>
                 <div v-for="(l, i) in runLogs" :key="i" :class="l.type === 'err' ? 'log-err' : l.type === 'delta' ? 'log-delta' : l.type === 'reasoning' ? 'log-reasoning' : l.type === 'warn' ? 'log-warn' : ''">{{ l.text }}</div>
               </div>
             </div>
 
-            <!-- 配置面板：根据选中对象动态展示 节点配置 / 连线配置 / 工作流信息 -->
-            <div class="wb-side">
-              <!-- 节点配置：通用字段（名称 / 类型 / ID）+ 按节点类型渲染专属配置表单 -->
-              <template v-if="selectedNode && selectedType === 'node'">
-                <div class="card-title" style="margin-bottom: 10px">
-                  <span>节点配置</span>
-                  <span class="tag blue">{{ selectedNode.data.kind }}</span>
-                </div>
+            <div v-if="selectedNode || selectedEdge" :key="selectedId" class="wb-side">
+              <div class="wb-inspector-head">
+                <strong>{{ selectedNode ? '节点配置' : '连线配置' }}</strong>
+                <button class="wb-icon" aria-label="关闭配置" title="关闭配置" @click="onPaneClick"><Close /></button>
+              </div>
+              <template v-if="selectedNode">
                 <div class="field mb12">
                   <label>节点名称</label>
                   <input v-model="selectedNode.data.label" class="txt" placeholder="节点显示名称" />
@@ -316,7 +321,7 @@
                     <div v-if="selectedNode.data.config.mode === 'related'" class="field mb12">
                       <label>关联查询范围</label>
                       <label v-for="item in relatedTypes" :key="item.code">
-                        <input type="checkbox" v-model="selectedNode.data.config.objectTypes" :value="item.code" />
+                        <input type="checkbox" v-model="selectedNode.data.config.objectTypes" :aria-label="item.name" :value="item.code" />
                         {{ item.name }} · {{ item.hint }}
                       </label>
                       <span class="wb-muted">{{ scopeWarning(selectedNode.data.config.objectTypes) }}</span>
@@ -561,7 +566,6 @@
 
               <!-- 连线配置：展示连线 ID、起点/终点节点，支持删除连线 -->
               <template v-else-if="selectedEdge">
-                <div class="card-title" style="margin-bottom: 10px"><span>连线配置</span><span class="tag yellow">edge</span></div>
                 <div class="kv-grid mb12">
                   <div class="k">连线 ID</div>
                   <div class="v mono fs12">{{ selectedEdge.id }}</div>
@@ -574,39 +578,19 @@
                 <div class="divider"></div>
                 <button class="btn btn-sm btn-danger w100" @click="removeSelectedEdge">删除连线</button>
               </template>
-
-              <!-- 未选中任何元素时：展示工作流只读信息概览 -->
-              <template v-else>
-                <div class="empty" style="padding: 30px 8px">
-                  点击画布中的节点或连线<br />在此配置节点参数与连线
-                </div>
-                <div class="divider"></div>
-                <div class="mini-title">工作流信息</div>
-                <div class="kv-grid">
-                  <div class="k">名称</div>
-                  <div class="v">{{ currentDefName || '—' }}</div>
-                  <div class="k">编码</div>
-                  <div class="v mono fs12">{{ currentDefCode || '—' }}</div>
-                  <div class="k">状态</div>
-                  <div class="v">{{ currentStatus || '—' }}</div>
-                  <div class="k">节点 / 连线</div>
-                  <div class="v">{{ nodes.length }} / {{ edges.length }}</div>
-                  <div class="k">最新版本</div>
-                  <div class="v">{{ versions[0]?.version || '尚未发布' }}</div>
-                  <div class="k">对话智能体</div>
-                  <div class="v">{{ references.map(a => a.name + ' ' + a.workflowVersion).join('、') || '尚未关联' }}</div>
-                </div>
-                <div class="note">试问和试运行都使用当前草稿，不影响线上会话。</div>
-              </template>
             </div>
-            </div>
-            <div class="wb-foot"><ManagedNotice :model="managedModel" scene="workflow" /></div>
-          </section>
-        </div>
+          </div>
+          <footer class="wb-foot">
+            <span class="num">{{ nodes.length }} 个节点 · {{ edges.length }} 条连线</span>
+            <ManagedNotice :model="managedModel" scene="workflow" />
+            <span v-if="!managedModel">从节点右侧圆点拖到下一个节点的左侧圆点即可连线</span>
+          </footer>
+        </template>
 
         <!-- 运行记录：按工作流筛选运行历史，支持查看运行详情（节点耗时图、输入输出、节点执行明细） -->
         <template v-if="visibleTab === 'runs'">
           <div class="filter-bar" style="margin-bottom: 12px">
+            <span v-if="stats.runs" class="wb-muted">累计运行 {{ stats.runs }} 次 · 成功 {{ stats.success ?? 0 }} 次</span>
             <label>工作流</label>
             <select v-model="runFilterDefId" style="width: 220px" @change="loadRuns">
               <option value="">全部工作流</option>
@@ -939,28 +923,24 @@
           </div>
         </template>
       </div>
-    </div>
+    </section>
 
     <Modal v-model="newDefModal" title="新建工作流">
-      <div class="wb-options">
-        <button v-for="choice in templates" :key="choice.key" :class="{ chosen: newDefForm.template === choice.key }"
-          :aria-pressed="newDefForm.template === choice.key" @click="changeTemplate(choice.key)">
-          <b>{{ choice.title }}</b><span>{{ choice.summary }}</span>
-        </button>
-      </div>
       <label class="field mb12">工作流名称
-        <input v-model="newDefForm.name" class="txt" maxlength="100" placeholder="输入工作流名称" />
+        <input v-model="newDefForm.name" class="txt" maxlength="100" placeholder="输入工作流名称" @keydown.enter.prevent="!$event.isComposing && submitNewDef()" />
       </label>
       <label class="field">说明
         <textarea v-model="newDefForm.desc" class="txt" rows="2" placeholder="工作流用途与触发场景"></textarea>
       </label>
+      <p class="wb-muted mt12">创建后进入编排白板，可在开始和结束节点之间插入处理步骤。</p>
       <template #footer>
         <button class="btn" @click="newDefModal = false">取消</button>
-        <button class="btn btn-primary" :disabled="busy" @click="submitNewDef">创建</button>
+        <button class="btn btn-primary" :disabled="busy || !newDefForm.name.trim()" @click="submitNewDef">创建</button>
       </template>
     </Modal>
 
     <Modal v-model="detailsOpen" title="编辑工作流信息">
+      <p class="wb-muted mb12">编号 {{ currentDefCode }} · {{ currentStatus }}</p>
       <label class="field mb12">工作流名称
         <input v-model="details.name" class="txt" maxlength="100" />
       </label>
@@ -1003,7 +983,7 @@
     </Modal>
 
     <TrialDrawer v-model="trialOpen" v-model:draft="question" :title="currentDefName" :busy="runStreaming"
-      :turns="turns" :model="managedModel" :related="!!steps" @send="sendQuestion" @stop="stopTrial"
+      :turns="turns" :model="managedModel" @send="sendQuestion" @stop="stopTrial"
       @reset="resetTrial" @advanced="openRunModal" />
 
     <!-- 校验结果弹窗：展示图定义校验是否通过及错误列表 -->
@@ -1412,14 +1392,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
-import SimpleFlow from '../components/workbench/SimpleFlow.vue'
+import {
+  Aim, ArrowDown, ArrowRight, ArrowUp, Back, Brush, ChatDotRound, Close, EditPen, Expand, Fold,
+  FullScreen, Link, Minus, MoreFilled, Plus, Promotion, Refresh, Share, Tickets, VideoPlay,
+} from '@element-plus/icons-vue'
+import NodeIcon, { nodeInfo } from '../components/workbench/NodeIcon.vue'
 import TrialDrawer from '../components/workbench/TrialDrawer.vue'
-import { backupGraph, relatedTypes, scopeWarning, simpleSteps, templateName } from '../components/workbench/template'
+import { relatedTypes, scopeWarning } from '../components/workbench/ontologyScope'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { VueFlow } from '@vue-flow/core'
-import FlowNode from '../components/FlowNode.vue'
+import { EdgeLabelRenderer, VueFlow } from '@vue-flow/core'
+import FlowNode, { nodeSize } from '../components/FlowNode.vue'
 import ChartBox from '../components/ChartBox.vue'
 import Modal from '../components/Modal.vue'
 import OpenAccessModal from '../components/OpenAccessModal.vue'
@@ -1435,7 +1419,7 @@ const nodeTypes = { wf: markRaw(FlowNode) }
 const inputVarLabel = '{' + '{input}}'
 const defaultEdgeOptions = {
   animated: false,
-  style: { stroke: '#B9B2D9', strokeWidth: 1.6 },
+  style: { stroke: '#9d92c6', strokeWidth: 1.8 },
   markerEnd: 'arrowclosed',
 }
 
@@ -1448,7 +1432,7 @@ const activeTab = ref('canvas')
 const visibleTab = computed(() => openApprovals.value ? 'approvals' : activeTab.value)
 // 全局提交中标记，用于禁用保存/校验/发布等按钮，避免重复请求
 const busy = ref(false)
-// 工作流定义列表（下拉切换数据源）
+// 工作流定义列表
 const defs = ref<any[]>([])
 // 当前编辑的工作流定义 ID 及基础信息
 const currentDefId = ref<number | null>(null)
@@ -1482,57 +1466,54 @@ const selectedType = ref<'node' | 'edge' | ''>('')
 const selectedId = ref('')
 
 // ==================== 节点元信息 ====================
-// 左侧节点面板分组元数据：kind 为节点类型标识，color/icon 用于面板展示
+// 节点库按用途分组，节点类型与白板共用图标和名称
 const paletteGroups = [
   {
     title: '基础节点',
     items: [
-      { kind: 'start', label: '开始', icon: '始', color: '#22A06B', desc: '工作流入口' },
-      { kind: 'end', label: '结束', icon: '终', color: '#8A94A6', desc: '工作流出口' },
+      { kind: 'start', label: '开始', desc: '工作流入口' },
+      { kind: 'end', label: '结束', desc: '工作流出口' },
     ],
   },
   {
     title: 'AI 能力',
     items: [
-      { kind: 'llm', label: '大模型', icon: 'LLM', color: '#7C5CFC', desc: '调用 LLM 生成内容' },
-      { kind: 'kb', label: '知识检索', icon: '知', color: '#2E7CF6', desc: 'pgvector 向量召回' },
-      { kind: 'ontology', label: '本体查询', icon: '本', color: '#0EA5A5', desc: '动态本体检索 / 内置关联查询 / SPARQL' },
-      { kind: 'skill', label: 'Skill 注入', icon: '技', color: '#22A06B', desc: '命中 Skills 并注入提示词' },
-      { kind: 'agent_auto', label: '自主工具智能体', icon: '智', color: '#B87516', desc: '自主调用内置工具 / MCP / Skills' },
+      { kind: 'llm', label: '大模型', desc: '调用 LLM 生成内容' },
+      { kind: 'kb', label: '知识检索', desc: 'pgvector 向量召回' },
+      { kind: 'ontology', label: '本体查询', desc: '动态本体检索 / 内置关联查询 / SPARQL' },
+      { kind: 'skill', label: 'Skill 注入', desc: '命中 Skills 并注入提示词' },
+      { kind: 'agent_auto', label: '自主工具智能体', desc: '自主调用内置工具 / MCP / Skills' },
     ],
   },
   {
     title: '逻辑与工具',
     items: [
-      { kind: 'condition', label: '条件分支', icon: '判', color: '#E5484D', desc: '按表达式路由分支' },
-      { kind: 'tool', label: '工具调用', icon: '工', color: '#F2A93B', desc: '工单 / 自定义工具' },
-      { kind: 'human', label: '人工审核', icon: '审', color: '#B87516', desc: '挂起等待人工审批' },
-      { kind: 'http', label: 'HTTP 请求', icon: 'HTTP', color: '#5B7CFA', desc: '调用外部接口' },
-      { kind: 'code', label: '代码节点', icon: '代', color: '#64748B', desc: '自定义处理' },
+      { kind: 'condition', label: '条件分支', desc: '按表达式路由分支' },
+      { kind: 'tool', label: '工具调用', desc: '工单 / 自定义工具' },
+      { kind: 'human', label: '人工审核', desc: '挂起等待人工审批' },
+      { kind: 'http', label: 'HTTP 请求', desc: '调用外部接口' },
+      { kind: 'code', label: '代码节点', desc: '自定义处理' },
     ],
   },
 ]
 
 // 全部节点类型下拉选项（用于右侧节点配置面板切换节点类型）
-const allKinds = [
-  { kind: 'start', label: '开始节点' },
-  { kind: 'end', label: '结束节点' },
-  { kind: 'llm', label: '大模型节点' },
-  { kind: 'kb', label: '知识库检索' },
-  { kind: 'ontology', label: '本体查询' },
-  { kind: 'skill', label: 'Skill 注入' },
-  { kind: 'agent_auto', label: '自主工具智能体' },
-  { kind: 'condition', label: '条件分支' },
-  { kind: 'tool', label: '工具调用' },
-  { kind: 'human', label: '人工审核' },
-  { kind: 'http', label: 'HTTP 请求' },
-  { kind: 'code', label: '代码节点' },
-  { kind: 'db', label: '数据库节点' },
-]
+const allKinds = Object.entries(nodeInfo).map(([kind, { label }]) => ({ kind, label }))
+
+const middleKinds = paletteGroups.flatMap(g => g.items).filter(item => !['start', 'end'].includes(item.kind))
+const paletteOpen = ref(true)
+const nodeSearch = ref('')
+const filteredGroups = computed(() => {
+  const term = nodeSearch.value.trim().toLowerCase()
+  if (!term) return paletteGroups
+  return paletteGroups.map(group => ({
+    ...group, items: group.items.filter(item => [item.kind, item.label, item.desc].some(v => v.toLowerCase().includes(term))),
+  })).filter(group => group.items.length)
+})
 
 // 根据节点类型标识获取中文名称，未匹配时回退为原始 kind
 function kindLabel(kind: string) {
-  return allKinds.find((k) => k.kind === kind)?.label || kind
+  return nodeInfo[kind]?.label || kind
 }
 
 // 返回指定节点类型的默认配置结构，用于新增节点、切换节点类型时初始化 config
@@ -1624,7 +1605,7 @@ function normalizeNode(raw: any, idx: number) {
   return {
     id: String(raw?.id || `n_${idx}_${Date.now()}`),
     type: 'wf',
-    position: raw?.position || { x: 80 + idx * 40, y: 120 + (idx % 3) * 90 },
+    position: raw?.position || { x: 80 + idx * 220, y: 160 },
     data: {
       label: raw?.label || raw?.id || kindLabel(kind),
       kind,
@@ -1725,20 +1706,45 @@ function nodeLabelById(id: string) {
 }
 
 // ==================== 画布交互 ====================
-// 将浏览器拖放事件的屏幕坐标转换为 VueFlow 画布坐标（兼容不同版本 API，异常时回退为近似坐标）
-function toFlowPos(e: DragEvent) {
-  const vf = canvas.value
-  try {
-    if (typeof vf?.screenToFlowCoordinate === 'function') {
-      return vf.screenToFlowCoordinate({ x: e.clientX, y: e.clientY })
-    }
-    if (typeof vf?.project === 'function') {
-      return vf.project({ x: e.clientX, y: e.clientY })
-    }
-  } catch {
-    // fallback
-  }
-  return { x: Math.max(20, e.clientX - 460), y: Math.max(20, e.clientY - 160) }
+const board = ref<HTMLElement | null>(null)
+const focused = ref(false)
+const zoom = ref(1)
+const logsOpen = ref(false)
+function toggleLogs() {
+  logsOpen.value = !logsOpen.value
+  if (logsOpen.value) scrollRunLog()
+}
+
+function exitFocus(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !focused.value || event.defaultPrevented || trialOpen.value) return
+  if (document.querySelector('.modal-mask, .el-tooltip__trigger[aria-expanded="true"]')) return
+  if (document.querySelector<HTMLElement>('.el-message-box')?.getClientRects().length) return
+  focused.value = false
+}
+
+// 布局变更后等 Vue Flow 测量完新尺寸，只改变视口，不写回节点坐标。
+let fitFrame = 0
+function scheduleFit() {
+  cancelAnimationFrame(fitFrame)
+  fitFrame = requestAnimationFrame(fitCanvas)
+}
+function fitCanvas() {
+  canvas.value?.fitView({ padding: { x: '38px', y: '68px' }, maxZoom: 1.1 })
+}
+watch(board, (el, _, onCleanup) => {
+  if (!el) return
+  const observer = new ResizeObserver(scheduleFit)
+  observer.observe(el)
+  onCleanup(() => {
+    observer.disconnect()
+    cancelAnimationFrame(fitFrame)
+  })
+}, { flush: 'post' })
+
+// 以节点中心对准鼠标落点，平移与缩放后也使用当前视口换算。
+function nodePosition(x: number, y: number) {
+  const pos = canvas.value!.screenToFlowCoordinate({ x, y })
+  return { x: Math.round(pos.x - nodeSize.width / 2), y: Math.round(pos.y - nodeSize.height / 2) }
 }
 
 // 节点面板开始拖拽：把节点类型写入 dataTransfer，供画布 drop 时读取
@@ -1750,28 +1756,52 @@ function onPaletteDragStart(e: DragEvent, kind: string) {
 // 画布放置：从 dataTransfer 读取节点类型，按落点坐标新增节点
 function onDrop(e: DragEvent) {
   const kind = e.dataTransfer?.getData('application/wf-node')
-  if (!kind) return
-  addNode(kind, toFlowPos(e))
+  if (!canvas.value || !allKinds.some(item => item.kind === kind)) return
+  addNode(kind, nodePosition(e.clientX, e.clientY))
 }
 
-// 点击节点面板项：在画布默认位置按网格排列新增节点
+// 从可见区域中心开始寻找空位，避免多个节点叠在一起或挡住默认连线。
 function addNodeAtCenter(kind: string) {
-  const idx = nodes.value.length
-  addNode(kind, { x: 260 + (idx % 4) * 150, y: 120 + Math.floor(idx / 4) * 110 })
+  if (!canvas.value || !board.value) return
+  const rect = board.value.getBoundingClientRect()
+  const pos = nodePosition(rect.x + rect.width / 2, rect.y + rect.height / 2)
+  const occupied = (y: number) => nodes.value.some(n =>
+    Math.abs(n.position.x - pos.x) < nodeSize.width + 20 && Math.abs(n.position.y - y) < nodeSize.height + 20)
+  let offset = edges.value.length ? 1 : 0
+  while (occupied(pos.y + offset * 106)) offset = offset > 0 ? -offset : 1 - offset
+  addNode(kind, { x: pos.x, y: pos.y + offset * 106 })
 }
 
 // 创建新节点并自动选中，节点 ID 为「类型_随机串」
-function addNode(kind: string, pos: any) {
+function addNode(kind: string, pos: { x: number; y: number }) {
   const id = `${kind}_${Math.random().toString(36).slice(2, 7)}`
   const node = {
     id,
     type: 'wf',
-    position: { x: Math.round(pos?.x || 200), y: Math.round(pos?.y || 140) },
+    position: pos,
     data: { label: kindLabel(kind), kind, config: defaultNodeConfig(kind), status: '' },
   }
   nodes.value.push(node)
-  selectedType.value = 'node'
-  selectedId.value = id
+  focusNode(id)
+  return id
+}
+
+// 只在起止节点间有足够空间的单条直连上提供插入操作，不自动改写已编排的连线。
+const firstStep = computed(() => {
+  if (nodes.value.length !== 2 || edges.value.length !== 1) return null
+  const { source, target } = edges.value[0]
+  const start = nodes.value.find(n => n.id === source && n.data.kind === 'start')?.position
+  const end = nodes.value.find(n => n.id === target && n.data.kind === 'end')?.position
+  if (!start || !end || end.x - start.x < 2 * nodeSize.width + 64) return null
+  return { source, target, x: (start.x + end.x + nodeSize.width) / 2, y: (start.y + end.y + nodeSize.height) / 2 }
+})
+function insertFirstStep(kind: string) {
+  if (!firstStep.value) return
+  const { source, target, x, y } = firstStep.value
+  const id = addNode(kind, { x: Math.round(x - nodeSize.width / 2), y: Math.round(y - nodeSize.height / 2) })
+  edges.value = []
+  onConnect({ source, target: id })
+  onConnect({ source: id, target })
 }
 
 // VueFlow 连线事件：校验自连接与重复连线后追加一条边
@@ -1812,8 +1842,9 @@ function onEdgeClick(evt: any) {
   selectedId.value = edge.id
 }
 
-// 点击画布空白处：清空选中状态，右侧显示工作流信息
+// 点击空白处或关闭配置时同步清空选中状态。
 function onPaneClick() {
+  canvas.value?.removeSelectedElements()
   selectedType.value = ''
   selectedId.value = ''
 }
@@ -1849,15 +1880,6 @@ function removeSelectedEdge() {
   selectedId.value = ''
 }
 
-// 调整画布缩放与平移，使所有节点适应可视区域
-function fitCanvas() {
-  try {
-    canvas.value?.fitView({ padding: 0.1, maxZoom: 1.1 })
-  } catch {
-    // ignore
-  }
-}
-
 // 清除所有节点的运行状态标记（running / completed / failed）
 function resetNodeStatus() {
   nodes.value.forEach((n) => (n.data.status = ''))
@@ -1881,9 +1903,7 @@ function loadGraph(graph: any) {
   }))
   selectedType.value = ''
   selectedId.value = ''
-  nextTick(() => {
-    setTimeout(fitCanvas, 80)
-  })
+  nextTick(scheduleFit)
 }
 
 // ==================== 工作流定义 ====================
@@ -1895,6 +1915,7 @@ async function loadDefs() {
 // 加载单个工作流定义详情：回填基础信息、调度/容错配置、版本列表，并把图定义渲染到画布
 async function loadDef(id: number) {
   const d = await http.get(`/api/workflow/defs/${id}`)
+  if (!Array.isArray(d.graph?.nodes)) throw new Error('工作流节点读取失败，已保留原始数据，请刷新后重试')
   currentDefId.value = d.id
   currentDefName.value = d.name || ''
   currentDefCode.value = d.code || ''
@@ -1911,33 +1932,28 @@ async function loadDef(id: number) {
   currentRetryIntervalSec.value = Number(d.retryIntervalSec || 5)
   currentTimeoutSec.value = Number(d.timeoutSec || 0)
   resetTrial()
-  loadGraph(d.graph || { nodes: [], edges: [] })
-  setMode(steps.value ? 'simple' : 'pro')
+  nodeSearch.value = ''
+  loadGraph(d.graph)
   saved.value = draft.value
 }
 
 const locked = computed(() => busy.value || runStreaming.value)
-const mode = ref<'simple' | 'pro'>('simple')
-const steps = computed(() => simpleSteps(nodes.value, edges.value))
 const search = ref('')
+// 预览按白板从左到右展示，不改变存储的节点顺序。
+function previewNodes(graph: any) {
+  if (!Array.isArray(graph?.nodes)) return []
+  return [...graph.nodes].sort((a, b) => (a.position?.x ?? 0) - (b.position?.x ?? 0)).slice(0, 4)
+}
 const visibleDefs = computed(() => {
   const key = search.value.trim().toLowerCase()
   return defs.value.filter(d => [d.name, d.code].some(v => String(v || '').toLowerCase().includes(key)))
 })
-function setMode(value: 'simple' | 'pro') {
-  mode.value = value
-  if (value === 'pro') nextTick(fitCanvas)
-}
 function changeOntologyMode(config: any) {
   if (config.mode !== 'related') return
   const allowed = relatedTypes.map(t => t.code)
   const selected = Array.isArray(config.objectTypes) ? config.objectTypes.filter((t: string) => allowed.includes(t)) : []
   config.objectTypes = selected.length ? selected : allowed
 }
-function patchScope(change: { objectTypes?: string[]; limit?: number }) {
-  if (steps.value) Object.assign(steps.value[1].data.config, change)
-}
-
 const unreachable = computed(() => {
   const start = nodes.value.find(n => n.data.kind === 'start')
   if (!start) return []
@@ -1957,9 +1973,13 @@ const unreachable = computed(() => {
   return nodes.value.filter(n => !seen.has(n.id))
 })
 function focusNode(id: string) {
-  if (mode.value !== 'pro') setMode('pro')
   selectedType.value = 'node'
   selectedId.value = id
+  nextTick(() => {
+    const node = canvas.value?.findNode(id)
+    if (node) canvas.value?.addSelectedNodes([node])
+    scheduleFit()
+  })
 }
 
 const detailsOpen = ref(false)
@@ -2019,6 +2039,7 @@ onBeforeRouteUpdate(async (to, from) => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
+  window.removeEventListener('keydown', exitFocus)
   runAbort?.abort()
 })
 
@@ -2035,9 +2056,8 @@ async function selectDef(id: number) {
     busy.value = false
   }
 }
-function updateRoute(id: number | null) {
-  const query = { ...route.query, defId: id ? String(id) : undefined }
-  return id ? router.push({ query }) : router.replace({ query })
+function clearDefRoute() {
+  return router.replace({ query: { ...route.query, defId: undefined } })
 }
 
 // 保存草稿：校验名称与调度输入 JSON 后，将当前画布图定义及调度/容错配置 POST 到 /api/workflow/defs
@@ -2115,9 +2135,9 @@ const publish = reactive<{ action: 'create' | 'update' | 'none'; name: string; t
 let publishAttempt = { signature: '', id: '' }
 function openPublish() {
   if (!currentDefId.value || locked.value) return
-  publish.action = references.value.length ? 'update' : steps.value ? 'create' : 'none'
+  publish.action = references.value.length ? 'update' : 'none'
   publish.target = references.value.length === 1 ? references.value[0].id : references.value.length ? '' : null
-  publish.name = steps.value ? '备电问数智能体' : currentDefName.value.replace(/工作流$/, '') + '智能体'
+  publish.name = currentDefName.value.replace(/工作流$/, '') + '智能体'
   publishOpen.value = true
 }
 function readyToRun() {
@@ -2146,7 +2166,7 @@ async function publishCurrent() {
     publishOpen.value = false
     ElMessage.success('已发布 ' + v.version + (v.agentId ? '，已关联「' + v.agentName + '」' : ''))
     try {
-      // 只刷新版本与引用，不重置当前画布、编辑模式和试问上下文。
+      // 只刷新版本与引用，不重置当前画布和试问上下文。
       const d = await http.get('/api/workflow/defs/' + savedId)
       loadBindings(d)
       await loadDefs()
@@ -2230,6 +2250,8 @@ async function saveOps() {
 }
 
 function clearDef() {
+  focused.value = false
+  nodeSearch.value = ''
   activeTab.value = 'canvas'
   currentDefId.value = null
   currentDefName.value = ''
@@ -2255,7 +2277,7 @@ async function removeCurrentDef() {
     await http.del('/api/workflow/defs/' + currentDefId.value)
     ElMessage.success('工作流已删除')
     clearDef()
-    await updateRoute(null)
+    await clearDefRoute()
     await loadDefs()
     await loadStats()
   } catch (e: any) {
@@ -2266,33 +2288,21 @@ async function removeCurrentDef() {
 }
 
 const newDefModal = ref(false)
-const templates = [
-  { key: 'backup', title: '备电问数模板', summary: '简易模式 · 预设本体范围和回答步骤' },
-  { key: 'blank', title: '空白工作流', summary: '专业编排 · 自行添加节点及连线' },
-]
-const newDefForm = reactive({ template: 'backup', name: '', type: '工作流', desc: '' })
-const templateDesc = '关联项目、站点与设备，回答备电业务问题'
-function changeTemplate(key: string) {
-  newDefForm.template = key
-  if (!newDefForm.name || newDefForm.name === templateName) newDefForm.name = key === 'backup' ? templateName : ''
-  if (!newDefForm.desc || newDefForm.desc === templateDesc) newDefForm.desc = key === 'backup' ? templateDesc : ''
-}
+const newDefForm = reactive({ name: '', desc: '' })
 function openNewDefModal() {
-  Object.assign(newDefForm, { name: '', type: '工作流', desc: '' })
-  changeTemplate('backup')
+  Object.assign(newDefForm, { name: '', desc: '' })
   newDefModal.value = true
 }
 
-// 模板选择只影响新建的草稿。
 async function submitNewDef() {
   if (!newDefForm.name.trim()) {
     ElMessage.warning('请填写工作流名称')
     return
   }
-  if (busy.value || !await allowLeave()) return
+  if (locked.value || !await allowLeave()) return
   busy.value = true
   try {
-    const graph = newDefForm.template === 'backup' ? backupGraph() : {
+    const graph = {
       nodes: [
         { id: 'start_1', type: 'start', label: '开始', position: { x: 80, y: 160 }, config: { description: '接收工作流输入' } },
         { id: 'end_1', type: 'end', label: '结束', position: { x: 520, y: 160 }, config: { description: '输出处理结果' } },
@@ -2301,7 +2311,7 @@ async function submitNewDef() {
     }
     const d = await http.post('/api/workflow/defs', {
       name: newDefForm.name.trim(),
-      type: newDefForm.type,
+      type: '工作流',
       desc: newDefForm.desc,
       graph,
     })
@@ -2310,7 +2320,7 @@ async function submitNewDef() {
     await loadDefs()
     search.value = ''
     await loadDef(d.id)
-    await updateRoute(d.id)
+    await router.push({ path: '/workbench', query: { defId: String(d.id) } })
     activeTab.value = 'canvas'
     await loadStats()
   } catch (e: any) {
@@ -2328,14 +2338,14 @@ function openVersionsModal() {
 }
 // 将历史版本的图定义快照载入画布（仅载入不保存）
 async function loadVersionGraph(v: any) {
-  if (!v?.graph) {
+  if (!Array.isArray(v?.graph?.nodes)) {
     ElMessage.warning('该版本没有图定义快照')
     return
   }
   if (!await allowLeave()) return
   resetTrial()
   loadGraph(v.graph)
-  setMode(steps.value ? 'simple' : 'pro')
+  activeTab.value = 'canvas'
   versionsModal.value = false
   ElMessage.success(`已载入版本 ${v.version} 的图定义到画布（未保存）`)
 }
@@ -2470,7 +2480,7 @@ function promptPreviewModelSource(source: string) {
 // ==================== 试运行 ====================
 // 试运行弹窗状态、输入 JSON 文本、流式运行标记、实时日志列表与日志容器引用
 const runModal = ref(false)
-const runInputsText = ref('{\n  "question": "智慧能源一期有哪些站点？"\n}')
+const runInputsText = ref('{\n  "question": ""\n}')
 const runStreaming = ref(false)
 const runLogs = ref<Array<{ text: string; type: string }>>([])
 const runLogEl = ref<HTMLElement | null>(null)
@@ -2491,6 +2501,7 @@ function resetTrial() {
   turns.value = []
   question.value = ''
   runLogs.value = []
+  logsOpen.value = false
 }
 function openTrial(text = '') {
   if (text) question.value = text
@@ -2514,7 +2525,7 @@ function startRun() {
   }
   if (!readyToRun()) return
   runModal.value = false
-  if (mode.value === 'simple') setMode('pro')
+  logsOpen.value = true
   executeDraft(inputs, false)
 }
 
@@ -3166,7 +3177,7 @@ async function refreshAll(initial = false) {
       } else {
         ElMessage.warning('当前工作流不存在，已刷新列表')
         clearDef()
-        await updateRoute(null)
+        await clearDefRoute()
       }
     }
     await Promise.allSettled([loadRuns(), loadApprovals(), loadStats(), loadAgentMeta()])
@@ -3180,6 +3191,7 @@ async function refreshAll(initial = false) {
 
 onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
+  window.addEventListener('keydown', exitFocus)
   refreshAll(true)
 })
 
@@ -3198,7 +3210,11 @@ onMounted(() => {
   font-style: italic;
 }
 :deep(.vue-flow__edge-path) {
-  stroke: #b9b2d9;
+  transition: stroke .15s;
+}
+:deep(.vue-flow__edge.selected .vue-flow__edge-path),
+:deep(.vue-flow__edge:hover .vue-flow__edge-path) {
+  stroke: var(--primary) !important;
 }
 .prompt-preview-box {
   white-space: pre-wrap;

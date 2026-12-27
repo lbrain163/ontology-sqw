@@ -1,87 +1,97 @@
-<!--
-  工作流节点组件（基于 Vue Flow）
-  用于在 Agent 工作流画布中渲染单个节点：左侧输入连接点、右侧输出连接点，
-  根据节点类型（kind）展示对应颜色/图标/中文名称，并根据执行状态高亮样式。
--->
 <template>
-  <div class="wf-node" :class="statusClass">
-    <!-- 左侧目标连接点（接收上游连线） -->
-    <Handle type="target" :position="Position.Left" />
-    <!-- 节点标题区：类型图标 + 节点名称 -->
-    <div class="wf-node-head">
-      <span class="palette-icon" :style="{ background: color, width: '20px', height: '20px', flexBasis: '20px', fontSize: '10px', borderRadius: '6px' }">{{ icon }}</span>
-      <span class="ellipsis" style="max-width: 150px">{{ data.label || '未命名节点' }}</span>
+  <div class="wf-node" :class="[state?.className, { selected }]">
+    <Handle type="target" :position="Position.Left" title="输入端口" />
+    <NodeIcon :kind="data.kind" :size="34" />
+    <div class="wf-node-body">
+      <div class="wf-node-head">
+        <span class="ellipsis" :title="data.label">{{ data.label || '未命名节点' }}</span>
+      </div>
+      <div class="wf-node-sub">
+        <span class="ellipsis" :title="kindLabel">{{ kindLabel }}</span>
+        <span v-if="state" class="wf-status">{{ state.label }}</span>
+      </div>
     </div>
-    <!-- 节点副标题：节点类型中文名 + 执行状态（如有） -->
-    <div class="wf-node-sub">{{ kindLabel }}<span v-if="data.status"> · {{ statusText }}</span></div>
-    <!-- 右侧源连接点（发出到下游连线） -->
-    <Handle type="source" :position="Position.Right" />
+    <Handle type="source" :position="Position.Right" title="拖动到下一个节点的输入端口" />
   </div>
 </template>
+
+<script lang="ts">
+export const nodeSize = { width: 160, height: 68 }
+</script>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Handle, Position } from '@vue-flow/core'
+import NodeIcon, { nodeInfo } from './workbench/NodeIcon.vue'
 
-/**
- * 组件入参
- * - id：节点唯一标识（Vue Flow 注入）
- * - data：节点业务数据，包含 label（名称）、kind（节点类型）、status（执行状态：running/completed/failed）
- * - selected：节点是否被选中（Vue Flow 注入）
- */
 const props = defineProps({
   id: { type: String, default: '' },
   data: { type: Object, default: () => ({}) },
   selected: { type: Boolean, default: false },
 })
 
-/**
- * 节点类型元数据映射表：
- * 键为节点 kind，值为对应主题色、图标文字与中文类型名称。
- */
-const meta: Record<string, { color: string; icon: string; label: string }> = {
-  start: { color: '#22A06B', icon: '始', label: '开始节点' },
-  end: { color: '#8A94A6', icon: '终', label: '结束节点' },
-  llm: { color: '#7C5CFC', icon: 'LLM', label: '大模型节点' },
-  kb: { color: '#2E7CF6', icon: '知', label: '知识库检索' },
-  ontology: { color: '#0EA5A5', icon: '本', label: '本体查询' },
-  skill: { color: '#22A06B', icon: '技', label: 'Skill 注入' },
-  agent_auto: { color: '#B87516', icon: '智', label: '自主工具智能体' },
-  tool: { color: '#F2A93B', icon: '工', label: '工具调用' },
-  condition: { color: '#E5484D', icon: '判', label: '条件分支' },
-  human: { color: '#B87516', icon: '审', label: '人工审核' },
-  http: { color: '#5B7CFA', icon: 'HTTP', label: 'HTTP 请求' },
-  code: { color: '#64748B', icon: '代', label: '代码节点' },
-  db: { color: '#64748B', icon: '库', label: '数据库节点' },
+const states: Record<string, { className: string; label: string }> = {
+  running: { className: 'running', label: '执行中' },
+  completed: { className: 'done', label: '完成' },
+  failed: { className: 'failed', label: '失败' },
 }
-
-/** 当前节点类型对应的元数据，未识别的 kind 默认回退为大模型节点 */
-const info = computed(() => meta[props.data.kind] || meta.llm)
-/** 当前节点主题色 */
-const color = computed(() => info.value.color)
-/** 当前节点图标文字 */
-const icon = computed(() => info.value.icon)
-/** 当前节点中文类型名 */
-const kindLabel = computed(() => info.value.label)
-/**
- * 节点状态样式类集合：
- * selected=选中、running=执行中、done=已完成、failed=执行失败
- */
-const statusClass = computed(() => {
-  const s = props.data.status
-  return {
-    selected: props.selected,
-    running: s === 'running',
-    done: s === 'completed',
-    failed: s === 'failed',
-  }
-})
-/** 执行状态中文文案，未知状态返回空串 */
-const statusText = computed(() => {
-  const s = props.data.status
-  if (s === 'running') return '执行中'
-  if (s === 'completed') return '完成'
-  if (s === 'failed') return '失败'
-  return ''
+const state = computed(() => states[props.data.status])
+const kindLabel = computed(() => {
+  const { kind, label, config } = props.data
+  const type = nodeInfo[kind]?.label || kind || '其他节点'
+  if (kind === 'ontology') return config?.mode === 'related' ? '关联查询' : config?.mode === 'sparql' ? 'SPARQL 查询' : '动态本体检索'
+  if (kind === 'kb' && config?.topK) return '知识检索 · ' + config.topK + ' 条'
+  return type === label ? config?.description || props.id : type
 })
 </script>
+
+<style scoped>
+.wf-node {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: v-bind("nodeSize.width + 'px'");
+  height: v-bind("nodeSize.height + 'px'");
+  padding: 0 10px;
+  border: 1px solid #d7d8e8;
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 2px 4px #20194708, 0 5px 14px #2019470a;
+  transition: border-color .15s, box-shadow .15s;
+}
+.wf-node-body { flex: 1; min-width: 0 }
+.wf-node-head { display: flex; font-size: 14px; font-weight: 650; line-height: 20px }
+.wf-node-sub {
+  display: flex;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: #697287;
+}
+.wf-node:hover { border-color: #ad99f7 }
+.wf-node.running { --status-color: #246cd3; border-color: var(--blue) }
+.wf-node.done { --status-color: #0b865b; border-color: var(--green) }
+.wf-node.failed { --status-color: #cd3339; border-color: var(--red) }
+.wf-status { flex: none; font-weight: 600; color: var(--status-color) }
+.wf-node.selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary), 0 0 0 4px #7c5cfc20, 0 5px 14px #2019470d;
+}
+.wf-node :deep(.vue-flow__handle) {
+  width: 10px;
+  height: 10px;
+  border: 2px solid #9882ed;
+  border-radius: 50%;
+  background: #fff;
+}
+.wf-node :deep(.vue-flow__handle-right) { background: var(--primary); border-color: white; box-shadow: 0 0 0 1px var(--primary) }
+/* 放大可拖动区域，同时保持连线端点的位置。 */
+.wf-node :deep(.vue-flow__handle::after) { content: ''; position: absolute; inset: -6px }
+.wf-node :deep(.vue-flow__handle:hover),
+.wf-node :deep(.vue-flow__handle.valid) {
+  border-color: var(--primary);
+  background: var(--primary);
+  box-shadow: 0 0 0 5px #7c5cfc24;
+}
+</style>
