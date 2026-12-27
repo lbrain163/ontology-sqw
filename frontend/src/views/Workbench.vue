@@ -6,12 +6,12 @@
         <p>在工作流中配置查询和回答步骤，发布后由业务智能体提供对话。</p>
       </div>
       <div class="page-actions">
-        <button v-if="currentDefId" class="btn" :disabled="locked" @click="router.push('/workbench')">← 返回工作流列表</button>
+        <button v-if="currentDefId || openApprovals" class="btn" :disabled="locked" @click="router.push('/workbench')">← 返回工作流列表</button>
         <button class="btn" :disabled="locked" @click="refreshAll()">刷新</button>
         <button class="btn btn-primary" :disabled="locked" @click="openNewDefModal()">＋ 新建工作流</button>
       </div>
     </header>
-    <section v-if="!currentDefId" class="wb-list" aria-label="工作流列表">
+    <section v-if="!currentDefId && !openApprovals" class="wb-list" aria-label="工作流列表">
       <div class="row-between">
         <b>工作流列表（{{ visibleDefs.length }}）</b>
         <input v-model="search" type="search" class="txt" aria-label="搜索工作流" placeholder="搜索名称或编号" />
@@ -33,7 +33,8 @@
       <p v-else class="empty">{{ busy ? '正在加载…' : search ? '没有匹配的工作流' : '暂无工作流，请点击「新建工作流」' }}</p>
     </section>
     <div v-else class="card flush">
-      <div class="tabs wb-tabs">
+      <div v-if="openApprovals" class="tabs wb-tabs"><span class="tab active">人工审核</span></div>
+      <div v-else class="tabs wb-tabs">
         <button class="tab" :class="{ active: activeTab === 'canvas' }" @click="switchTab('canvas')">工作流 <span>{{ defs.length }}</span></button>
         <button class="tab" :class="{ active: activeTab === 'runs' }" @click="switchTab('runs')">运行记录 <span>{{ stats.runs ?? runs.length }}</span></button>
         <button class="tab" :class="{ active: activeTab === 'approvals' }" @click="switchTab('approvals')">人工审核 <span>{{ stats.pendingApprovals ?? 0 }}</span></button>
@@ -41,8 +42,8 @@
         <span v-if="stats.runs" class="wb-stats">累计运行 {{ stats.runs }} 次 · 成功 {{ stats.success ?? 0 }} 次</span>
       </div>
 
-      <div :class="{ 'other-tabs': activeTab !== 'canvas' }">
-        <div v-if="activeTab === 'canvas'" class="wb-editor">
+      <div :class="{ 'other-tabs': visibleTab !== 'canvas' }">
+        <div v-if="visibleTab === 'canvas'" class="wb-editor">
           <section class="wb-current">
             <div class="wb-tools">
               <div class="wb-identity">
@@ -604,7 +605,7 @@
         </div>
 
         <!-- 运行记录：按工作流筛选运行历史，支持查看运行详情（节点耗时图、输入输出、节点执行明细） -->
-        <template v-if="activeTab === 'runs'">
+        <template v-if="visibleTab === 'runs'">
           <div class="filter-bar" style="margin-bottom: 12px">
             <label>工作流</label>
             <select v-model="runFilterDefId" style="width: 220px" @change="loadRuns">
@@ -718,7 +719,7 @@
         </template>
 
         <!-- 人工审核：按状态筛选审核待办，通过/驳回后通过 thread_id 从检查点恢复工作流执行 -->
-        <template v-if="activeTab === 'approvals'">
+        <template v-if="visibleTab === 'approvals'">
           <div class="filter-bar" style="margin-bottom: 12px">
             <label>审核状态</label>
             <select v-model="approvalStatusFilter" style="width: 140px" @change="loadApprovals">
@@ -776,7 +777,7 @@
         </template>
 
         <!-- 工具与模型：四宫格管理 工具 / MCP 服务 / Skills / 模型配置 -->
-        <template v-if="activeTab === 'meta'">
+        <template v-if="visibleTab === 'meta'">
           <div class="grid g2">
             <!-- 工具管理：列表展示、启停切换、新增/编辑弹窗、删除 -->
             <div class="card" style="box-shadow: none">
@@ -1442,7 +1443,9 @@ const defaultEdgeOptions = {
 const { managedModel, loadModel } = useManagedModel()
 
 // 当前激活的页签：canvas 编排画布 / runs 运行记录 / approvals 人工审核 / meta 工具与模型
+const openApprovals = computed(() => route.query.tab === 'approvals' && !route.query.defId)
 const activeTab = ref('canvas')
+const visibleTab = computed(() => openApprovals.value ? 'approvals' : activeTab.value)
 // 全局提交中标记，用于禁用保存/校验/发布等按钮，避免重复请求
 const busy = ref(false)
 // 工作流定义列表（下拉切换数据源）
@@ -2768,7 +2771,7 @@ const nodeChartOption = computed(() => {
 // ==================== 人工审核 ====================
 // 人工审核列表、状态筛选条件、恢复执行弹窗与流式日志、当前选中的审核记录
 const approvals = ref<any[]>([])
-const approvalStatusFilter = ref('')
+const approvalStatusFilter = ref(openApprovals.value ? '待审核' : '')
 const resumeModal = ref(false)
 const resumeStreaming = ref(false)
 const resumeLogs = ref<Array<{ text: string; type: string }>>([])

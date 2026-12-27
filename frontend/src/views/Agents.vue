@@ -1,5 +1,5 @@
 <template>
-  <div class="page">
+  <div class="page agents">
     <!-- 页面头部：标题说明 + 刷新 / 新建智能体按钮 -->
     <div class="page-head">
       <div>
@@ -32,7 +32,7 @@
       </div>
       <div class="kpi">
         <div class="kpi-label">最高调用智能体</div>
-        <div class="kpi-value" style="font-size: 17px; padding-top: 7px">{{ topAgent?.name || '—' }}</div>
+        <div class="kpi-value ellipsis" :title="topAgent?.name" style="font-size: 17px; padding-top: 7px">{{ topAgent?.name || '—' }}</div>
         <div class="kpi-foot">累计 {{ formatNum(topAgent?.callCount) }} 次</div>
       </div>
     </div>
@@ -51,27 +51,23 @@
 
     <!-- 智能体卡片列表：展示图标/名称/类别/状态/工具数/Skills 数/调用次数/提示词/绑定信息，
          编排型智能体（agentKind=workflow）额外展示编排版本标签；支持开始对话（仅运行中可用）、编辑、删除 -->
-    <div class="grid g3">
+    <div class="grid g3 agent-list">
       <div v-for="a in filteredAgents" :key="a.id" class="agent-card">
-        <div class="row-between">
-          <div class="row">
-            <div class="agent-icon" :style="{ backgroundColor: a.color || '#7C5CFC' }">{{ a.icon || a.name?.slice(0, 1) }}</div>
-            <div>
-              <div class="bold" style="color: var(--text)">{{ a.name }}</div>
-              <div class="row wrap mt8" style="gap: 5px">
-                <span class="tag">{{ a.category }}</span>
-                <span v-if="a.agentKind === 'workflow'" class="tag cyan">工作流 {{ a.workflowVersion }}</span>
-                <span class="tag" :class="a.status === '运行中' ? 'green' : 'gray'">{{ a.status }}</span>
-                <span v-if="managedModel" class="tag blue">{{ managedModel }}</span>
-                <span v-else class="tag blue">{{ (a.tools || []).length || '默认' }} 工具</span>
-                <span v-if="!a.workflowDefId" class="tag cyan">{{ (a.skills || []).length || '全部' }} Skills</span>
-              </div>
-            </div>
-          </div>
-          <div style="text-align: right">
+        <div class="row agent-heading">
+          <div class="agent-icon" :style="{ backgroundColor: a.color || '#7C5CFC' }">{{ a.icon || a.name?.slice(0, 1) }}</div>
+          <div class="grow bold ellipsis" :title="a.name">{{ a.name }}</div>
+          <div class="agent-calls">
             <div class="fs12 muted">累计调用</div>
             <div class="bold num" style="color: var(--primary); font-size: 16px">{{ formatNum(a.callCount) }}</div>
           </div>
+        </div>
+        <div class="row wrap agent-tags">
+          <span class="tag" :title="a.category">{{ a.category }}</span>
+          <span v-if="a.agentKind === 'workflow'" class="tag cyan">工作流 {{ a.workflowVersion }}</span>
+          <span class="tag" :class="a.status === '运行中' ? 'green' : 'gray'">{{ a.status }}</span>
+          <span v-if="managedModel" class="tag blue" :title="managedModel">{{ managedModel }}</span>
+          <span v-else class="tag blue">{{ (a.tools || []).length || '默认' }} 工具</span>
+          <span v-if="!a.workflowDefId" class="tag cyan">{{ (a.skills || []).length || '全部' }} Skills</span>
         </div>
         <div class="agent-desc">{{ a.desc || '暂无描述' }}</div>
         <div class="fs12 muted ellipsis" :title="a.systemPrompt">提示词：{{ a.systemPrompt || '—' }}</div>
@@ -82,9 +78,9 @@
         <div v-else class="fs12 muted ellipsis">
           绑定：{{ (a.spaceIds || []).length ? `${a.spaceIds.length} 个知识空间` : '全部知识空间' }} · <template v-if="managedModel">仅检索已审核资料</template><template v-else>{{ a.model || '默认模型' }} · {{ (a.mcpIds || []).length }} 个 MCP</template>
         </div>
-        <div class="row-between">
+        <div class="row-between wrap agent-actions">
           <button class="btn btn-sm btn-primary" :disabled="a.status !== '运行中'" @click="openChat(a)">开始对话</button>
-          <div class="row">
+          <div class="row wrap">
             <button class="btn btn-sm" @click="openAccess(a)">对外接入</button>
             <button class="btn btn-sm" @click="openAgentModal(a)">编辑</button>
             <button class="btn btn-sm btn-danger" @click="removeAgent(a)">删除</button>
@@ -601,10 +597,44 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.agents {
+  container-type: inline-size;
+}
+@container (max-width: 990px) {
+  .agent-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 655px) {
+  .agent-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .agent-card {
   min-width: 0;
 }
-.agent-card > .row-between:last-child {
+.agent-heading {
+  gap: 10px;
+}
+.agent-calls {
+  flex: none;
+  white-space: nowrap;
+  text-align: right;
+}
+.agent-tags {
+  gap: 5px;
+}
+.agent-tags .tag {
+  display: block;
+  line-height: 20px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-desc {
+  overflow-wrap: anywhere;
+}
+.agent-actions {
   margin-top: auto;
 }
 .workflow-link {

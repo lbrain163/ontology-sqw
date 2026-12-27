@@ -1,5 +1,6 @@
 package com.ontology.platform.service;
 
+import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -8,6 +9,8 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +74,7 @@ public class OverviewService {
      * <ul>
      *   <li>{@code kpi}：当前本体版本、对象类型数、关系数、实例数、三元组数、文档数、分片数、应用数、
      *       智能体数、工作流数、质量评分、待审核流程数、待复核候选数、概念图谱 schema 三元组数；</li>
+     *   <li>{@code businessGraph}：当前租户的对象实例数（含子类）与关系实例数；</li>
      *   <li>{@code energyMix}：能源形态分布（光伏/储能/油机/换电/充电/备电），基于实例图谱节点类型兼容判断统计；</li>
      *   <li>{@code topAgents}：按调用次数倒序的智能体 TOP5；</li>
      *   <li>{@code trend}：近 6 个月本体/文档/三元组增长趋势（基于当前总量倒推的既有构造逻辑）；</li>
@@ -96,26 +100,41 @@ public class OverviewService {
         int workflows = count("SELECT COUNT(*) FROM wf_def");
         int pendingApprovals = count("SELECT COUNT(*) FROM wf_approval WHERE status='待审核'");
         int pendingCandidates = count("SELECT COUNT(*) FROM ext_candidate WHERE status='待复核'");
-        // 2. 图谱统计：三元组总数、概念图谱（schema 节点+边数）、实例图谱节点数（最多取 300 个）
+        // 2. 图谱不可用时保留平台统计，并明确区分“无数据”和“查询失败”。
+        Map<String, Object> kpi = new LinkedHashMap<>();
         long triples = graphService.countTriples(tenant);
-        Map<String, Object> concept = graphService.conceptGraph(tenant);
-        long schemaTriples = JsonUtil.listOfMaps(concept.get("nodes")).size() + JsonUtil.listOfMaps(concept.get("edges")).size();
-        Map<String, Object> graph = graphService.instanceGraph(tenant, null, 300);
-        List<Map<String, Object>> nodes = JsonUtil.listOfMaps(graph.get("nodes"));
-        int instances = nodes.size();
+        try {
+            Map<String, Object> concept = graphService.conceptGraph(tenant);
+            kpi.put("schemaTriples", JsonUtil.listOfMaps(concept.get("nodes")).size()
+                    + JsonUtil.listOfMaps(concept.get("edges")).size());
+            summarizeGraph(graphService.instanceCounts(tenant), jdbc.queryForList("SELECT code, parent FROM ont_object_type"),
+                    result, kpi);
+            kpi.put("triples", triples);
+        } catch (BusinessException e) {
+            result.put("businessGraph", null);
+            result.put("energyMix", List.of());
+        }
         // 3. 数据质量评分（无 score 时兜底 92.4）
         Map<String, Object> q = qualityService.stats();
         double qualityScore = q.get("score") == null ? 92.4 : ((Number) q.get("score")).doubleValue();
 
-        // 4. 当前生效本体版本（is_current = 1 的最新一条），无记录时默认 V1.0
+        // 4. 当前生效本体版本（is_current = 1 的最新一条），无记录时不显示版本号
         List<String> currentVersions = jdbc.queryForList(
                 "SELECT version FROM ont_version WHERE is_current = 1 ORDER BY id DESC LIMIT 1", String.class);
-        Map<String, Object> kpi = new LinkedHashMap<>();
-        kpi.put("currentVersion", currentVersions.isEmpty() ? "V1.0" : currentVersions.get(0));
+        kpi.put("currentVersion", currentVersions.isEmpty() ? null : currentVersions.get(0));
         kpi.put("objectTypes", objectTypes);
         kpi.put("relations", relations);
-        kpi.put("instances", instances);
-        kpi.put("triples", triples);
+        kpi.put("attributes", count("SELECT COUNT(*) FROM ont_attribute"));
+        kpi.put("rules", count("SELECT COUNT(*) FROM ont_rule"));
+        kpi.put("activeAgents", count("SELECT COUNT(*) FROM biz_agent WHERE status='运行中'"));
+        kpi.put("agentCalls", jdbc.queryForObject("SELECT COALESCE(SUM(call_count), 0) FROM biz_agent", Long.class));
+        kpi.put("openIssues", q.get("openIssues"));
+        if (!"readonly".equals(ContextUtil.roleCode())) {
+            kpi.put("dataSources", count("SELECT COUNT(*) FROM ds_datasource"));
+            kpi.put("mySessions", jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM qa_session WHERE tenant_id = ? AND user_id = ?",
+                    Integer.class, tenant, ContextUtil.userId()));
+        }
         kpi.put("docs", docs);
         kpi.put("chunks", chunks);
         kpi.put("apps", apps);
@@ -124,42 +143,7 @@ public class OverviewService {
         kpi.put("qualityScore", qualityScore);
         kpi.put("pendingApprovals", pendingApprovals);
         kpi.put("pendingCandidates", pendingCandidates);
-        kpi.put("schemaTriples", schemaTriples);
         result.put("kpi", kpi);
-
-        // 能源形态分布：基于实例层设备类型统计
-        Map<String, Integer> energyCounts = new LinkedHashMap<>();
-        energyCounts.put("光伏", 0);
-        energyCounts.put("储能", 0);
-        energyCounts.put("油机", 0);
-        energyCounts.put("换电", 0);
-        energyCounts.put("充电", 0);
-        energyCounts.put("备电", 0);
-        // 遍历实例节点，按类型兼容关系归类到六类能源形态（互斥判断，命中即止）
-        for (Map<String, Object> n : nodes) {
-            String type = String.valueOf(n.get("type"));
-            if (graphService.isTypeCompatible(type, "PvStation")) {
-                energyCounts.merge("光伏", 1, Integer::sum);
-            } else if (graphService.isTypeCompatible(type, "StorageCabinet")) {
-                energyCounts.merge("储能", 1, Integer::sum);
-            } else if (graphService.isTypeCompatible(type, "DieselGen")) {
-                energyCounts.merge("油机", 1, Integer::sum);
-            } else if (graphService.isTypeCompatible(type, "SwapCabinet")) {
-                energyCounts.merge("换电", 1, Integer::sum);
-            } else if (graphService.isTypeCompatible(type, "ChargePile")) {
-                energyCounts.merge("充电", 1, Integer::sum);
-            } else if (graphService.isTypeCompatible(type, "BackupPower")) {
-                energyCounts.merge("备电", 1, Integer::sum);
-            }
-        }
-        List<Map<String, Object>> energyMix = new ArrayList<>();
-        for (Map.Entry<String, Integer> e : energyCounts.entrySet()) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("name", e.getKey());
-            item.put("value", e.getValue());
-            energyMix.add(item);
-        }
-        result.put("energyMix", energyMix);
 
         // 智能体调用 TOP5
         List<Map<String, Object>> topAgents = jdbc.queryForList(
@@ -212,14 +196,51 @@ public class OverviewService {
         return c == null ? 0 : c;
     }
 
-    /**
-     * 执行单值聚合查询并返回 int，null 结果转为 0（用于 SUM 等可能为空的聚合结果）。
-     *
-     * @param sql 返回单个整数值的 SQL 语句
-     * @return 查询结果；为 null 时返回 0
-     */
-    private int intVal(String sql) {
-        Integer c = jdbc.queryForObject(sql, Integer.class);
-        return c == null ? 0 : c;
+    private static final List<String> BUSINESS_TYPES = List.of("Customer", "Project", "Site", "Device", "Alarm", "WorkOrder");
+    private static final List<String> ENERGY_TYPES = List.of("PvStation", "StorageCabinet", "DieselGen", "SwapCabinet", "ChargePile", "BackupPower");
+    private static final List<String> ENERGY_NAMES = List.of("光伏", "储能", "油机", "换电", "充电", "备电");
+
+    // 在内存中复用类型层级。每组实体对每个业务对象最多计一次，能源形态按固定优先级互斥归类。
+    static void summarizeGraph(List<Map<String, String>> rows, List<Map<String, Object>> definitions,
+                               Map<String, Object> result, Map<String, Object> kpi) {
+        var parents = new HashMap<String, String>();
+        definitions.forEach(d -> parents.put((String) d.get("code"), (String) d.get("parent")));
+        var objects = new LinkedHashMap<String, Long>();
+        BUSINESS_TYPES.forEach(type -> objects.put(type, 0L));
+        var links = new LinkedHashMap<String, Long>();
+        long[] energy = new long[ENERGY_TYPES.size()];
+        long instances = 0;
+        for (var row : rows) {
+            long count = Long.parseLong(row.get("count"));
+            if (row.containsKey("relation")) {
+                links.put(row.get("relation"), count);
+                continue;
+            }
+            instances += count;
+            var types = new HashSet<String>();
+            for (String type : row.get("types").split("\\|")) {
+                // 兼容 GraphService.isTypeCompatible 的八层上限，并防止循环引用。
+                for (int depth = 0; type != null && depth <= 8 && types.add(type); depth++) {
+                    type = parents.get(type);
+                }
+            }
+            for (String type : BUSINESS_TYPES) {
+                if (types.contains(type)) objects.merge(type, count, Long::sum);
+            }
+            for (int i = 0; i < energy.length; i++) {
+                if (types.contains(ENERGY_TYPES.get(i))) {
+                    energy[i] += count;
+                    break;
+                }
+            }
+        }
+        var mix = new ArrayList<Map<String, Object>>();
+        for (int i = 0; i < energy.length; i++) {
+            mix.add(Map.of("name", ENERGY_NAMES.get(i), "value", energy[i]));
+        }
+        kpi.put("instances", instances);
+        kpi.put("instanceRelations", links.values().stream().mapToLong(Long::longValue).sum());
+        result.put("businessGraph", Map.of("objects", objects, "links", links));
+        result.put("energyMix", mix);
     }
 }
