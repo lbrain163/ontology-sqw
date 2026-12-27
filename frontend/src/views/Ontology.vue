@@ -35,7 +35,7 @@
       </div>
     </div>
 
-    <!-- 主内容卡片：多页签切换（对象类型 / 对象关系 / 约束规则 / 业务数据类型 / 术语与枚举 / 版本管理） -->
+    <!-- 主内容卡片：多页签切换（对象类型 / 对象关系 / 约束规则 / 业务数据类型 / 术语与枚举） -->
     <div class="card flush">
       <div class="tabs" style="margin: 0; padding: 0 14px">
         <div v-for="t in tabs" :key="t.key" class="tab" :class="{ active: activeTab === t.key }" @click="activeTab = t.key">
@@ -355,93 +355,6 @@
               </div>
             </div>
           </div>
-        </template>
-
-        <!-- 版本管理：新建版本、发布（生成模型快照并写入 Fuseki Schema 命名图）、回滚（恢复快照并重写 Schema） -->
-        <template v-if="activeTab === 'versions'">
-          <div class="ao">
-            <p v-if="publishError" role="alert">{{ publishError }}</p>
-            <p v-for="v in versions.filter(v => v.canRecover)" :key="v.id" role="alert">版本 {{ v.version }} 的{{ v.recoveryAction === 'rollback' ? '回滚' : '发布' }}尚未完成，请重试以恢复。</p>
-          </div>
-          <Modal :model-value="!!draft" title="版本改动" @update:model-value="draft = undefined">
-            <div v-if="draft" class="ao">
-              <b>{{ draft.sourceName }} · {{ draft.state }} · {{ draft.tables.length }} 张表</b>
-              <details><summary>查看来源表</summary>{{ draft.tables.join('、') }}</details>
-              <ChangeList :changes="draft.changes" :objects="objects" />
-            </div>
-            <template #footer>
-              <button class="btn" @click="draft = undefined">关闭</button>
-              <button v-if="draft?.state === '草稿'" class="btn btn-primary" @click="reviewAgain">重新匹配并审核</button>
-            </template>
-          </Modal>
-          <div class="filter-bar" style="margin-bottom: 12px">
-            <span class="muted fs12">发布版本会生成完整模型快照并写入 Fuseki schema 与 urn:ontology:schema_v{version} 命名图；回滚会恢复快照并重写 Schema。</span>
-            <span style="flex: 1"></span>
-            <button class="btn btn-sm btn-primary" @click="openVersionModal">＋ 新建版本</button>
-          </div>
-          <!-- 发布后引导：TBox 发布完成后，提示去数据源页配置字段映射并同步 ABox 实例 -->
-          <div class="row-between wrap" style="margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fbfaff">
-            <span class="fs13">
-              <template v-if="lastPublished">版本 {{ lastPublished }} 已发布，</template>
-              <template v-else>TBox 发布后，</template>
-              到「数据建模与 ABox」配置字段映射并同步 ABox 实例。
-            </span>
-            <router-link class="btn btn-sm btn-primary" :to="{ path: '/data-modeling', query: { tab: 'map' } }">去配置字段映射并同步 ABox →</router-link>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>版本号</th>
-                  <th>来源</th>
-                  <th>状态</th>
-                  <th>当前版本</th>
-                  <th>发布日期</th>
-                  <th>更新时间</th>
-                  <th>操作人</th>
-                  <th>更新说明</th>
-                  <th style="width: 210px">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="v in versions" :key="v.id">
-                  <td class="bold" style="color: var(--text)">{{ v.version }}</td>
-                  <!-- 来源列：直接展示版本来源类型、数据源名称与勾选表，无需点开改动详情 -->
-                  <td style="max-width: 260px">
-                    <span class="tag" :class="v.autoModel ? 'blue' : 'gray'">{{ v.origin || (v.autoModel ? '数据源建模' : '手工创建') }}</span>
-                    <div v-if="v.autoModel" class="fs12 muted" style="margin-top: 4px; line-height: 1.6">
-                      <template v-if="v.sourceName || v.sourceTables?.length">
-                        {{ v.sourceName || '未记录数据源' }}<template v-if="v.sourceTables?.length"> · 表：{{ v.sourceTables.join('、') }}</template>
-                      </template>
-                      <template v-else>未记录来源表</template>
-                    </div>
-                  </td>
-                  <td><span class="tag" :class="v.status === '已发布' ? 'green' : 'yellow'">{{ v.status }}</span></td>
-                  <td>
-                    <span v-if="v.is_current" class="tag">当前</span>
-                    <span v-else class="muted">—</span>
-                  </td>
-                  <td>{{ v.release_date || '—' }}</td>
-                  <td class="fs12 muted" style="white-space: nowrap">{{ v.updated_at || '—' }}</td>
-                  <td>{{ v.operator || '—' }}</td>
-                  <td style="max-width: 260px">{{ v.note || '—' }}</td>
-                  <td>
-                    <div class="actions">
-                      <button v-if="autoEnabled && v.autoModel" class="btn btn-xs" :disabled="busy" @click="viewChanges(v)">查看改动</button>
-                      <button v-if="mayPublish(v)" class="btn btn-xs btn-ghost"
-                        :disabled="busy || v.recoveryAction === 'rollback'" @click="publishVersion(v)">{{ v.recoveryAction === 'publish' ? '重试发布' : '发布' }}</button>
-                      <button v-if="mayRollback(v)" class="btn btn-xs"
-                        :disabled="busy || v.recoveryAction === 'publish'" @click="rollbackVersion(v)">{{ v.recoveryAction === 'rollback' ? '重试回滚' : '回滚' }}</button>
-                    </div>
-                  </td>
-                </tr>
-                <tr v-if="!versions.length">
-                  <td colspan="9"><div class="empty">暂无版本记录</div></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="note">命名图约定：urn:ontology:schema 保存当前 Schema，urn:ontology:schema_v{version} 保存历史版本快照，urn:ontology:abox:{tenant} 保存租户实例数据。</div>
         </template>
 
         <PvM1Preview v-if="legacyEnabled && activeTab === 'pv-m1'" />
@@ -841,32 +754,11 @@
         <button class="btn btn-primary" :disabled="busy" @click="submitEnum">保存</button>
       </template>
     </Modal>
-
-    <!-- 版本弹窗：新建本体版本（版本号 + 更新说明，默认草稿状态，需再点击发布） -->
-    <Modal v-model="versionModal" title="新建本体版本" width="wide">
-      <div class="form-grid">
-        <div class="field">
-          <label>版本号 *</label>
-          <input v-model="versionForm.version" class="txt" placeholder="如 V1.5" />
-        </div>
-        <div class="field">
-          <label>更新说明</label>
-          <input v-model="versionForm.note" class="txt" placeholder="本次版本变更摘要" />
-        </div>
-      </div>
-      <div class="note">新建版本默认为「草稿」状态；点击发布后将生成当前模型快照并写入 Fuseki。</div>
-      <template #footer>
-        <button class="btn" @click="versionModal = false">取消</button>
-        <button class="btn btn-primary" :disabled="busy" @click="submitVersion">创建版本</button>
-      </template>
-    </Modal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
-import ChangeList from '../components/auto/ChangeList.vue'
-import { api, type Draft } from '../components/auto/model'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
 import { useAuthStore } from '../stores/auth'
@@ -882,11 +774,11 @@ const isAdmin = computed(() => auth.user?.roleCode === 'system')
 const route = useRoute()
 const router = useRouter()
 const oldLink = route.query.tab === 'pv-m1' && isAdmin.value
-const activeTab = ref(oldLink ? 'pv-m1' : route.query.tab === 'versions' ? 'versions' : 'objects')
-const publishError = ref('')
-/** 最近一次发布成功的版本号，用于在版本管理页展示同步 ABox 的后续引导 */
-const lastPublished = ref('')
-const draft = ref<Draft>()
+const activeTab = ref(oldLink ? 'pv-m1' : 'objects')
+
+
+
+
 
 // 属性可选的基础数据类型
 const baseTypes = ['String', 'Integer', 'Decimal', 'Boolean', 'Date', 'DateTime', 'Enum']
@@ -910,7 +802,6 @@ const rules = ref<any[]>([])
 const dtypes = ref<any[]>([])
 const terms = ref<any[]>([])
 const enums = ref<any[]>([])
-const versions = ref<any[]>([])
 
 // 列表过滤条件：对象关键字/状态、关系关键字
 const objectKeyword = ref('')
@@ -924,7 +815,6 @@ const tabs = computed(() => [
   { key: 'rules', label: '约束规则', count: rules.value.length },
   { key: 'dtypes', label: '业务数据类型', count: dtypes.value.length },
   { key: 'terms', label: '术语与枚举', count: terms.value.length + enums.value.length },
-  { key: 'versions', label: '版本管理', count: versions.value.length },
   ...(legacyEnabled.value ? [{ key: 'pv-m1', label: '光伏自动建模', count: undefined }] : []),
 ])
 
@@ -965,7 +855,6 @@ async function loadAll() {
     http.get('/api/ontology/dtypes'),
     http.get('/api/ontology/terms'),
     http.get('/api/ontology/enums'),
-    http.get('/api/ontology/versions'),
   ])
   const setters: Array<(v: any) => void> = [
     (v) => (overview.value = v || {}),
@@ -975,7 +864,6 @@ async function loadAll() {
     (v) => (dtypes.value = v || []),
     (v) => (terms.value = v || []),
     (v) => (enums.value = v || []),
-    (v) => (versions.value = v || []),
   ]
   let failed = false
   results.forEach((r, i) => {
@@ -1387,105 +1275,9 @@ async function removeEnum(e: any) {
   }
 }
 
-// 版本
-// 新建版本弹窗状态与表单
-function mayPublish(v: any) {
-  if (v.recoveryAction) return v.recoveryAction === 'publish' && (!v.autoModel || isAdmin.value)
-  return v.status === '草稿' && (!v.autoModel || autoEnabled.value)
-}
-function mayRollback(v: any) {
-  if (v.recoveryAction) return v.recoveryAction === 'rollback' && (!v.autoModel || isAdmin.value)
-  return v.canRollback === true && v.status !== '草稿' && (!v.autoModel || autoEnabled.value)
-}
-
-async function viewChanges(v: any) {
-  busy.value = true
-  try {
-    draft.value = await http.get(api + '/versions/' + v.id + '/changes')
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally { busy.value = false }
-}
-async function reviewAgain() {
-  const jobId = draft.value?.jobId
-  draft.value = undefined
-  await router.replace({ path: '/data-modeling', query: { tab: 'ai', mode: 'source', jobId } })
-}
-const versionModal = ref(false)
-const versionForm = reactive({ version: '', note: '' })
-
-// 打开新建版本弹窗并清空表单
-function openVersionModal() {
-  versionForm.version = ''
-  versionForm.note = ''
-  versionModal.value = true
-}
-
-// 创建版本：POST /api/ontology/versions 生成草稿状态的新版本记录
-async function submitVersion() {
-  if (!versionForm.version.trim()) {
-    ElMessage.warning('请填写版本号')
-    return
-  }
-  busy.value = true
-  try {
-    await http.post('/api/ontology/versions', { version: versionForm.version.trim(), note: versionForm.note })
-    ElMessage.success('版本已创建')
-    versionModal.value = false
-    await loadAll()
-  } catch (e: any) {
-    ElMessage.error(e?.message || '创建失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-// 发布版本：确认后调用 /api/ontology/versions/{id}/publish，生成模型快照并写入 Fuseki Schema 命名图
-async function publishVersion(v: any) {
-  try {
-    await ElMessageBox.confirm(`确认发布版本「${v.version}」？将生成模型快照并写入 Fuseki Schema 命名图。`, '发布确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' })
-  } catch {
-    return
-  }
-  busy.value = true
-  try {
-    publishError.value = ''
-    await http.post(`/api/ontology/versions/${v.id}/publish`, {})
-    lastPublished.value = v.version
-    ElMessage.success(`版本 ${v.version} 已发布`)
-    await loadAll()
-  } catch (e: any) {
-    publishError.value = `版本 ${v.version} 发布未完成。${e?.message || '请核对实际状态。'}`
-    await loadAll()
-  } finally {
-    busy.value = false
-  }
-}
-
-// 回滚版本：确认后调用 /api/ontology/versions/{id}/rollback，恢复该版本模型快照并重写 Schema
-async function rollbackVersion(v: any) {
-  try {
-    await ElMessageBox.confirm(`确认回滚到版本「${v.version}」？将恢复该版本模型快照并重写 Schema。`, '回滚确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' })
-  } catch {
-    return
-  }
-  busy.value = true
-  try {
-    publishError.value = ''
-    await http.post(`/api/ontology/versions/${v.id}/rollback`, {})
-    ElMessage.success(`已回滚到版本 ${v.version}`)
-    await loadAll()
-  } catch (e: any) {
-    publishError.value = `版本 ${v.version} 回滚未完成。${e?.message || '请核对实际状态。'}`
-    await loadAll()
-  } finally {
-    busy.value = false
-  }
-}
-
 onMounted(() => {
-  // 兼容旧链接：AI 辅助建模已迁移到独立菜单「数据建模与 ABox」，带 tab=ai 访问本体建模时自动跳转
-  if (route.query.tab === 'ai') {
+  // 兼容旧链接：AI 辅助建模与版本管理已迁移到独立菜单「数据建模与 ABox」
+  if (route.query.tab === 'ai' || route.query.tab === 'versions') {
     router.replace({ path: '/data-modeling', query: route.query })
     return
   }

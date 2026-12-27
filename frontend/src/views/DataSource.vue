@@ -75,14 +75,20 @@
       <div class="tabs" style="margin: 0; padding: 0 14px">
         <div class="tab" :class="{ active: activeTab === 'ds' }" @click="activeTab = 'ds'">数据源接入 <span class="muted">{{ datasources.length }}</span></div>
         <div class="tab" :class="{ active: activeTab === 'ai' }" @click="activeTab = 'ai'">AI 辅助建模</div>
+        <div class="tab" :class="{ active: activeTab === 'versions' }" @click="activeTab = 'versions'">版本管理</div>
         <div class="tab" :class="{ active: activeTab === 'map' }" @click="activeTab = 'map'">字段映射 <span class="muted">{{ mappings.length }}</span></div>
         <div class="tab" :class="{ active: activeTab === 'task' }" @click="activeTab = 'task'">同步任务与日志 <span class="muted">{{ tasks.length }}</span></div>
       </div>
 
       <div style="padding: 14px 16px">
-        <!-- AI 辅助建模标签页：按业务描述建模 + 从数据源建模，生成 TBox 草稿并跳转版本管理发布 -->
+        <!-- AI 辅助建模标签页：按业务描述建模 + 从数据源建模，生成 TBox 草稿后切到版本管理发布 -->
         <template v-if="activeTab === 'ai'">
           <AiModeling @saved="goVersions" />
+        </template>
+
+        <!-- 版本管理标签页：发布 TBox 版本、查看改动、回滚与新建版本 -->
+        <template v-if="activeTab === 'versions'">
+          <VersionManagement @go-map="goMap" />
         </template>
 
         <!-- 数据源接入标签页：数据源列表，支持测试连接（真实探测）、编辑、删除 -->
@@ -406,6 +412,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SourceSettings from '../components/auto/SourceSettings.vue'
 import AiModeling from '../components/auto/AiModeling.vue'
+import VersionManagement from '../components/auto/VersionManagement.vue'
 import { useAuthStore } from '../stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Modal from '../components/Modal.vue'
@@ -419,18 +426,24 @@ const auth = useAuthStore()
 const loading = ref(true)
 /** 弹窗表单提交中标记 */
 const busy = ref(false)
-/** 当前激活标签页：ds（数据源接入）/ ai（AI 辅助建模）/ map（字段映射）/ task（同步任务与日志） */
+/** 当前激活标签页：ds（数据源接入）/ ai（AI 辅助建模）/ versions（版本管理）/ map（字段映射）/ task（同步任务与日志） */
 const initialTab = String(route.query.tab || 'ds')
-const activeTab = ref(['ds', 'ai', 'map', 'task'].includes(initialTab) ? initialTab : 'ds')
+const activeTab = ref(['ds', 'ai', 'versions', 'map', 'task'].includes(initialTab) ? initialTab : 'ds')
 watch(() => route.query.tab, (tab) => {
   const value = String(tab || '')
-  if (['ds', 'ai', 'map', 'task'].includes(value)) activeTab.value = value
+  if (['ds', 'ai', 'versions', 'map', 'task'].includes(value)) activeTab.value = value
 })
 /**
- * 从数据源建模加入草稿后跳转到本体模型构建的版本管理页，发布 TBox 后再回来配置 ABox。
+ * 从数据源建模审核加入草稿后切到本页「版本管理」发布 TBox，不再跳回本体模型构建页。
  */
 async function goVersions() {
-  await router.push({ path: '/ontology', query: { tab: 'versions' } })
+  activeTab.value = 'versions'
+  await router.replace({ path: '/data-modeling', query: { tab: 'versions' } })
+}
+/** 版本发布后切到字段映射页签，继续配置 ABox 同步。 */
+async function goMap() {
+  activeTab.value = 'map'
+  await router.replace({ path: '/data-modeling', query: { tab: 'map' } })
 }
 
 /**
