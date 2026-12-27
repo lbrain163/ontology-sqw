@@ -411,19 +411,23 @@
         </div>
         <div class="field">
           <label>本体关系 *</label>
-          <select v-model="relForm.relationKey">
+          <select v-model="relForm.relationKey" @change="onRelRelationChange">
             <option value="">请选择</option>
             <option v-for="r in relations" :key="r.relationKey" :value="r.relationKey">
               {{ r.name }}（{{ r.relationKey }}）：{{ typeName(r.subject) }} → {{ typeName(r.object) }}
             </option>
           </select>
+          <!-- 选择关系后明确展示要求的起点/终点对象类型，并说明下方映射已联动过滤 -->
+          <div v-if="relRelation" class="fs12 muted" style="margin-top: 4px">
+            要求起点：{{ typeName(relRelation.subject) }}，终点：{{ typeName(relRelation.object) }}；下方仅展示类型匹配的字段映射
+          </div>
         </div>
         <div class="field"><label>状态</label><select v-model="relForm.status"><option>启用</option><option>停用</option></select></div>
         <div class="field">
           <label>起点字段映射 *</label>
           <select v-model.number="relForm.subjectMappingId" @change="loadRelColumns('subject')">
-            <option :value="0">请选择</option>
-            <option v-for="m in relDsMappings" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
+            <option :value="0">{{ relForm.relationKey ? (relSubjectOptions.length ? '请选择' : '暂无匹配的字段映射') : '请先选择本体关系' }}</option>
+            <option v-for="m in relSubjectOptions" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
           </select>
         </div>
         <div class="field">
@@ -436,8 +440,8 @@
         <div class="field">
           <label>终点字段映射 *</label>
           <select v-model.number="relForm.objectMappingId" @change="loadRelColumns('object')">
-            <option :value="0">请选择</option>
-            <option v-for="m in relDsMappings" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
+            <option :value="0">{{ relForm.relationKey ? (relObjectOptions.length ? '请选择' : '暂无匹配的字段映射') : '请先选择本体关系' }}</option>
+            <option v-for="m in relObjectOptions" :key="m.id" :value="m.id">{{ m.name }}（{{ m.target }}）</option>
           </select>
         </div>
         <div class="field">
@@ -961,9 +965,78 @@ const relSubjectColumns = ref<string[]>([])
 const relObjectColumns = ref<string[]>([])
 /** 当前关系映射弹窗所选数据源下的字段映射列表 */
 const relDsMappings = computed(() => mappings.value.filter((m: any) => Number(m.dsId) === Number(relForm.dsId)))
+/** 当前选中的本体关系定义（用于读取 subject/object 类型并联动过滤字段映射） */
+const relRelation = computed(() => relations.value.find((r: any) => r.relationKey === relForm.relationKey) || null)
 
 /**
- * 关系映射弹窗切换数据源时清空已选映射与关联字段，避免跨数据源残留。
+ * 判断字段映射的目标对象类型是否兼容关系要求类型（精确匹配或通过父类型继承匹配）。
+ * @param actual   字段映射的目标对象类型
+ * @param expected 本体关系要求的起点/终点对象类型
+ */
+function isRelTypeCompatible(actual: string, expected: string): boolean {
+  if (!actual || !expected) return false
+  const seen = new Set<string>()
+  let current = actual
+  while (current && !seen.has(current)) {
+    if (current === expected) return true
+    seen.add(current)
+    const obj = objects.value.find((o: any) => o.code === current)
+    current = obj?.parent || obj?.parentCode || ''
+  }
+  return false
+}
+
+/** 起点字段映射候选：仅展示目标对象类型与关系 subject 兼容的映射 */
+const relSubjectOptions = computed(() => {
+  if (!relRelation.value) return []
+  return relDsMappings.value.filter((m: any) => isRelTypeCompatible(m.target, relRelation.value.subject))
+})
+
+/** 终点字段映射候选：仅展示目标对象类型与关系 object 兼容的映射 */
+const relObjectOptions = computed(() => {
+  if (!relRelation.value) return []
+  return relDsMappings.value.filter((m: any) => isRelTypeCompatible(m.target, relRelation.value.object))
+})
+
+/**
+ * 关系或数据源变化后，检查已选起点/终点字段映射是否仍与关系要求类型兼容；
+ * 不兼容时自动切换为当前候选中的第一个映射（没有候选则清空），并重新加载关联字段候选。
+ */
+function ensureRelMappingsCompatible() {
+  if (!relRelation.value) return
+  const subjectValid = relSubjectOptions.value.some((m: any) => Number(m.id) === Number(relForm.subjectMappingId))
+  if (!subjectValid) {
+    const next = relSubjectOptions.value[0]
+    relForm.subjectMappingId = next ? Number(next.id) : 0
+    relForm.subjectColumn = ''
+    relSubjectColumns.value = []
+    if (next) loadRelColumns('subject')
+  }
+  const objectValid = relObjectOptions.value.some((m: any) => Number(m.id) === Number(relForm.objectMappingId))
+  if (!objectValid) {
+    const next = relObjectOptions.value[0]
+    relForm.objectMappingId = next ? Number(next.id) : 0
+    relForm.objectColumn = ''
+    relObjectColumns.value = []
+    if (next) loadRelColumns('object')
+  }
+}
+
+/**
+ * 切换本体关系时，按关系的 subject/object 类型自动联动起点/终点字段映射与关联字段候选。
+ */
+function onRelRelationChange() {
+  relForm.subjectMappingId = 0
+  relForm.subjectColumn = ''
+  relForm.objectMappingId = 0
+  relForm.objectColumn = ''
+  relSubjectColumns.value = []
+  relObjectColumns.value = []
+  ensureRelMappingsCompatible()
+}
+
+/**
+ * 关系映射弹窗切换数据源时清空已选映射与关联字段，避免跨数据源残留；若已选关系则自动匹配新数据源下的映射。
  */
 function onRelDsChange() {
   relForm.subjectMappingId = 0
@@ -972,6 +1045,7 @@ function onRelDsChange() {
   relForm.objectColumn = ''
   relSubjectColumns.value = []
   relObjectColumns.value = []
+  ensureRelMappingsCompatible()
 }
 
 /**
