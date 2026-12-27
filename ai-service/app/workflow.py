@@ -513,7 +513,7 @@ class WorkflowRunner:
                 parts.append("规则：" + "；".join(rule_names))
             lines.append("；".join(parts))
             count += 1
-        # 勾选对象类型后的全量实例统计：即使实例列表只返回前 12 条，模型仍能准确回答“一共多少个”
+        # 勾选对象类型后的全量实例统计：即使实例列表只注入前若干条明细，模型仍能准确回答“一共多少个”
         scope_counts = out.get("scopeCounts") if isinstance(out, dict) else []
         count_parts: List[str] = []
         for item in (scope_counts or [])[:8]:
@@ -537,10 +537,15 @@ class WorkflowRunner:
         if instance_total:
             lines.append(f"所选范围实例总数：{instance_total}")
             count += 1
-        # 实例：最多展示 12 个，附带属性键值与是否直接命中标记；
+        # 实例明细注入上限：一次最多向 Prompt 注入 50 个实例的属性键值。
+        # 上限与后端 limit 的最大值（50）保持一致，避免后端已返回但这里又被截掉一半，
+        # 造成“后端查到几十个、模型只看到十个”的口径偏差。
+        instance_detail_limit = 50
+        # 实例：最多展示 50 个，附带属性键值与是否直接命中标记；
         # 动态检索会把邻近关联实例一并返回（matched=false），用于回答“关联到哪张工单/订单”类问题。
         node_labels: Dict[str, str] = {}
-        for node in (nodes or [])[:12]:
+        shown_instances = 0
+        for node in (nodes or [])[:instance_detail_limit]:
             if not isinstance(node, dict):
                 continue
             uri = str(node.get("nodeUri") or node.get("id") or "")
@@ -573,6 +578,17 @@ class WorkflowRunner:
             if node.get("matched") is False:
                 parts.append("（关联实例）")
             lines.append("；".join(parts))
+            count += 1
+            shown_instances += 1
+        # 明细条数说明：实例数量超过注入上限时，明确告知模型这次只给了前 N 条，
+        # 要求回答中说明“共 X 个、以下为前 N 条明细”，避免模型把样本条数误当成全部明细或总量。
+        total_instances = len(nodes or [])
+        if total_instances > shown_instances:
+            lines.append(
+                f"明细条数：本次仅提供前 {shown_instances} 条实例明细（检索到 {total_instances} 条，"
+                f"所选范围总数见上方统计）。回答时须写明“共 X 个，以下为前 {shown_instances} 条明细”，"
+                "不要声称已列出全部实例。"
+            )
             count += 1
         # 实例关系：最多展示 20 条边，格式“源实例 -[关系名]-> 目标实例”
         for edge in (edges or [])[:20]:
@@ -1242,15 +1258,17 @@ class WorkflowRunner:
                     raise AIError(ERR_WORKFLOW_FAILED, "本体图谱服务查询失败，请检查服务状态和查询范围。") from exc
                 except httpx.HTTPError as exc:
                     raise AIError(ERR_WORKFLOW_FAILED, "本体图谱服务暂不可用，请稍后重试。") from exc
-                graph = QuestionGraph(data, config.get("limit") or 20)
+                # 关联查询模式的实例上限：未配置时取 50，与 match 模式及后端上限保持一致
+                graph = QuestionGraph(data, config.get("limit") or 50)
                 output = graph.query(question, inputs.get("history"))
             elif mode in ("match", "structured", "object"):
                 # 关键词模板默认取工作流问题，支持 {{question}} / {{nodeId.field}} 变量
                 keyword = _render_template(str(config.get("keyword") or "{{question}}"), ctx).strip()
                 try:
-                    limit = int(config.get("limit") or 20)
+                    # 匹配模式实例上限默认 50（后端 limit 最大值），避免默认 20 条把设备清单截断
+                    limit = int(config.get("limit") or 50)
                 except (TypeError, ValueError):
-                    limit = 20
+                    limit = 50
                 limit = min(max(limit, 1), 50)
                 try:
                     data = await self._call_backend(

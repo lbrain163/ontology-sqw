@@ -114,7 +114,7 @@ public class DynamicOntologyService {
      *
      * @param tenant 租户标识（决定读取哪个租户的 ABox 实例图）
      * @param body   请求体：objectTypes（数组或逗号字符串，可选）、objectType（旧参数）、
-     *               keyword（问题/关键词，通常为渲染后的 {{question}}）、limit（1~50，默认 20）
+     *               keyword（问题/关键词，通常为渲染后的 {{question}}）、limit（1~50，默认 50）
      * @return 统一结果 Map：objectType、selectedObjectTypes、keyword、matchedTerms、
      *         objectTypes（元数据）、nodes（实例+属性）、edges（实例关系）、count
      */
@@ -126,8 +126,9 @@ public class DynamicOntologyService {
         // 1. 解析请求参数（保持与旧接口完全兼容）
         String objectType = JsonUtil.str(body, "objectType").trim();
         String keyword = JsonUtil.str(body, "keyword").trim();
-        // limit 限制在 [1, 50] 区间，默认 20
-        int limit = Math.min(Math.max(JsonUtil.intVal(body, "limit", 20), 1), 50);
+        // limit 限制在 [1, 50] 区间，默认 50：与 AI 侧实例明细注入上限保持一致，
+        // 避免默认 20 条让模型只看到部分设备明细、误答“只有 10/20 个设备”
+        int limit = Math.min(Math.max(JsonUtil.intVal(body, "limit", 50), 1), 50);
         // 解析对象类型编码列表：支持 objectTypes 数组 / 逗号字符串，兼容旧参数 objectType
         List<String> typeCodes = parseTypes(body.get("objectTypes"));
         // explicitTypes=true 表示调用方显式勾选了本体对象类型（工作流“本体匹配”节点）
