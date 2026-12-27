@@ -4,11 +4,13 @@ import com.ontology.platform.common.BusinessException;
 import com.ontology.platform.common.ContextUtil;
 import com.ontology.platform.common.JsonUtil;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -23,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * 对外开放 API Key 管理与校验服务。
@@ -52,6 +55,10 @@ public class OpenApiKeyService {
     private static final Set<String> TARGET_TYPES = Set.of("agent", "app", "workflow");
     /** 安全随机数生成器，用于生成不可预测的密钥正文。 */
     private static final SecureRandom RANDOM = new SecureRandom();
+    /** 仅在服务端配置的能源门户凭据。独立于可在平台签发、绑定单个目标的密钥。 */
+    private static final Map<String, Object> ENERGY_KEY = Map.of(
+            "id", "energy", "name", "能源门户", "tenant_id", "default", "target_type", "energy");
+    private final byte[] energyKeyDigest;
 
     /** JDBC 模板，用于读写 app_api_key 及校验绑定目标是否存在。 */
     private final JdbcTemplate jdbc;
@@ -63,10 +70,20 @@ public class OpenApiKeyService {
      *
      * @param jdbc         JDBC 模板
      * @param auditService 审计服务
+     * @param energyKey 服务端随机密钥，未配置或不足 32 位时关闭门户访问
      */
-    public OpenApiKeyService(JdbcTemplate jdbc, AuditService auditService) {
+    public OpenApiKeyService(JdbcTemplate jdbc, AuditService auditService,
+                             @Value("${ENERGY_OPEN_API_KEY:}") String energyKey) {
         this.jdbc = jdbc;
         this.auditService = auditService;
+        this.energyKeyDigest = energyKey.matches("[!-~]{32,}")
+                ? sha256Hex(energyKey).getBytes(StandardCharsets.US_ASCII) : null;
+    }
+
+    /** 管理页只显示是否启用，不提供前缀、摘要或明文。 */
+    public boolean energyKeyEnabled() {
+        requireKeyAdmin();
+        return energyKeyDigest != null;
     }
 
     /**
@@ -258,7 +275,11 @@ public class OpenApiKeyService {
             throw new BusinessException(40101, "缺少 API Key（请使用 Authorization: Bearer <key> 或 X-API-Key 请求头）", 401);
         }
         // 2. 按摘要查库；查不到统一提示无效，避免泄露密钥是否存在
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM app_api_key WHERE key_hash = ?", sha256Hex(token));
+        String hash = sha256Hex(token);
+        if (energyKeyDigest != null && MessageDigest.isEqual(energyKeyDigest, hash.getBytes(StandardCharsets.US_ASCII))) {
+            return ENERGY_KEY;
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM app_api_key WHERE key_hash = ?", hash);
         if (rows.isEmpty()) {
             throw new BusinessException(40101, "API Key 无效", 401);
         }
@@ -288,6 +309,13 @@ public class OpenApiKeyService {
      * @throws BusinessException 40300（越权访问其他目标）
      */
     public void verifyTarget(Map<String, Object> key, String targetType, long targetId) {
+        if (isEnergyKey(key) && "agent".equals(targetType) && targetId > 0) {
+            if (jdbc.queryForList("SELECT a.id FROM biz_agent a WHERE a.id = ? AND " +
+                    OpenAgentService.AVAILABLE_AGENT, targetId).isEmpty()) {
+                throw new BusinessException(43206, "业务智能体不存在或不可用", 404);
+            }
+            return;
+        }
         String boundType = String.valueOf(key.get("target_type"));
         long boundId = key.get("target_id") instanceof Number n ? n.longValue() : 0L;
         if (!targetType.equals(boundType) || boundId <= 0 || boundId != targetId) {
@@ -320,19 +348,63 @@ public class OpenApiKeyService {
      * @param key     已鉴权的密钥数据行
      */
     public void applyContext(HttpServletRequest request, Map<String, Object> key) {
-        String tenantId = String.valueOf(key.get("tenant_id") == null ? "default" : key.get("tenant_id"));
         String createdBy = key.get("created_by") == null ? "" : String.valueOf(key.get("created_by")).trim();
         // 创建人缺失或非数字时回退为 0，保证 ai-service 关联查询的 isdigit 校验通过
         if (!createdBy.matches("\\d+")) {
             createdBy = "0";
         }
-        request.setAttribute("tenantId", tenantId);
+        if (isEnergyKey(key)) {
+            String client = request.getHeader("X-Energy-Client");
+            if (client == null || !client.matches("[0-9a-f]{64}")) {
+                throw new BusinessException(40000, "缺少或无效的 X-Energy-Client");
+            }
+            // 数字串兼容工作流关联查询。固定高位使其超出平台 BIGINT 用户的取值范围，
+            // 同时可放入现有 VARCHAR(64)，不把原始客户端标识写入会话或审计日志。
+            createdBy = new BigInteger("1" + sha256Hex("energy:" + client).substring(0, 48), 16).toString();
+            request.setAttribute("energyClient", true);
+        }
+        applyPrincipal(request, key, createdBy);
+    }
+
+    private void applyPrincipal(HttpServletRequest request, Map<String, Object> key, String createdBy) {
+        request.setAttribute("tenantId", key.get("tenant_id") == null ? "default" : key.get("tenant_id"));
         request.setAttribute("userId", createdBy);
         request.setAttribute("username", "API Key:" + key.get("name"));
         request.setAttribute("roleCode", "open_api");
         // 数据范围沿用创建人的口径；外部密钥只在绑定的目标内使用，不提供范围收窄配置
         request.setAttribute("dataScope", "全部数据");
-        request.setAttribute("traceId", "open-" + System.currentTimeMillis());
+        request.setAttribute("traceId", "open-" + UUID.randomUUID());
+    }
+
+    /** 只有服务端凭据经过摘要比对后才能获得该身份，数据库密钥不能提升为门户密钥。 */
+    public static boolean isEnergyKey(Map<String, Object> key) {
+        return key == ENERGY_KEY;
+    }
+
+    /** 门户可以浏览完整目录，单智能体密钥只能查看自身卡片。无需浏览器标识。 */
+    public Long agentCatalogScope(HttpServletRequest request) {
+        Map<String, Object> key = authenticate(request);
+        Long agentId = null;
+        if (isEnergyKey(key)) {
+            applyPrincipal(request, key, "0");
+        } else {
+            agentId = JsonUtil.lng(key, "target_id", 0);
+            verifyTarget(key, "agent", agentId);
+            applyContext(request, key);
+        }
+        logCall(key, "/open/v1/agents", "");
+        return agentId;
+    }
+
+    /** 门户专用接口统一鉴权。代理在服务端生成并覆盖客户端标识，不能透传浏览器自定义请求头。 */
+    public String requireEnergyClient(HttpServletRequest request) {
+        Map<String, Object> key = authenticate(request);
+        if (!isEnergyKey(key)) {
+            throw new BusinessException(40300, "该 API Key 未授权访问此接口", 403);
+        }
+        applyContext(request, key);
+        logCall(key, request.getRequestURI(), "");
+        return request.getHeader("X-Energy-Client");
     }
 
     /**

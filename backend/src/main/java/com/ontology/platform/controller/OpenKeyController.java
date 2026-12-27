@@ -42,6 +42,11 @@ public class OpenKeyController {
         this.openApiKeyService = openApiKeyService;
     }
 
+    @GetMapping("/energy/status")
+    public ApiResponse<Map<String, Boolean>> energyStatus() {
+        return ApiResponse.ok(Map.of("enabled", openApiKeyService.energyKeyEnabled()));
+    }
+
     /**
      * 查询 API Key 列表（脱敏视图）。
      *

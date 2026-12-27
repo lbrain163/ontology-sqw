@@ -1451,8 +1451,12 @@ public class AgentService {
         // 两者的区别：绑定模式下保留应用 agentType/agentId 作为会话归属，同时强制使用被绑定智能体的提示词与运行时配置。
         long loadedBizAgentId = "biz".equals(agentType) && agentId > 0 ? agentId : boundAgentId;
         if (loadedBizAgentId > 0) {
-            List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM biz_agent WHERE id = ?", loadedBizAgentId);
-            if (rows.isEmpty() && (managed || boundAgentMode)) {
+            // SSE 异步执行前智能体可能已经下线或删除，门户请求不允许回退为无绑定的通用对话。
+            boolean energy = OpenAgentService.energyClient();
+            String agentSql = energy ? "SELECT a.* FROM biz_agent a WHERE a.id = ? AND " + OpenAgentService.AVAILABLE_AGENT
+                    : "SELECT * FROM biz_agent WHERE id = ?";
+            List<Map<String, Object>> rows = jdbc.queryForList(agentSql, loadedBizAgentId);
+            if (rows.isEmpty() && (managed || boundAgentMode || energy)) {
                 // 托管模式或应用绑定模式下，业务智能体不存在必须显式报错，不能静默退回应用配置
                 throw new BusinessException(43206, boundAgentMode ? "应用绑定的业务智能体不存在或已被删除" : "业务智能体不存在");
             }
@@ -1788,6 +1792,7 @@ public class AgentService {
                                 ? assistantReasoning.toString() : String.valueOf(obj.get("reasoning"));
                         updateAssistantMessage(aid, content, reasoning, toolSummary, skills, finalModel, finalTraceId, "");
                         endHandled.set(true);
+                        if (OpenAgentService.energyClient()) obj.put("content", content);
                         if (managed) obj.put("toolCalls", toolSummary);
                         obj.put("sessionId", sid);
                         obj.put("messageId", aid);
@@ -1815,7 +1820,7 @@ public class AgentService {
             }
         };
 
-        aiClient.streamSse("/api/ai/agent/chat", payload, out, handler);
+        aiClient.streamSse("/api/ai/agent/chat", payload, out, OpenAgentService.externalEvents(handler));
         // 兜底：流结束但未收到 end/error 事件时，用已累积内容更新占位 assistant 消息
         if (!endHandled.get() && !errorHandled.get()) {
             updateAssistantMessage(assistantMsgId, assistantContent.toString(), assistantReasoning.toString(), toolSummary,
@@ -2143,7 +2148,7 @@ public class AgentService {
             }
         };
 
-        aiClient.streamSse("/api/ai/workflow/run", payload, out, handler);
+        aiClient.streamSse("/api/ai/workflow/run", payload, out, OpenAgentService.externalEvents(handler));
         // 兜底：流结束但未收到 end/error 事件，按连接中断失败处理
         if (!endHandled.get() && !errorHandled.get()) {
             String msg = "编排未返回结束事件，可能 AI 服务连接中断";

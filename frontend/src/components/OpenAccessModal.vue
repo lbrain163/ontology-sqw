@@ -19,6 +19,11 @@
       </div>
     </div>
 
+    <div v-if="targetType === 'agent'" class="mb14 fs12 muted">
+      <span class="tag" :class="energyEnabled ? 'green' : 'gray'">能源管家 · {{ energyEnabled === null ? '状态未知' : energyEnabled ? '默认接入已启用' : '默认接入未启用' }}</span>
+      运行中的已发布智能体由服务端统一授权，可通过 <span class="mono">GET /open/v1/agents</span> 查询。下方仅管理单独签发的密钥。
+    </div>
+
     <!-- 新建密钥表单：名称 + 有效期 -->
     <div class="row wrap mb14" style="gap: 8px; align-items: flex-end">
       <div class="field" style="margin-bottom: 0; min-width: 200px">
@@ -74,7 +79,7 @@
             </td>
           </tr>
           <tr v-if="!keys.length">
-            <td colspan="7"><div class="empty">{{ loading ? '加载中...' : '尚未签发 API Key' }}</div></td>
+            <td colspan="7"><div class="empty">{{ loading ? '加载中...' : '尚未单独签发 API Key' }}</div></td>
           </tr>
         </tbody>
       </table>
@@ -117,6 +122,7 @@ const emit = defineEmits(['update:modelValue'])
 
 /** 当前目标的密钥列表 */
 const keys = ref<any[]>([])
+const energyEnabled = ref<boolean | null>(null)
 /** 列表加载中标记 */
 const loading = ref(false)
 /** 创建 / 变更提交中标记 */
@@ -153,6 +159,10 @@ async function loadKeys() {
   if (props.targetType === 'workflow' ? !props.targetKey : !props.targetId) return
   loading.value = true
   try {
+    if (props.targetType === 'agent') {
+      energyEnabled.value = await http.get<{ enabled: boolean }>('/api/open/keys/energy/status')
+        .then(status => status.enabled).catch(() => null)
+    }
     const params: Record<string, any> = { targetType: props.targetType }
     if (props.targetId > 0) params.targetId = props.targetId
     const list: any[] = (await http.get('/api/open/keys', params)) || []
