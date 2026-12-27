@@ -133,6 +133,9 @@ public class OpenApiController {
             Map<String, Object> key = openApiKeyService.authenticate(request);
             openApiKeyService.verifyTarget(key, "app", id);
             openApiKeyService.applyContext(request, key);
+            // 在建立 SSE 之前预检应用存在性、累计配额与分钟限流：
+            // 超限时直接返回标准 JSON 4xx（429），而不是 HTTP 200 的 SSE error 事件，便于外部系统处理。
+            appService.precheckChat(id);
             openApiKeyService.logCall(key, "/open/v1/apps/" + id + "/chat", "appId=" + id);
         } catch (BusinessException e) {
             return errorResponse(e);

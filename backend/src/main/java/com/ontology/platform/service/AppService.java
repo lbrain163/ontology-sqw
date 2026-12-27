@@ -12,10 +12,13 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 应用中心服务：管理本体应用、场景配置、本体 API，提供 DSL 编译与设备告警智能研判能力。
@@ -52,23 +55,34 @@ public class AppService {
     private final AuditService auditService;
     /** AI 服务客户端，用于告警研判与知识召回等 JSON 接口调用。 */
     private final AiServiceClient aiClient;
+    /** 公开沙箱配置：决定应用对话是否走托管问答模式。 */
     private final PublicSandbox sandbox;
+    /** 工作流服务：保存应用时校验绑定的工作流定义与已发布版本，并回填解析后的版本信息。 */
+    private final WorkflowService workflowService;
+    /**
+     * 应用分钟级滑动窗口限流表：key=应用 ID，value=最近 60 秒内已接受请求的时间戳队列（毫秒）。
+     * <p>单机内存实现，配合数据库 quota_limit 总配额；应用多实例部署时可进一步替换为 Redis 令牌桶。</p>
+     */
+    private final ConcurrentHashMap<Long, Deque<Long>> rateWindows = new ConcurrentHashMap<>();
 
     /**
      * 构造应用中心服务。
      *
-     * @param jdbc         JDBC 模板
-     * @param agentService 智能体服务
-     * @param auditService 审计服务
-     * @param aiClient     AI 服务客户端
+     * @param jdbc          JDBC 模板
+     * @param agentService  智能体服务
+     * @param auditService  审计服务
+     * @param aiClient      AI 服务客户端
+     * @param sandbox       公开沙箱配置
+     * @param workflowService 工作流服务（应用绑定工作流版本时用于校验）
      */
     public AppService(JdbcTemplate jdbc, AgentService agentService, AuditService auditService,
-                      AiServiceClient aiClient, PublicSandbox sandbox) {
+                      AiServiceClient aiClient, PublicSandbox sandbox, WorkflowService workflowService) {
         this.jdbc = jdbc;
         this.agentService = agentService;
         this.auditService = auditService;
         this.aiClient = aiClient;
         this.sandbox = sandbox;
+        this.workflowService = workflowService;
     }
 
     // ==================== 本体应用 ====================
@@ -96,7 +110,13 @@ public class AppService {
             m.put("icon", r.get("icon"));
             m.put("kind", r.get("kind"));
             m.put("prompt", r.get("prompt"));
-            // config_json 反序列化为结构化 Map 返回
+            // 应用级配额/限流字段：0 表示不限制；quotaRemaining=-1 表示不限，>=0 表示剩余可用次数
+            int quotaLimit = safeInt(r.get("quota_limit"));
+            int callCount = safeInt(r.get("call_count"));
+            m.put("quotaLimit", quotaLimit);
+            m.put("rateLimitPerMin", safeInt(r.get("rate_limit_per_min")));
+            m.put("quotaRemaining", quotaLimit <= 0 ? -1 : Math.max(0, quotaLimit - callCount));
+            // config_json 反序列化为结构化 Map 返回（其中可包含 agentId 或 workflowDefId/workflowVersionId 绑定）
             m.put("config", JsonUtil.parseMap(String.valueOf(r.get("config_json") == null ? "" : r.get("config_json"))));
             result.add(m);
         }
@@ -107,13 +127,19 @@ public class AppService {
      * 新建或更新本体应用。
      * <p>
      * 校验应用名称非空；未提供 icon 时取名称首字符，未提供 prompt 时使用默认业务助手提示词。
+     * 绑定能力：{@code config} 中可配置 {@code agentId}（绑定业务智能体）或
+     * {@code workflowDefId + workflowVersionId}（绑定已发布工作流版本），保存时由
+     * {@link #validateBindingConfig(Map)} 校验存在性与发布状态，并规范化版本号后写回 config_json。
+     * 配额：{@code quotaLimit} 为累计调用配额、{@code rateLimitPerMin} 为每分钟限流，0 表示不限，禁止负数。
      * 更新场景：{@code config_json} 使用 {@code COALESCE(?, config_json)}，即未传 config 时保留原配置；
-     * 新建场景：call_count 初始化为 0。
+     * 配额字段未传时以 COALESCE 保留原值；新建场景：call_count 初始化为 0，配额默认 0（不限）。
      * 副作用：写入/更新 {@code app_def} 表，并记录审计日志“新建/更新本体应用”。
-     * 异常：{@link BusinessException}——48000（应用名称为空）。
+     * 异常：{@link BusinessException}——48000（应用名称为空）、48004/48005（绑定配置非法）、
+     * 48008（配额或限流为负数）。
      *
      * @param id   应用 ID；大于 0 表示更新，否则为新建
-     * @param body 应用信息体：name、category、desc/description、status、icon、kind、prompt、config
+     * @param body 应用信息体：name、category、desc/description、status、icon、kind、prompt、config、
+     *             quotaLimit、rateLimitPerMin
      * @return 按名称回查的应用视图；未查到返回空 Map
      */
     public Map<String, Object> saveApp(long id, Map<String, Object> body) {
@@ -127,17 +153,133 @@ public class AppService {
         String icon = JsonUtil.str(body, "icon", name.substring(0, 1));
         String kind = JsonUtil.str(body, "kind", "chat");
         String prompt = JsonUtil.str(body, "prompt", "你是能源运营业务应用助手，请结合本体与知识库回答业务问题。");
-        String configJson = body.get("config") == null ? null : JsonUtil.toJson(body.get("config"));
+        // 1. 绑定配置规范化：仅在请求显式携带 config 时校验，未携带（更新时保留原配置）则保持 COALESCE 语义
+        String configJson = null;
+        if (body.get("config") != null) {
+            Map<String, Object> normalized = validateBindingConfig(JsonUtil.asMap(body.get("config")));
+            configJson = JsonUtil.toJson(normalized);
+        }
+        // 2. 配额与限流参数校验：未传时使用 null 触发 SQL COALESCE 保留旧值；负数属于参数错误返回 400
+        Integer quotaLimit = body.containsKey("quotaLimit") ? JsonUtil.intVal(body, "quotaLimit", 0) : null;
+        Integer rateLimitPerMin = body.containsKey("rateLimitPerMin") ? JsonUtil.intVal(body, "rateLimitPerMin", 0) : null;
+        if (quotaLimit != null && quotaLimit < 0) {
+            throw new BusinessException(48008, "应用调用配额不能为负数", 400);
+        }
+        if (rateLimitPerMin != null && rateLimitPerMin < 0) {
+            throw new BusinessException(48008, "应用每分钟限流不能为负数", 400);
+        }
         if (id > 0) {
-            // 更新：config 为空时保留原 config_json
-            jdbc.update("UPDATE app_def SET name=?, category=?, description=?, status=?, icon=?, kind=?, prompt=?, config_json=COALESCE(?, config_json) WHERE id=?",
-                    name, category, desc, status, icon, kind, prompt, configJson, id);
+            // 更新：config 为空时保留原 config_json；配额/限流为空时保留原值
+            jdbc.update("UPDATE app_def SET name=?, category=?, description=?, status=?, icon=?, kind=?, prompt=?, " +
+                            "config_json=COALESCE(?, config_json), quota_limit=COALESCE(?, quota_limit), " +
+                            "rate_limit_per_min=COALESCE(?, rate_limit_per_min) WHERE id=?",
+                    name, category, desc, status, icon, kind, prompt, configJson, quotaLimit, rateLimitPerMin, id);
         } else {
-            jdbc.update("INSERT INTO app_def (name, category, description, status, call_count, icon, kind, prompt, config_json) VALUES (?,?,?,?,0,?,?,?,?)",
-                    name, category, desc, status, icon, kind, prompt, configJson);
+            // 新建：未传配额/限流默认 0 表示不限制
+            jdbc.update("INSERT INTO app_def (name, category, description, status, call_count, icon, kind, prompt, config_json, quota_limit, rate_limit_per_min) " +
+                            "VALUES (?,?,?,?,0,?,?,?,?,?,?)",
+                    name, category, desc, status, icon, kind, prompt, configJson,
+                    quotaLimit == null ? 0 : quotaLimit, rateLimitPerMin == null ? 0 : rateLimitPerMin);
         }
         auditService.log(id > 0 ? "更新本体应用" : "新建本体应用", name, "成功", category);
         return listApps().stream().filter(a -> name.equals(a.get("name"))).findFirst().orElse(new LinkedHashMap<>());
+    }
+
+    /**
+     * 校验并规范化应用绑定配置（包级可见便于单测）：
+     * <ul>
+     *   <li>{@code agentId}：绑定业务智能体，校验 biz_agent 存在且未停用；</li>
+     *   <li>{@code workflowDefId + workflowVersionId}：绑定已发布工作流版本，交由
+     *       {@link WorkflowService#bindingForSave(Long, Long)} 校验版本状态；未传版本号时自动绑定最新已发布版本；</li>
+     *   <li>两者互斥，同时配置直接返回 400；未绑定则移除所有绑定残留字段。</li>
+     * </ul>
+     *
+     * @param rawConfig 前端提交的 config 原始 Map（可为 null）
+     * @return 规范化后的新 Map（保留 spaceIds/tools/skills/model 等原有配置，并写入解析后的绑定字段）
+     */
+    Map<String, Object> validateBindingConfig(Map<String, Object> rawConfig) {
+        Map<String, Object> config = new LinkedHashMap<>();
+        if (rawConfig != null) {
+            config.putAll(rawConfig);
+        }
+        // 1. 解析绑定字段（兼容数字与数字字符串；非法格式返回 400）
+        long agentId = configLong(config, "agentId");
+        long workflowDefId = configLong(config, "workflowDefId");
+        long workflowVersionId = configLong(config, "workflowVersionId");
+        if (agentId < 0 || workflowDefId < 0 || workflowVersionId < 0) {
+            throw new BusinessException(48004, "应用绑定配置中的 ID 不能为负数", 400);
+        }
+        if (agentId > 0 && workflowDefId > 0) {
+            throw new BusinessException(48004, "应用只能绑定一个业务智能体或一个工作流版本，不能同时配置", 400);
+        }
+        if (workflowDefId <= 0 && workflowVersionId > 0) {
+            throw new BusinessException(48005, "绑定的工作流版本缺少对应的工作流定义", 400);
+        }
+        if (agentId > 0) {
+            // 2. 绑定业务智能体：校验存在且未停用，避免保存成功后运行时才发现不可用
+            List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT id, name, status FROM biz_agent WHERE id = ?", agentId);
+            if (rows.isEmpty()) {
+                throw new BusinessException(48004, "绑定的业务智能体不存在：" + agentId, 404);
+            }
+            if ("停用".equals(JsonUtil.str(rows.get(0), "status"))) {
+                throw new BusinessException(48004, "绑定的业务智能体已停用：" + JsonUtil.str(rows.get(0), "name"), 409);
+            }
+            // 清空可能残留的工作流绑定字段，只保留 agentId
+            config.remove("workflowDefId");
+            config.remove("workflowVersionId");
+            config.remove("workflowVersion");
+            config.put("agentId", agentId);
+            return config;
+        }
+        if (workflowDefId > 0) {
+            // 3. 绑定工作流发布版本：交给 WorkflowService 绑定校验（要求目标版本 status=已发布），未传版本时取最新已发布版本
+            Long requestedVersion = workflowVersionId > 0 ? workflowVersionId : null;
+            WorkflowService.Binding binding = workflowService.bindingForSave(workflowDefId, requestedVersion);
+            config.remove("agentId");
+            config.put("workflowDefId", binding.defId());
+            config.put("workflowVersionId", binding.versionId());
+            config.put("workflowVersion", binding.version());
+            return config;
+        }
+        // 4. 不绑定任何能力：清理残留绑定字段，保留原应用自身配置
+        config.remove("agentId");
+        config.remove("workflowDefId");
+        config.remove("workflowVersionId");
+        config.remove("workflowVersion");
+        return config;
+    }
+
+    /** 从 config Map 中解析 long 型 ID：兼容数字/字符串，空值与 0 返回 0，非法文本返回 400。 */
+    private long configLong(Map<String, Object> config, String key) {
+        Object raw = config.get(key);
+        if (raw == null) {
+            return 0L;
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty() || "null".equalsIgnoreCase(text)) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException exc) {
+            throw new BusinessException(48004, "应用绑定配置格式不正确：" + key + " 应为数字", 400);
+        }
+    }
+
+    /** 安全读取 int 值：null/非法返回 0，用于配额/限流等可选字段。 */
+    private int safeInt(Object raw) {
+        if (raw instanceof Number number) {
+            return number.intValue();
+        }
+        if (raw == null) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(String.valueOf(raw).trim());
+        } catch (Exception exc) {
+            return 0;
+        }
     }
 
     /**
@@ -153,17 +295,27 @@ public class AppService {
     }
 
     /**
-     * 本体应用流式对话入口：将请求转发给通用智能体对话服务。
+     * 本体应用流式对话入口：将请求转发给通用智能体对话服务，并按应用配置绑定业务智能体或工作流版本。
      * <p>
-     * 处理流程：按 appId 查询 {@code app_def}（不存在抛 48001）；解析应用 {@code config_json}；
-     * 在原请求体基础上注入 {@code agentType="app"}、{@code agentId}、{@code agentName}、{@code config}；
-     * 若请求未显式提供 systemPrompt 则使用应用配置的 {@code prompt}；随后累加 {@code app_def.call_count}
-     * 并委托 {@link AgentService#chatStream} 执行 SSE 对话（会话/消息持久化、工具/技能/MCP 传递均在其中完成）。
+     * 处理流程：
+     * <ol>
+     *   <li>按 appId 查询 {@code app_def}（不存在抛 48001）；</li>
+     *   <li>先校验应用级配额与分钟限流（超限抛 48006/48007，HTTP 429），校验通过才记录本次请求；</li>
+     *   <li>解析应用 {@code config_json}：若配置了 {@code agentId}，在请求体注入服务端字段
+     *       {@code boundAgentId}，由 AgentService 加载被绑定业务智能体的提示词/工具/Skill/知识空间与实际发布的工作流绑定
+     *       （会话仍归属应用，便于应用侧查看历史）；若配置了 {@code workflowDefId + workflowVersionId}，
+     *       注入 {@code boundWorkflowDefId/boundWorkflowVersionId}，由 AgentService 直接按该发布版本执行编排；</li>
+     *   <li>未绑定能力的普通应用保持原有行为：注入 {@code agentType="app"}、{@code agentId}、{@code agentName}、{@code config}，
+     *       并在请求未显式给出 systemPrompt 时使用应用 {@code prompt}；</li>
+     *   <li>调用次数 +1 后委托 {@link AgentService#chatStream} 执行 SSE 对话。</li>
+     * </ol>
+     * 安全说明：{@code boundAgentId/boundWorkflowDefId/boundWorkflowVersionId} 由 AppService 根据数据库中的应用配置写入，
+     * 覆盖请求体中任何同名字段，外部调用方无法通过 body 伪造绑定目标。
      * <p>
-     * 副作用：更新 {@code app_def.call_count}；通过 AgentService 间接写入 {@code agent_session}、
+     * 副作用：更新 {@code app_def.call_count}、记录内存限流窗口；通过 AgentService 间接写入 {@code agent_session}、
      * {@code agent_message}、{@code agent_tool_call}、{@code agent_skill_hit}、{@code audit_log}，
      * 并调用 ai-service {@code /api/ai/agent/chat}（或编排型走 {@code /api/ai/workflow/run}）。
-     * 异常：{@link BusinessException}——48001（应用不存在）。
+     * 异常：{@link BusinessException}——48001（应用不存在）、48006（配额用尽）、48007（触发限流）。
      *
      * @param appId 应用 ID
      * @param body  前端对话请求体（question、sessionId、history 等）
@@ -175,20 +327,121 @@ public class AppService {
             throw new BusinessException(48001, "应用不存在");
         }
         Map<String, Object> app = rows.get(0);
+        // 1. 应用层统一配额与限流：累计调用配额（quota_limit）与每分钟滑动窗口（rate_limit_per_min），
+        //    校验通过后立即占用本次分钟窗口额度；配额计数在下方与 call_count 自增统一生效。
+        checkQuota(appId, app);
+        checkRateLimit(appId, app, true);
         Map<String, Object> config = JsonUtil.parseMap(String.valueOf(app.get("config_json") == null ? "" : app.get("config_json")));
-        // 在请求体上补充应用身份与配置，统一交给 AgentService 执行
+        // 2. 在请求体上补充应用身份与配置，统一交给 AgentService 执行
         Map<String, Object> payload = new LinkedHashMap<>(body);
         payload.put("agentType", "app");
         payload.put("agentId", appId);
         payload.put("agentName", app.get("name"));
         payload.put("config", config);
-        // 未显式指定系统提示词时使用应用自带 prompt
-        if (sandbox.managedQa() || JsonUtil.str(payload, "systemPrompt").isEmpty()) {
+        // 2.1 清除客户端可能伪造的服务端绑定字段，稍后只根据数据库应用配置重新注入
+        payload.remove("boundAgentId");
+        payload.remove("boundWorkflowDefId");
+        payload.remove("boundWorkflowVersionId");
+        // 2.2 解析应用绑定的能力：agentId 优先（两者保存时互斥校验，这里做兼容兜底）
+        long boundAgentId = safeLong(config.get("agentId"));
+        long boundWorkflowDefId = safeLong(config.get("workflowDefId"));
+        long boundWorkflowVersionId = safeLong(config.get("workflowVersionId"));
+        if (boundAgentId > 0) {
+            // 绑定业务智能体：AgentService 会加载该智能体的配置与工作流绑定；会话仍归属当前应用
+            payload.put("boundAgentId", boundAgentId);
+        } else if (boundWorkflowDefId > 0) {
+            // 直接绑定工作流发布版本：AgentService 直接按该版本执行编排
+            payload.put("boundWorkflowDefId", boundWorkflowDefId);
+            if (boundWorkflowVersionId > 0) {
+                payload.put("boundWorkflowVersionId", boundWorkflowVersionId);
+            }
+        }
+        // 2.3 普通应用（未绑定业务智能体）沿用应用自带 prompt 作为系统提示词；
+        //     绑定业务智能体时由 AgentService 使用被绑定智能体的 system_prompt，避免应用提示词覆盖能力配置。
+        if (boundAgentId <= 0 && (sandbox.managedQa() || JsonUtil.str(payload, "systemPrompt").isEmpty())) {
             payload.put("systemPrompt", app.get("prompt"));
         }
-        // 调用次数 +1
+        // 3. 调用次数 +1（以下均为已通过配额/限流校验的有效请求）
         jdbc.update("UPDATE app_def SET call_count = call_count + 1 WHERE id = ?", appId);
         agentService.chatStream(payload, out);
+    }
+
+    /**
+     * 应用对话前置校验接口（供开放网关等非流式响应场景调用）：
+     * 只检查应用是否存在、累计配额是否用尽、当前分钟是否触发限流，不占用额度、不累加调用次数。
+     * <p>后续真正进入 {@link #chatStream} 时会再次校验并占用额度；这样开放网关可在建立 SSE 之前返回标准 JSON 4xx 错误。</p>
+     *
+     * @param appId 应用 ID
+     * @throws BusinessException 48001（不存在）、48006（配额用尽）、48007（触发限流）
+     */
+    public void precheckChat(long appId) {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM app_def WHERE id = ?", appId);
+        if (rows.isEmpty()) {
+            throw new BusinessException(48001, "应用不存在");
+        }
+        Map<String, Object> app = rows.get(0);
+        checkQuota(appId, app);
+        // 预检查不占用窗口额度，仅判断当前是否已经达到每分钟上限
+        checkRateLimit(appId, app, false);
+    }
+
+    /**
+     * 校验累计调用配额：quota_limit > 0 且 call_count >= quota_limit 时拒绝（HTTP 429）。
+     */
+    private void checkQuota(long appId, Map<String, Object> app) {
+        int quotaLimit = safeInt(app.get("quota_limit"));
+        if (quotaLimit <= 0) {
+            return;
+        }
+        int callCount = safeInt(app.get("call_count"));
+        if (callCount >= quotaLimit) {
+            throw new BusinessException(48006, "应用调用配额已用尽（已调用 " + callCount + " 次，配额 " + quotaLimit + " 次）", 429);
+        }
+    }
+
+    /**
+     * 分钟级滑动窗口限流：rate_limit_per_min > 0 时，统计最近 60 秒内已接受的请求数。
+     *
+     * @param appId   应用 ID
+     * @param app     应用记录（读取 rate_limit_per_min）
+     * @param consume true=校验并在通过后占用一个窗口名额；false=仅校验（用于前置预检）
+     */
+    private void checkRateLimit(long appId, Map<String, Object> app, boolean consume) {
+        int limit = safeInt(app.get("rate_limit_per_min"));
+        if (limit <= 0) {
+            return;
+        }
+        Deque<Long> window = rateWindows.computeIfAbsent(appId, k -> new ArrayDeque<>());
+        long now = System.currentTimeMillis();
+        synchronized (window) {
+            // 1. 移除 60 秒之前的过期请求时间戳，保持队列内都是有效窗口内的调用
+            while (!window.isEmpty() && now - window.peekFirst() >= 60_000L) {
+                window.pollFirst();
+            }
+            // 2. 当前窗口请求数达到上限则直接拒绝，返回标准 429
+            if (window.size() >= limit) {
+                throw new BusinessException(48007, "应用调用过于频繁，请稍后再试（每分钟最多 " + limit + " 次）", 429);
+            }
+            // 3. 实际对话请求在通过校验后写入当前时间戳，占用本次限流额度
+            if (consume) {
+                window.addLast(now);
+            }
+        }
+    }
+
+    /** 安全解析 long 值：null/非法文本返回 0，用于读取已校验的 config 绑定字段。 */
+    private long safeLong(Object raw) {
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        if (raw == null) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(String.valueOf(raw).trim());
+        } catch (Exception exc) {
+            return 0L;
+        }
     }
 
     // ==================== 场景配置 ====================

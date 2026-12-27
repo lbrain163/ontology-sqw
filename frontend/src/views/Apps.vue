@@ -134,6 +134,8 @@
                     <div class="row wrap mt8" style="gap: 5px">
                       <span class="tag">{{ app.category }}</span>
                       <span class="tag" :class="app.kind === 'judge' ? 'yellow' : 'blue'">{{ app.kind === 'judge' ? '研判类' : '对话类' }}</span>
+                      <span v-if="app.config?.agentId" class="tag green">绑定智能体</span>
+                      <span v-if="app.config?.workflowDefId" class="tag green">绑定工作流</span>
                     </div>
                   </div>
                 </div>
@@ -141,7 +143,11 @@
               </div>
               <div class="agent-desc">{{ app.desc }}</div>
               <div class="row-between">
-                <span class="muted fs12">累计调用 {{ formatNum(app.callCount) }}</span>
+                <span class="muted fs12">
+                  累计调用 {{ formatNum(app.callCount) }}
+                  <template v-if="app.quotaLimit > 0"> · 配额 {{ formatNum(app.callCount) }}/{{ formatNum(app.quotaLimit) }}</template>
+                  <template v-if="app.rateLimitPerMin > 0"> · 限流 {{ app.rateLimitPerMin }}/分钟</template>
+                </span>
                 <div class="row">
                   <button class="btn btn-sm btn-primary" @click="openApp(app)">{{ app.kind === 'judge' ? '打开研判' : '打开对话' }}</button>
                   <button class="btn btn-sm" @click="openAppModal(app)">编辑</button>
@@ -317,37 +323,68 @@
         <div class="field"><label>状态</label><select v-model="appForm.status"><option>已发布</option><option>草稿</option></select></div>
         <div class="field"><label>排序色值</label><input v-model="appForm.color" class="txt" placeholder="#7C5CFC" /></div>
         <div class="field full"><label>应用描述</label><textarea v-model="appForm.desc" class="txt" rows="2"></textarea></div>
-        <div class="field full"><label>系统提示词（对话类生效）</label><textarea v-model="appForm.prompt" class="txt" rows="3"></textarea></div>
-        <div class="field">
-          <label>绑定知识空间（不选默认全部）</label>
-          <select v-model="appForm.spaceIds" multiple class="multi-select">
-            <option v-for="s in spaces" :key="s.id" :value="s.id">{{ s.name }}</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>绑定推理模型</label>
-          <input v-if="managedModel" class="txt" :value="managedModel + '（服务端托管）'" readonly />
-          <select v-else v-model="appForm.model">
-            <option value="">默认（环境变量 LLM_MODEL）</option>
-            <option v-for="m in modelOptions" :key="m.id" :value="m.name">{{ m.name }}（{{ m.provider }}）</option>
-          </select>
-        </div>
-        <div v-if="!managedModel" class="field full">
-          <label>启用工具（不选默认全部已启用工具）</label>
-          <div class="check-grid">
-            <label v-for="t in enabledTools" :key="t.id" class="check-item">
-              <input type="checkbox" :value="t.name" v-model="appForm.tools" /> {{ t.name }}
-            </label>
-          </div>
-        </div>
         <div class="field full">
-          <label>启用 Skills（不选默认全部已启用 Skills）</label>
-          <div class="check-grid">
-            <label v-for="s in enabledSkills" :key="s.id" class="check-item" :title="s.trigger">
-              <input type="checkbox" :value="s.name" v-model="appForm.skills" /> {{ s.name }}
-            </label>
-          </div>
+          <label>能力绑定（绑定后对话按绑定对象执行，应用只负责入口、配额、API Key 与调用统计）</label>
+          <select v-model="appForm.bindingType">
+            <option value="none">不绑定（使用应用自身对话配置）</option>
+            <option value="agent">绑定业务智能体</option>
+            <option value="workflow">绑定工作流发布版本</option>
+          </select>
         </div>
+        <div v-if="appForm.bindingType === 'agent'" class="field full">
+          <label>业务智能体</label>
+          <select v-model="appForm.bindAgentId">
+            <option :value="null">请选择业务智能体</option>
+            <option v-for="a in bizAgents" :key="a.id" :value="a.id">
+              {{ a.name }}{{ a.workflowName ? '（编排：' + a.workflowName + (a.workflowVersion ? ' · ' + a.workflowVersion : '') + '）' : '（普通对话）' }}
+            </option>
+          </select>
+        </div>
+        <div v-if="appForm.bindingType === 'workflow'" class="field full">
+          <label>工作流发布版本</label>
+          <select v-model="appForm.workflowVersionId">
+            <option :value="null">请选择已发布工作流版本</option>
+            <option v-for="w in workflowOptions" :key="w.versionId" :value="w.versionId">{{ w.name }} · {{ w.version }}</option>
+          </select>
+        </div>
+        <div v-if="appForm.bindingType !== 'none'" class="field full">
+          <div class="note">绑定时，应用对话会复用业务智能体或工作流发布版本的能力（含本体节点、Skill、工具、LLM 等），本应用的提示词/知识空间/工具/Skills 配置不生效。</div>
+        </div>
+        <template v-if="appForm.bindingType === 'none'">
+          <div class="field full"><label>系统提示词（对话类生效）</label><textarea v-model="appForm.prompt" class="txt" rows="3"></textarea></div>
+          <div class="field">
+            <label>绑定知识空间（不选默认全部）</label>
+            <select v-model="appForm.spaceIds" multiple class="multi-select">
+              <option v-for="s in spaces" :key="s.id" :value="s.id">{{ s.name }}</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>绑定推理模型</label>
+            <input v-if="managedModel" class="txt" :value="managedModel + '（服务端托管）'" readonly />
+            <select v-else v-model="appForm.model">
+              <option value="">默认（环境变量 LLM_MODEL）</option>
+              <option v-for="m in modelOptions" :key="m.id" :value="m.name">{{ m.name }}（{{ m.provider }}）</option>
+            </select>
+          </div>
+          <div v-if="!managedModel" class="field full">
+            <label>启用工具（不选默认全部已启用工具）</label>
+            <div class="check-grid">
+              <label v-for="t in enabledTools" :key="t.id" class="check-item">
+                <input type="checkbox" :value="t.name" v-model="appForm.tools" /> {{ t.name }}
+              </label>
+            </div>
+          </div>
+          <div class="field full">
+            <label>启用 Skills（不选默认全部已启用 Skills）</label>
+            <div class="check-grid">
+              <label v-for="s in enabledSkills" :key="s.id" class="check-item" :title="s.trigger">
+                <input type="checkbox" :value="s.name" v-model="appForm.skills" /> {{ s.name }}
+              </label>
+            </div>
+          </div>
+        </template>
+        <div class="field"><label>总调用配额（0 表示不限）</label><input v-model.number="appForm.quotaLimit" type="number" min="0" class="txt" /></div>
+        <div class="field"><label>每分钟调用上限（0 表示不限）</label><input v-model.number="appForm.rateLimitPerMin" type="number" min="0" class="txt" /></div>
       </div>
       <template #footer>
         <button class="btn" @click="appModal = false">取消</button>
@@ -495,6 +532,9 @@ const spaces = ref<any[]>([])
 const tools = ref<any[]>([])
 const skills = ref<any[]>([])
 const models = ref<any[]>([])
+// 应用能力绑定下拉：业务智能体列表、已发布工作流版本列表（用于应用绑定业务智能体或工作流版本）
+const bizAgents = ref<any[]>([])
+const workflowOptions = ref<any[]>([])
 // 仅已启用工具 / 已启用 Skills，用于应用弹窗中的复选框选项
 const enabledTools = computed(() => tools.value.filter((t) => t.on))
 const enabledSkills = computed(() => skills.value.filter((s) => s.on))
@@ -543,6 +583,8 @@ async function loadAll() {
       http.get('/api/agent/tools'),
       http.get('/api/agent/skills'),
       (JSON.parse(localStorage.getItem('ontology_user') || '{}')?.roleCode === 'readonly' ? Promise.resolve([]) : http.get('/api/agent/models')),
+      (JSON.parse(localStorage.getItem('ontology_user') || '{}')?.roleCode === 'readonly' ? Promise.resolve([]) : http.get('/api/agent/biz')),
+      http.get('/api/workflow/published'),
     ])
     const setters = [
       (v: any) => (apps.value = v || []),
@@ -553,6 +595,8 @@ async function loadAll() {
       (v: any) => (tools.value = v || []),
       (v: any) => (skills.value = v || []),
       (v: any) => (models.value = v || []),
+      (v: any) => (bizAgents.value = v || []),
+      (v: any) => (workflowOptions.value = v || []),
     ]
     let failed = false
     res.forEach((r, i) => {
@@ -624,11 +668,19 @@ const appForm = reactive<any>({
   tools: [],
   skills: [],
   model: '',
+  // 能力绑定：none=应用自身对话配置 / agent=绑定业务智能体 / workflow=绑定已发布工作流版本
+  bindingType: 'none',
+  bindAgentId: null,
+  workflowVersionId: null,
+  // 应用级配额与分钟限流（0 表示不限）
+  quotaLimit: 0,
+  rateLimitPerMin: 0,
 })
 
-// 打开应用弹窗：传入 app 为编辑（回填 config 中的绑定配置），否则新建并使用默认提示词
+// 打开应用弹窗：传入 app 为编辑（回填 config 中的绑定配置与配额），否则新建并使用默认提示词
 function openAppModal(app?: any) {
   const cfg = app?.config || {}
+  const bindingType = cfg.agentId ? 'agent' : (cfg.workflowDefId ? 'workflow' : 'none')
   Object.assign(appForm, {
     id: app?.id || 0,
     name: app?.name || '',
@@ -643,27 +695,62 @@ function openAppModal(app?: any) {
     tools: [...(cfg.tools || [])],
     skills: [...(cfg.skills || [])],
     model: cfg.model || '',
+    bindingType,
+    bindAgentId: cfg.agentId ? Number(cfg.agentId) : null,
+    workflowVersionId: cfg.workflowVersionId ? Number(cfg.workflowVersionId) : null,
+    quotaLimit: Number(app?.quotaLimit || 0),
+    rateLimitPerMin: Number(app?.rateLimitPerMin || 0),
   })
   appModal.value = true
 }
 
-// 保存应用：将空间/工具/Skills/模型组装进 config，有 id 走 PUT /api/apps/{id}，否则 POST /api/apps
+// 保存应用：未绑定时把空间/工具/Skills/模型组装进 config；绑定业务智能体或工作流发布版本时只写绑定字段，
+// 有 id 走 PUT /api/apps/{id}，否则 POST /api/apps
 async function submitApp() {
   if (!appForm.name.trim()) {
     ElMessage.warning('请填写应用名称')
     return
   }
-  busy.value = true
-  try {
-    const payload = {
-      ...appForm,
-      name: appForm.name.trim(),
-      config: {
+  // 绑定配置校验：业务智能体必须选择；工作流必须选择已发布版本并自动带上 defId/versionId/version 文本
+  const config: any = appForm.bindingType === 'none'
+    ? {
         spaceIds: appForm.spaceIds || [],
         tools: appForm.tools || [],
         skills: appForm.skills || [],
         model: appForm.model || '',
-      },
+      }
+    : {}
+  if (appForm.bindingType === 'agent') {
+    if (!appForm.bindAgentId) {
+      ElMessage.warning('请选择要绑定的业务智能体')
+      return
+    }
+    config.agentId = appForm.bindAgentId
+  } else if (appForm.bindingType === 'workflow') {
+    const wf = workflowOptions.value.find((w: any) => Number(w.versionId) === Number(appForm.workflowVersionId))
+    if (!wf) {
+      ElMessage.warning('请选择已发布的工作流版本')
+      return
+    }
+    config.workflowDefId = wf.defId
+    config.workflowVersionId = wf.versionId
+    config.workflowVersion = wf.version
+  }
+  busy.value = true
+  try {
+    const payload = {
+      id: appForm.id,
+      name: appForm.name.trim(),
+      category: appForm.category,
+      kind: appForm.kind,
+      icon: appForm.icon,
+      status: appForm.status,
+      desc: appForm.desc,
+      prompt: appForm.prompt,
+      color: appForm.color,
+      quotaLimit: Number(appForm.quotaLimit) || 0,
+      rateLimitPerMin: Number(appForm.rateLimitPerMin) || 0,
+      config,
     }
     if (appForm.id) await http.put(`/api/apps/${appForm.id}`, payload)
     else await http.post('/api/apps', payload)

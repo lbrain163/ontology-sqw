@@ -31,7 +31,7 @@ class ManagedChatTest {
     private final ModelConfigService models = mock(ModelConfigService.class);
     private final WorkflowService workflows = new WorkflowService(db, ai, audit, models, sandbox);
     private final AgentService agents = new AgentService(db, ai, audit, workflows, models, sandbox);
-    private final AppService apps = new AppService(db, agents, audit, ai, sandbox);
+    private final AppService apps = new AppService(db, agents, audit, ai, sandbox, workflows);
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final Map<String, Object> graph = Map.of(
             "nodes", List.of(Map.of("id", "a", "type", "start"),

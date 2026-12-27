@@ -1419,44 +1419,71 @@ public class AgentService {
         Long workflowDefId = null;
         Long workflowVersionId = null;
         Map<String, Object> workflowDefinition = null;
+        // 应用绑定能力（由 AppService 根据 app_def.config_json 在服务端注入，外部请求体同名字段会被覆盖）：
+        // 1) boundAgentId：应用绑定业务智能体，复用该智能体配置与实际发布的工作流绑定，但会话仍归属应用；
+        // 2) boundWorkflowDefId/boundWorkflowVersionId：应用直接绑定已发布工作流版本执行编排。
+        // 仅当 agentType=app 时才读取这些字段，避免普通 /api/agent/chat 请求越权指定绑定目标。
+        long boundAgentId = "app".equals(agentType) ? Math.max(JsonUtil.lng(body, "boundAgentId", 0), 0) : 0L;
+        long directWorkflowDefId = 0L;
+        Long directWorkflowVersionId = null;
+        if ("app".equals(agentType)) {
+            directWorkflowDefId = Math.max(JsonUtil.lng(body, "boundWorkflowDefId", 0), 0L);
+            long version = JsonUtil.lng(body, "boundWorkflowVersionId", 0);
+            if (version > 0) {
+                directWorkflowVersionId = version;
+            }
+        }
+        // boundAgentMode=true 表示应用绑定了业务智能体：运行时配置与提示词以被绑定智能体为准，
+        // 并禁止请求体顶层选择器字段覆盖，保证“应用只做入口、能力来自智能体”。
+        boolean boundAgentMode = boundAgentId > 0;
         // 运行时配置：以 config 对象为底，再用顶层选择器字段覆盖
         Map<String, Object> runtimeConfig = new LinkedHashMap<>();
-        if (body.get("config") instanceof Map<?, ?> && !(managed && "biz".equals(agentType) && agentId > 0)) {
+        if (body.get("config") instanceof Map<?, ?> && !(managed && "biz".equals(agentType) && agentId > 0) && !boundAgentMode) {
             runtimeConfig.putAll(sandbox.managedInputs(JsonUtil.asMap(body.get("config"))));
         }
         for (String key : List.of("spaceIds", "tools", "skills", "mcpIds", "model", "topK", "kbTopK")) {
-            if (body.containsKey(key) && !(managed && agentId > 0)) {
+            if (body.containsKey(key) && !(managed && agentId > 0) && !boundAgentMode) {
                 runtimeConfig.put(key, body.get(key));
             }
         }
 
-        // 业务智能体：用数据库中的智能体配置补全未显式提供的运行时配置
-        if ("biz".equals(agentType) && agentId > 0) {
-            List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM biz_agent WHERE id = ?", agentId);
-            if (managed && rows.isEmpty()) throw new BusinessException(43206, "业务智能体不存在");
+        // 业务智能体配置加载：agentType=biz 时加载自身；应用绑定业务智能体时（boundAgentMode）加载被绑定智能体。
+        // 两者的区别：绑定模式下保留应用 agentType/agentId 作为会话归属，同时强制使用被绑定智能体的提示词与运行时配置。
+        long loadedBizAgentId = "biz".equals(agentType) && agentId > 0 ? agentId : boundAgentId;
+        if (loadedBizAgentId > 0) {
+            List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM biz_agent WHERE id = ?", loadedBizAgentId);
+            if (rows.isEmpty() && (managed || boundAgentMode)) {
+                // 托管模式或应用绑定模式下，业务智能体不存在必须显式报错，不能静默退回应用配置
+                throw new BusinessException(43206, boundAgentMode ? "应用绑定的业务智能体不存在或已被删除" : "业务智能体不存在");
+            }
             if (!rows.isEmpty()) {
                 Map<String, Object> agent = rows.get(0);
                 if ("停用".equals(agent.get("status"))) throw new BusinessException(43206, "该智能体已停用");
-                agentName = String.valueOf(agent.get("name"));
-                if (managed || systemPrompt.isEmpty()) {
+                // 直接对话业务智能体时展示智能体名称；应用绑定场景保留应用名称作为会话归属展示
+                if (!boundAgentMode) {
+                    agentName = String.valueOf(agent.get("name"));
+                }
+                // 绑定模式下始终使用被绑定智能体的系统提示词；直接对话模式保持原有托管/空值补全逻辑
+                if (boundAgentMode || managed || systemPrompt.isEmpty()) {
                     systemPrompt = String.valueOf(agent.get("system_prompt") == null ? "" : agent.get("system_prompt"));
                 }
-                if (!runtimeConfig.containsKey("tools")) {
+                // 绑定模式下强制使用业务智能体的工具/Skill/MCP/知识空间/模型/TopK 配置（覆盖应用 config）
+                if (boundAgentMode || !runtimeConfig.containsKey("tools")) {
                     runtimeConfig.put("tools", agent.get("tools"));
                 }
-                if (!runtimeConfig.containsKey("skills")) {
+                if (boundAgentMode || !runtimeConfig.containsKey("skills")) {
                     runtimeConfig.put("skills", agent.get("skills"));
                 }
-                if (!runtimeConfig.containsKey("mcpIds")) {
+                if (boundAgentMode || !runtimeConfig.containsKey("mcpIds")) {
                     runtimeConfig.put("mcpIds", agent.get("mcp_ids"));
                 }
-                if (!runtimeConfig.containsKey("spaceIds")) {
+                if (boundAgentMode || !runtimeConfig.containsKey("spaceIds")) {
                     runtimeConfig.put("spaceIds", agent.get("space_ids"));
                 }
-                if (!runtimeConfig.containsKey("model")) {
+                if (boundAgentMode || !runtimeConfig.containsKey("model")) {
                     runtimeConfig.put("model", agent.get("model"));
                 }
-                if (!runtimeConfig.containsKey("kbTopK")) {
+                if (boundAgentMode || !runtimeConfig.containsKey("kbTopK")) {
                     runtimeConfig.put("kbTopK", agent.get("kb_top_k"));
                 }
                 // 绑定工作流定义/版本：决定本次对话是否走编排执行
@@ -1466,9 +1493,14 @@ public class AgentService {
                 if (agent.get("workflow_version_id") instanceof Number) {
                     workflowVersionId = ((Number) agent.get("workflow_version_id")).longValue();
                 }
-                // 智能体调用次数 +1
-                jdbc.update("UPDATE biz_agent SET call_count = call_count + 1 WHERE id = ?", agentId);
+                // 智能体调用次数 +1（直接对话记自身；应用绑定记被绑定的业务智能体）
+                jdbc.update("UPDATE biz_agent SET call_count = call_count + 1 WHERE id = ?", loadedBizAgentId);
             }
+        }
+        // 应用直接绑定工作流版本（且未绑定业务智能体）：跳过业务智能体加载，按指定发布版本执行编排
+        if (!boundAgentMode && workflowDefId == null && directWorkflowDefId > 0) {
+            workflowDefId = directWorkflowDefId;
+            workflowVersionId = directWorkflowVersionId;
         }
 
         // 工具
