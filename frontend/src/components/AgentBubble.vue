@@ -55,10 +55,12 @@
       </template>
     </div>
   </div>
+  <MessageCopy v-if="!message.streaming && !message.pending" :role="message.role" :text="message.content" />
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import MessageCopy from './MessageCopy.vue'
 
 const props = defineProps<{ message: any }>()
 const calls = computed<any[]>(() => props.message.toolCalls || [])

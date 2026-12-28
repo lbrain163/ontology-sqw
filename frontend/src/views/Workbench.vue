@@ -127,7 +127,7 @@
               <div ref="board" class="wb-canvas" @dragover.prevent @drop="onDrop">
                 <VueFlow ref="canvas" v-model:nodes="nodes" v-model:edges="edges"
                   :node-types="nodeTypes" :default-edge-options="defaultEdgeOptions"
-                  :min-zoom="0.1" :max-zoom="2"
+                  :min-zoom="0.1" :max-zoom="2" :delete-key-code="canvasDeleteKey"
                   @init="scheduleFit" @nodes-initialized="scheduleFit" @viewport-change="zoom = $event.zoom"
                   @connect="onConnect" @node-click="onNodeClick" @edge-click="onEdgeClick" @pane-click="onPaneClick">
                   <EdgeLabelRenderer v-if="firstStep">
@@ -561,7 +561,7 @@
                   </div>
                 </template>
                 <div class="divider"></div>
-                <button class="btn btn-sm btn-danger w100" @click="removeSelectedNode">删除节点</button>
+                <button class="btn btn-sm btn-danger w100" :disabled="locked" aria-keyshortcuts="Delete Backspace" title="Delete / Backspace" @click="removeSelectedNode">删除节点</button>
               </template>
 
               <!-- 连线配置：展示连线 ID、起点/终点节点，支持删除连线 -->
@@ -576,7 +576,7 @@
                 </div>
                 <div class="note" style="margin-top: 0">连线表示节点执行顺序；条件节点通过分支配置决定实际跳转目标，条件分支的默认连线可不配置。</div>
                 <div class="divider"></div>
-                <button class="btn btn-sm btn-danger w100" @click="removeSelectedEdge">删除连线</button>
+                <button class="btn btn-sm btn-danger w100" :disabled="locked" aria-keyshortcuts="Delete Backspace" title="Delete / Backspace" @click="removeSelectedEdge">删除连线</button>
               </template>
             </div>
           </div>
@@ -1715,11 +1715,24 @@ function toggleLogs() {
   if (logsOpen.value) scrollRunLog()
 }
 
+function overlayOpen() {
+  return trialOpen.value || !!document.querySelector('.modal-mask, .el-tooltip__trigger[aria-expanded="true"]')
+    || !!document.querySelector('.el-message-box')?.getClientRects().length
+}
+
 function exitFocus(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || !focused.value || event.defaultPrevented || trialOpen.value) return
-  if (document.querySelector('.modal-mask, .el-tooltip__trigger[aria-expanded="true"]')) return
-  if (document.querySelector<HTMLElement>('.el-message-box')?.getClientRects().length) return
-  focused.value = false
+  if (event.key === 'Escape' && focused.value && !event.defaultPrevented && !overlayOpen()) focused.value = false
+}
+
+// Vue Flow 按真实选区删除，支持拖动选中和多选，删除节点时自动移除相连的边。
+function canvasDeleteKey(event: KeyboardEvent) {
+  if (event.key !== 'Delete' && event.key !== 'Backspace') return false
+  if (event.type === 'keyup') return true
+  if (event.defaultPrevented || event.isComposing || event.repeat || locked.value || overlayOpen()) return false
+  if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return false
+  const target = event.target
+  if (!(target instanceof Element) || target.closest('input, textarea, select, [contenteditable], [role="textbox"]')) return false
+  return target === document.body || !!board.value?.contains(target) || !!target.closest('.wb-palette, .wb-warning')
 }
 
 // 布局变更后等 Vue Flow 测量完新尺寸，只改变视口，不写回节点坐标。

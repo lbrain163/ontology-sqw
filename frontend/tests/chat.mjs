@@ -14,6 +14,8 @@ page.on('pageerror', e => errors.push(e.message))
 const button = name => page.getByRole('button', { name, exact: true })
 const sse = (event, data) => `event: ${event}\r\ndata: ${JSON.stringify(data)}\r\n\r\n`
 const demo = { id: 2, name: '光伏发电预测', category: '经营', status: '运行中', model: '旧模型' }
+const savedQuestion = '11月份有光伏站点发了多少电量？\n按站点列出。'
+const savedAnswer = '**发电量**\n站点 A  520 kWh\n站点 B  380 kWh'
 const hit = { docId: 13, chunkId: 15, snippet: '光伏告警样例', score: 0.72 }
 const tool = { id: 'kb', name: 'kb_search', displayName: '知识库检索', status: 'completed', result: { hits: [hit] } }
 const def = { id: 4, name: '问答流程', graph: { nodes: [{ id: 'llm', type: 'llm', label: '问答节点' }] } }
@@ -24,6 +26,9 @@ let response
 await page.addInitScript(() => {
   localStorage.setItem('ontology_token', 'offline')
   localStorage.setItem('ontology_user', JSON.stringify({ roleCode: 'demo_operator' }))
+  // Keep copied content inside this page, never in the operator's system clipboard.
+  window.copies = []
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => window.copies.push(text) } })
 })
 await page.route('**/*', async route => {
   const req = route.request()
@@ -44,7 +49,10 @@ await page.route('**/*', async route => {
   if (api === '/api/apps') return reply([{ ...demo, kind: 'chat', config: { model: '旧模型' } }])
   if (api === '/api/agent/sessions') return reply([{ id: 17, title: '历史会话' }])
   if (api === '/api/agent/sessions/17/messages') {
-    return reply({ messages: [{ id: 9, role: 'assistant', content: '原有记录', toolCalls: [tool] }] })
+    return reply({ messages: [
+      { id: 8, role: 'user', content: savedQuestion },
+      { id: 9, role: 'assistant', content: savedAnswer, reasoning: '历史思考过程', toolCalls: [tool] },
+    ] })
   }
   if (api === '/api/agent/biz/2/chat' || api === '/api/apps/2/chat') {
     if (response !== null) return stream(response)
@@ -66,7 +74,10 @@ async function ask(url, data, expected) {
   const start = page.waitForRequest('**' + url)
   await button('发送').click()
   const payload = (await start).postDataJSON()
-  if (data === null) await button('停止').click()
+  if (data === null) {
+    assert.equal(await page.locator('.chat-main .msg').last().locator('button[aria-label="复制回答"]:enabled').count(), 0)
+    await button('停止').click()
+  }
   await button('发送').waitFor()
   assert.match(await page.locator('.chat-main .msg-bubble').last().innerText(), expected)
   return payload
@@ -86,12 +97,21 @@ try {
     assert.equal(await page.locator('.tool-call-card').count(), 1)
     await page.locator('.tool-call-card summary').click()
     await page.getByText('光伏告警样例').waitFor()
+    await button('复制问题').click()
+    await button('复制回答').click()
+    assert.deepEqual(await page.evaluate(() => window.copies), [sent.question, '**缺少数据**<i>样例</i>'])
     const retry = await ask(url, sse('delta', { content: '已返回' }), /已返回.*连接中断/s)
     assert.equal(retry.sessionId, 27)
     await ask(url, sse('error', { message: '请求已达限额' }), /请求已达限额/)
     await ask(url, null, /已停止生成/)
     await page.locator('.session-title').first().click()
-    await page.getByText('原有记录', { exact: true }).waitFor()
+    await page.getByText('站点 B  380 kWh').waitFor()
+    const input = page.locator('.chat-main textarea')
+    await input.fill('尚未发送的草稿')
+    await button('复制问题').click()
+    await button('复制回答').click()
+    assert.deepEqual(await page.evaluate(() => window.copies.slice(2)), [savedQuestion, savedAnswer])
+    assert.equal(await input.inputValue(), '尚未发送的草稿')
     assert.equal((await ask(url, body, /缺少数据/)).sessionId, 17)
     await page.locator('.drawer-mask .modal-close').click()
     if (view === '/apps') {
@@ -118,7 +138,7 @@ try {
   const sent = await ask('/api/agent/biz/2/chat', sse('end', { content: '正常回答' }), /正常回答/)
   assert.deepEqual(sent.history, [])
   assert.deepEqual(errors, [])
-  console.log('PASS managed agent, app chat, evidence, history, errors, cancellation, alarm, workflow and self-hosted chat')
+  console.log('PASS managed agent, app chat, evidence, history, message copy, errors, cancellation, alarm, workflow and self-hosted chat')
 } finally {
   await browser.close()
 }

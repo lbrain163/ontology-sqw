@@ -16,8 +16,13 @@
           <p>将按当前编排执行所有可达节点。若需传入更多变量，请使用高级输入。</p>
         </div>
         <article v-for="(turn,idx) in turns" :key="idx" class="turn">
-          <p class="question">{{ turn.question }}</p>
-          <AgentBubble :message="turn" />
+          <div class="trial-message trial-question">
+            <p class="question">{{ turn.question }}</p>
+            <MessageCopy role="user" :text="turn.question" />
+          </div>
+          <div class="trial-message">
+            <AgentBubble :message="turn" />
+          </div>
           <details v-for="(item,i) in turn.sources" :key="i">
             <summary>查询依据 · {{ statuses[item.status] || '本体查询' }}
               <span v-if="item.status === 'ok'"> · {{ item.count }} 条</span>
@@ -48,6 +53,7 @@
 <script setup lang="ts">
 import { ref, watch, nextTick } from 'vue'
 import AgentBubble from '../AgentBubble.vue'
+import MessageCopy from '../MessageCopy.vue'
 import ManagedNotice from '../ManagedNotice.vue'
 
 const opened = defineModel<boolean>({ required: true })
@@ -92,8 +98,10 @@ function onKey(e: KeyboardEvent) {
 .intro h3 { font-size:17px }
 .intro p { font-size:13px; line-height:1.7; color:var(--text-2) }
 .turn { padding:22px 0; border-bottom:1px solid var(--line) }
-.question { white-space:pre-wrap; width:fit-content; margin-left:auto; padding:9px 14px; line-height:1.65; max-width:90%; background:var(--primary-soft); color:#5425b2; border-radius:12px 12px 2px 12px }
-.turn .msg-bubble { white-space:pre-wrap; max-width:none; padding:12px 2px; border:none; line-height:1.75 }
+.trial-message { display:flex; align-items:flex-start; gap:6px }
+.trial-question { flex-direction:row-reverse }
+.question { white-space:pre-wrap; padding:9px 14px; line-height:1.65; max-width:90%; background:var(--primary-soft); color:#5425b2; border-radius:12px 12px 2px 12px }
+.trial-message :deep(.msg-bubble) { min-width:0; white-space:pre-wrap; max-width:none; padding:12px 2px; border:none; line-height:1.75 }
 details { margin-top:4px; padding:8px 11px; border-radius:8px; font-size:12px; line-height:1.8; background:#f3faf8 }
 details p { margin-top:4px }
 summary { color:#067468; cursor:pointer }
