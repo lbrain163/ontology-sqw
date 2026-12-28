@@ -17,6 +17,11 @@ const button = name => page.getByRole('button', { name, exact: true })
 const last = page.locator('.qa-messages .msg').last()
 const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 const question = '山东今年光伏发电量日期排名情况'
+const history = [
+  { id: 71, role: 'user', content: '上月发电量是多少？\n请给出单位。' },
+  { id: 72, role: 'assistant', content: '**上月发电量**\n1,200 kWh', reasoning: '检索记录',
+    citations: [{ docName: '历史资料', snippet: '仅作为引用' }], model: '演示模型' },
+]
 let response
 let managedQa = true
 let canApproveManaged = false
@@ -24,6 +29,24 @@ let canApproveManaged = false
 await page.addInitScript(() => {
   localStorage.setItem('ontology_token', 'offline')
   localStorage.setItem('ontology_user', JSON.stringify({ roleCode: 'system' }))
+  // Exercise both copy paths without writing to the system clipboard.
+  window.copies = []
+  window.copyMode = 'native'
+  Object.defineProperty(navigator, 'clipboard', { value: {
+    async writeText(text) {
+      if (window.copyMode !== 'native') throw new DOMException('Denied', 'NotAllowedError')
+      window.copies.push(text)
+    },
+  } })
+  const exec = document.execCommand.bind(document)
+  document.execCommand = (command, ...args) => {
+    if (command !== 'copy') return exec(command, ...args)
+    if (window.copyMode !== 'fallback') return false
+    const el = document.activeElement
+    window.copies.push(el instanceof HTMLTextAreaElement
+      ? el.value.slice(el.selectionStart, el.selectionEnd) : String(window.getSelection()))
+    return true
+  }
 })
 await page.route('**/*', async route => {
   const req = route.request()
@@ -39,7 +62,8 @@ await page.route('**/*', async route => {
   const reply = data => route.fulfill({ json: { code: 0, data } })
   if (api === '/api/health') return reply({ status: 'UP' })
   if (api === '/api/qa/stats') return reply({ managedQa })
-  if (api === '/api/qa/sessions' && req.method() === 'GET') return reply([])
+  if (api === '/api/qa/sessions' && req.method() === 'GET') return reply([{ id: 12, title: '发电量历史会话' }])
+  if (api === '/api/qa/sessions/12/messages') return reply(history)
   if (api === '/api/kb/stats') return reply({ managedQa, canApproveManaged, vectorChunks: 5 })
   if (api === '/api/kb/spaces') return reply([{ id: 1, name: '测试空间', cfg: {} }])
   if (api === '/api/kb/spaces/1/docs') {
@@ -62,11 +86,17 @@ async function ask(sessionId, body, ...expected) {
   const sent = (await request).postDataJSON()
   assert.equal(sent.question, question)
   assert.equal(sent.sessionId, sessionId)
-  if (body === null) await button('停止生成').click()
+  if (body === null) {
+    assert.equal(await last.locator('button[aria-label="复制回答"]:enabled').count(), 0)
+    const previous = page.locator('.qa-messages .msg').filter({ hasText: '新会话回答' })
+    await previous.getByRole('button', { name: '复制回答' }).click()
+    assert.equal(await page.evaluate(() => window.copies.pop()), '新会话回答')
+    await button('停止生成').click()
+  }
   await button('发送').waitFor()
   const message = await last.innerText()
   for (const text of expected) assert.ok(message.includes(text), `Expected "${text}" in "${message}"`)
-  if (!body?.includes('event: end')) assert.equal(await last.getByRole('button').count(), 0)
+  if (!body?.includes('event: end')) assert.equal(await last.locator('.fb-btn').count(), 0)
 }
 
 try {
@@ -93,6 +123,9 @@ try {
   assert.ok(answer.y >= messages.y && answer.y + answer.height <= messages.y + messages.height)
   await last.locator('summary').first().click()
   assert.ok(await last.locator('.citation-text').first().isVisible())
+  await last.getByRole('button', { name: '复制回答' }).click()
+  assert.deepEqual(await page.evaluate(() => window.copies), ['**资料不足**，<i>没有排名</i>'])
+  await page.getByText('已复制', { exact: true }).waitFor()
   await ask(45, sse('start', { model: 'DeepSeek-Flash' }) + sse('end', { sessionId: 45, messageId: 9, model: '', content: '无资料' }), '无资料')
   assert.doesNotMatch(await last.innerText(), /DeepSeek-Flash/)
 
@@ -108,7 +141,22 @@ try {
   await page.reload()
   await ask(undefined, sse('end', { sessionId: 57, messageId: 11, content: '新会话回答' }), '新会话回答', '有用')
   await ask(57, null, '已停止生成')
+  assert.equal(await last.getByRole('button', { name: '复制回答' }).count(), 0)
   assert.doesNotMatch(await last.innerText(), /连接中断|请求失败/)
+  await page.locator('.qa-sessions .session-title').click()
+  await last.getByText('上月发电量', { exact: true }).waitFor()
+  await button('复制问题').click()
+  const draft = page.locator('.qa-chat textarea')
+  await draft.fill('尚未提交的输入')
+  await page.evaluate(() => { window.copyMode = 'fallback' })
+  await button('复制回答').click()
+  assert.deepEqual(await page.evaluate(() => window.copies), history.map(m => m.content))
+  assert.equal(await draft.inputValue(), '尚未提交的输入')
+  assert.equal(await draft.evaluate(el => document.activeElement === el), true)
+  await page.evaluate(() => { window.copyMode = 'denied' })
+  await button('复制问题').click()
+  await page.getByText(/复制失败.*手动复制/).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.copies), history.map(m => m.content))
   managedQa = true
   await page.goto(origin + '/kb')
   await page.getByText('未上传原件', { exact: true }).waitFor()
@@ -135,7 +183,7 @@ try {
   await button('上传').click()
   assert.match((await upload).postData(), /name="managedApproved"\s+true/)
   assert.deepEqual(errors, [])
-  console.log('PASS QA session reuse, SSE errors, early EOF, success, cancellation and managed knowledge approvals')
+  console.log('PASS QA session reuse, history copy, clipboard fallback and failure, SSE errors, early EOF, success, cancellation and managed knowledge approvals')
 } finally {
   await browser.close()
 }

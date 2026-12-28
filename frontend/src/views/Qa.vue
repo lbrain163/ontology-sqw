@@ -104,7 +104,7 @@
             <div v-for="(m, idx) in messages" :key="m.id || idx" class="msg" :class="m.role === 'user' ? 'user' : ''">
               <div class="msg-avatar">{{ m.role === 'user' ? '我' : 'AI' }}</div>
               <div style="max-width: 84%; min-width: 0">
-                <div class="msg-bubble" :style="m.role === 'assistant' ? { maxWidth: '100%' } : {}">
+                <div class="msg-bubble" style="max-width: 100%">
                   <div v-if="m.role === 'assistant' && m.toolStatus" class="tool-status" :class="m.toolStatus.state">
                     <i class="status-dot" :class="m.toolStatus.state === 'running' ? 'warn' : m.toolStatus.state === 'failed' ? 'danger' : ''"></i>
                     {{ m.toolStatus.text }}
@@ -152,6 +152,7 @@
                   </template>
                 </div>
               </div>
+              <MessageCopy v-if="!m.streaming" :role="m.role" :text="m.content" />
             </div>
           </template>
         </div>
@@ -188,6 +189,7 @@ import { computed, nextTick, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { http } from '../utils/http'
 import { sseRequest } from '../utils/sse'
+import MessageCopy from '../components/MessageCopy.vue'
 
 /** 页面数据加载中标记 */
 const loading = ref(false)
@@ -397,7 +399,7 @@ function askQuick(q: string) {
 /**
  * 停止流式生成。
  * 调用 AbortController.abort() 中断 SSE 请求，复位 streaming 状态，
- * 并将最后一条仍在流式生成的助手消息标记为已停止（清理运行中的工具状态，空内容时填充提示文案）。
+ * 停止提示仅作为状态展示，正文只保留已生成的内容。
  */
 function stopStreaming() {
   controller?.abort()
@@ -407,10 +409,7 @@ function stopStreaming() {
   const last = messages.value[messages.value.length - 1]
   if (last && last.role === 'assistant' && last.streaming) {
     last.streaming = false
-    if (last.toolStatus && last.toolStatus.state === 'running') {
-      last.toolStatus = { state: 'done', text: '已停止生成' }
-    }
-    if (!last.content && !last.error) last.content = '（已停止生成）'
+    last.toolStatus = { state: 'done', text: '已停止生成' }
   }
   ElMessage.info('已停止生成')
 }
